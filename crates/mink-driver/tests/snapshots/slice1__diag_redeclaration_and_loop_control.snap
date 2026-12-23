@@ -1,0 +1,38 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Bad() int {
+    x := 1
+    x := 2
+    break
+    return x
+}
+
+=== diagnostics ===
+E0204
+
+  × `x` is already declared in this block
+   ╭─[test.mink:5:5]
+ 3 │ fn Bad() int {
+ 4 │     x := 1
+   ·     ┬
+   ·     ╰── first declared here
+ 5 │     x := 2
+   ·     ┬
+   ·     ╰── redeclared here
+ 6 │     break
+   ╰────
+  help: use `x = ...` to assign to the existing variable
+E0211
+
+  × `break` used outside of a `for` loop
+   ╭─[test.mink:6:5]
+ 5 │     x := 2
+ 6 │     break
+   ·     ──┬──
+   ·       ╰── not inside a loop
+ 7 │     return x
+   ╰────

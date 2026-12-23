@@ -1,0 +1,10 @@
+[package]
+name = "mink-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-span.workspace = true
+mink-diagnostics.workspace = true
+soa-rs.workspace = true

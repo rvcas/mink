@@ -1,0 +1,17 @@
+[package]
+name = "mink-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-span.workspace = true
+mink-diagnostics.workspace = true
+mink-ast.workspace = true
+mink-parser.workspace = true
+mink-sema.workspace = true
+mink-mir.workspace = true
+mink-codegen.workspace = true
+
+[dev-dependencies]
+mink-test-support.workspace = true

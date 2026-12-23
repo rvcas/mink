@@ -1,0 +1,9 @@
+[package]
+name = "mink-diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+miette.workspace = true
+mink-span.workspace = true

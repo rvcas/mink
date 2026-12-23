@@ -1,0 +1,57 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn LoopSum(n int) int {
+    acc := 0
+    i := 0
+    for i < n {
+        i = i + 1
+        if i == 3 {
+            continue
+        } else if i == 10 {
+            break
+        }
+        acc = acc + i
+    }
+    return acc
+}
+
+=== ast ===
+Package main
+  Func LoopSum(n int) -> int
+    Block
+      ShortVarDecl acc
+        Int(0)
+      ShortVarDecl i
+        Int(0)
+      For
+        Binary(<)
+          Ident(i)
+          Ident(n)
+        Block
+          Assign i
+            Binary(+)
+              Ident(i)
+              Int(1)
+          If
+            Binary(==)
+              Ident(i)
+              Int(3)
+            Block
+              Continue
+          Else
+            If
+              Binary(==)
+                Ident(i)
+                Int(10)
+              Block
+                Break
+          Assign acc
+            Binary(+)
+              Ident(acc)
+              Ident(i)
+      Return
+        Ident(acc)

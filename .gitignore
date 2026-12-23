@@ -1,0 +1,5 @@
+/target
+*.o
+*.a
+*.snap.new
+.DS_Store

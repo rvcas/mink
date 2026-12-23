@@ -1,0 +1,12 @@
+[package]
+name = "mink-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-span.workspace = true
+mink-diagnostics.workspace = true
+mink-lexer.workspace = true
+mink-ast.workspace = true
+soa-rs.workspace = true

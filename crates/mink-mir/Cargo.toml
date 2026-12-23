@@ -1,0 +1,10 @@
+[package]
+name = "mink-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-span.workspace = true
+mink-ast.workspace = true
+mink-sema.workspace = true

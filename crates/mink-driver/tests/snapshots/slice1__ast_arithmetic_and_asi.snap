@@ -1,0 +1,32 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Compute(a int, b int) int {
+    x := a + b * 2
+    y := (a - b) / 3
+    return x + y
+}
+
+=== ast ===
+Package main
+  Func Compute(a int, b int) -> int
+    Block
+      ShortVarDecl x
+        Binary(+)
+          Ident(a)
+          Binary(*)
+            Ident(b)
+            Int(2)
+      ShortVarDecl y
+        Binary(/)
+          Binary(-)
+            Ident(a)
+            Ident(b)
+          Int(3)
+      Return
+        Binary(+)
+          Ident(x)
+          Ident(y)

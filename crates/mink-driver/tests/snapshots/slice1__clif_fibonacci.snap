@@ -1,0 +1,53 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Fib(n int) int {
+    if n <= 1 {
+        return n
+    }
+    return Fib(n - 1) + Fib(n - 2)
+}
+
+=== clif ===
+; fn Fib
+function u0:0(i64) -> i64 system_v {
+    sig0 = (i64) -> i64 system_v
+    sig1 = (i64) -> i64 system_v
+    fn0 = colocated u0:0 sig0
+    fn1 = colocated u0:0 sig1
+
+block0(v0: i64):
+    v3 -> v0
+    v4 -> v0
+    v8 -> v0
+    v1 = iconst.i64 1
+    v2 = icmp sle v0, v1  ; v1 = 1
+    brif v2, block1, block2
+
+block1:
+    return v3
+
+block2:
+    jump block3
+
+block3:
+    v5 = iconst.i64 1
+    v6 = isub.i64 v4, v5  ; v5 = 1
+    v7 = call fn0(v6)
+    v12 -> v7
+    jump block4
+
+block4:
+    v9 = iconst.i64 2
+    v10 = isub.i64 v8, v9  ; v9 = 2
+    v11 = call fn1(v10)
+    v13 -> v11
+    jump block5
+
+block5:
+    v14 = iadd.i64 v12, v13
+    return v14
+}

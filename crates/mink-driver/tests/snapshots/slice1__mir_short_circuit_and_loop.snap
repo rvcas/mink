@@ -1,0 +1,53 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn CountEven(n int) int {
+    i := 0
+    count := 0
+    for i < n {
+        if i > 0 && i % 2 == 0 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+=== mir ===
+fn CountEven(%0 (n): int) -> int {
+  bb0:
+    %1 (i) = 0_int
+    %2 (count) = 0_int
+    goto bb1
+  bb1:
+    %3 (_t3) = %1 < %0
+    branch %3 ? bb2 : bb3
+  bb2:
+    %5 (_t5) = %1 > 0_int
+    branch %5 ? bb4 : bb5
+  bb3:
+    return %2
+  bb4:
+    %6 (_t6) = %1 % 2_int
+    %7 (_t7) = %6 == 0_int
+    %4 (_t4) = %7
+    goto bb6
+  bb5:
+    %4 (_t4) = false
+    goto bb6
+  bb6:
+    branch %4 ? bb7 : bb8
+  bb7:
+    %8 (_t8) = %2 + 1_int
+    %2 (count) = %8
+    goto bb9
+  bb8:
+    goto bb9
+  bb9:
+    %9 (_t9) = %1 + 1_int
+    %1 (i) = %9
+    goto bb1
+}

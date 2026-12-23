@@ -1,0 +1,11 @@
+[package]
+name = "mink-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-driver.workspace = true
+mink-codegen.workspace = true
+indoc.workspace = true
+insta.workspace = true

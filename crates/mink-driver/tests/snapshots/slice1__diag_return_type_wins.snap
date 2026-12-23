@@ -1,0 +1,24 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Flag() bool {
+    return 42
+}
+
+=== diagnostics ===
+E0206
+
+  × mismatched return type: expected `bool`, found `{integer}`
+   ╭─[test.mink:4:12]
+ 2 │ 
+ 3 │ fn Flag() bool {
+   ·           ──┬─
+   ·             ╰── return type `bool` declared here
+ 4 │     return 42
+   ·            ─┬
+   ·             ╰── expected `bool`, found `{integer}`
+ 5 │ }
+   ╰────

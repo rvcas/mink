@@ -1,0 +1,28 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Missing(x int) int {
+    if x > 0 {
+        return x
+    }
+}
+
+=== diagnostics ===
+E0210
+
+  × function `Missing` does not return a value on all paths
+   ╭─[test.mink:3:19]
+ 2 │     
+ 3 │ ╭─▶ fn Missing(x int) int {
+   · │                     ─┬─
+   · │                      ╰── expected return type `int`
+ 4 │ │       if x > 0 {
+ 5 │ │           return x
+ 6 │ │       }
+ 7 │ ├─▶ }
+   · ╰──── control flow can reach end of function body
+   ╰────
+  help: add an explicit `return` statement (Mink has no implicit returns)

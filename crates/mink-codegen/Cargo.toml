@@ -1,0 +1,18 @@
+[package]
+name = "mink-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-diagnostics.workspace = true
+mink-ast.workspace = true
+mink-sema.workspace = true
+mink-mir.workspace = true
+mink-rt.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object.workspace = true
+cranelift-jit.workspace = true
+cranelift-native.workspace = true

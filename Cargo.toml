@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mink-span",
+    "crates/mink-diagnostics",
+    "crates/mink-lexer",
+    "crates/mink-ast",
+    "crates/mink-parser",
+    "crates/mink-sema",
+    "crates/mink-mir",
+    "crates/mink-codegen",
+    "crates/mink-rt",
+    "crates/mink-driver",
+    "crates/mink-test-support",
+    "crates/mink-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+mink-span = { path = "crates/mink-span" }
+mink-diagnostics = { path = "crates/mink-diagnostics" }
+mink-lexer = { path = "crates/mink-lexer" }
+mink-ast = { path = "crates/mink-ast" }
+mink-parser = { path = "crates/mink-parser" }
+mink-sema = { path = "crates/mink-sema" }
+mink-mir = { path = "crates/mink-mir" }
+mink-codegen = { path = "crates/mink-codegen" }
+mink-rt = { path = "crates/mink-rt" }
+mink-driver = { path = "crates/mink-driver" }
+mink-test-support = { path = "crates/mink-test-support" }
+
+miette = { version = "7.6.0", features = ["fancy"] }
+soa-rs = "1.0.1"
+insta = "1.49.0"
+indoc = "2.0.9"
+cranelift-codegen = "0.139.1"
+cranelift-frontend = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-object = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-native = "0.139.1"

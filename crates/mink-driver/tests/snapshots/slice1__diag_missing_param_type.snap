@@ -1,0 +1,22 @@
+---
+source: crates/mink-driver/tests/slice1.rs
+---
+=== source ===
+package main
+
+fn Add(a, b int) int {
+    return a + b
+}
+
+=== diagnostics ===
+E0105
+
+  × function parameter requires an explicit type annotation
+   ╭─[test.mink:3:8]
+ 2 │ 
+ 3 │ fn Add(a, b int) int {
+   ·        ┬
+   ·        ╰── missing type annotation for this parameter
+ 4 │     return a + b
+   ╰────
+  help: add a type after the parameter name, e.g. `x int`
