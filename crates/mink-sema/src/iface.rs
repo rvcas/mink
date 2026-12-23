@@ -229,6 +229,8 @@ impl<'a> PackageChecker<'a> {
                         return_ty,
                         return_span,
                         body: body_stmt,
+                        is_closure: false,
+                        captures: Vec::new(),
                     });
                     self.decl_to_func[mid.index()] = Some(fid);
                     self.func_locals.push(Vec::new());

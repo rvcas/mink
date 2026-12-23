@@ -495,6 +495,7 @@ impl<'a> Parser<'a> {
             TokenKind::Macro => self.parse_macro_decl(is_derive_macro),
             TokenKind::Type => self.parse_type_decl(),
             TokenKind::Impl => self.parse_impl_decl(),
+            TokenKind::Const => self.parse_const_decl(),
             TokenKind::Ident(first)
                 if self.peek_nth(1) == TokenKind::Bang && self.peek_nth(2) == TokenKind::LParen =>
             {
@@ -673,6 +674,30 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RBracket, "expected `]` after type parameters");
         self.ast.push_type_param_list(&params)
+    }
+
+    fn parse_const_decl(&mut self) -> DeclId {
+        let start = self.bump_span(); // `const`
+        let (name, name_span) = self.expect_ident("expected constant name after `const`");
+        let ty = if self.at(TokenKind::Eq) {
+            None
+        } else {
+            Some(self.parse_type())
+        };
+        self.expect(TokenKind::Eq, "expected `=` in `const` declaration");
+        let value = self.parse_expr(0);
+        let end = self.ast.expr_span(value);
+        self.expect_semi();
+        self.ast.push_decl(
+            DeclKind::Const {
+                name,
+                name_span,
+                ty,
+                value,
+            },
+            start.merge(end),
+            self.default_ctx,
+        )
     }
 
     fn parse_type_decl(&mut self) -> DeclId {
@@ -1318,6 +1343,44 @@ impl<'a> Parser<'a> {
                     .ast
                     .push_type(TypeKind::Chan(elem), start.merge(end), self.default_ctx);
             }
+            TokenKind::Fn => {
+                let start = self.bump_span();
+                self.expect(TokenKind::LParen, "expected `(` after `fn` in function type");
+                let mut params = Vec::new();
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    params.push(self.parse_type());
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let rparen = if self.at(TokenKind::RParen) {
+                    self.bump_span()
+                } else {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error("expected `)` after function type parameters")
+                            .with_code("E0109")
+                            .with_label(span, "expected `)`"),
+                    );
+                    span
+                };
+                let (return_type, end) = if self.can_start_type() {
+                    let rt = self.parse_type();
+                    let rt_end = self.ast.type_span(rt);
+                    (Some(rt), rt_end)
+                } else {
+                    (None, rparen)
+                };
+                let param_range = self.ast.push_type_list(&params);
+                return self.ast.push_type(
+                    TypeKind::Func {
+                        params: param_range,
+                        return_type,
+                    },
+                    start.merge(end),
+                    self.default_ctx,
+                );
+            }
             TokenKind::LParen => {
                 let start = self.bump_span();
                 let mut elems = Vec::new();
@@ -1489,6 +1552,20 @@ impl<'a> Parser<'a> {
             .push_stmt(StmtKind::Block(range), start.merge(end), self.default_ctx)
     }
 
+    fn can_start_type(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::Star
+                | TokenKind::LBracket
+                | TokenKind::Map
+                | TokenKind::Chan
+                | TokenKind::Fn
+                | TokenKind::LParen
+                | TokenKind::Ident(_)
+                | TokenKind::SelfUpper
+        )
+    }
+
     fn parse_stmt(&mut self) -> StmtId {
         match self.peek() {
             TokenKind::If => self.parse_if_stmt(),
@@ -1497,6 +1574,8 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Go => self.parse_go_stmt(),
             TokenKind::Defer => self.parse_defer_stmt(),
+            TokenKind::Var => self.parse_var_stmt(),
+            TokenKind::Const => self.parse_const_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Break => {
                 let span = self.bump_span();
@@ -1515,75 +1594,143 @@ impl<'a> Parser<'a> {
                 self.skip_semis();
                 block
             }
-            TokenKind::Ident(sym) if self.peek_nth(1) == TokenKind::ColonEq => {
-                let name_span = self.bump_span();
-                self.bump_span(); // `:=`
-                let init = self.parse_expr(0);
-                let end = self.ast.expr_span(init);
-                self.expect_stmt_end();
-                let (final_name, final_ctx) = if let Some(splices) = self.expr_splices
-                    && let Some(&spliced_id) = splices.get(&sym)
-                    && let ExprKind::Ident(orig_sym) = self.ast.expr_kind(spliced_id)
-                {
-                    (orig_sym, self.ast.expr_context(spliced_id))
-                } else {
-                    (sym, self.default_ctx)
-                };
-                self.ast.push_stmt(
-                    StmtKind::ShortVarDecl {
-                        name: final_name,
-                        name_span,
-                        init,
-                    },
-                    name_span.merge(end),
-                    final_ctx,
-                )
-            }
             _ => {
-                let lhs = self.parse_expr(0);
-                if self.eat(TokenKind::Eq) {
-                    let value = self.parse_expr(0);
-                    let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
-                    self.expect_stmt_end();
-                    self.ast.push_stmt(
-                        StmtKind::Assign { target: lhs, value },
-                        span,
-                        self.default_ctx,
-                    )
-                } else if self.eat(TokenKind::LArrow) {
-                    let value = self.parse_expr(0);
-                    let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
-                    self.expect_stmt_end();
-                    self.ast.push_stmt(
-                        StmtKind::Send { chan: lhs, value },
-                        span,
-                        self.default_ctx,
-                    )
-                } else {
-                    let span = self.ast.expr_span(lhs);
-                    self.expect_stmt_end();
-                    if let ExprKind::MacroCall {
+                let stmt = self.parse_simple_stmt();
+                self.expect_stmt_end();
+                stmt
+            }
+        }
+    }
+
+    fn parse_var_stmt(&mut self) -> StmtId {
+        let start = self.bump_span(); // `var`
+        let (name, name_span) = self.expect_ident("expected variable name after `var`");
+        let ty = self.parse_type();
+        let (init, end) = if self.eat(TokenKind::Eq) {
+            let expr = self.parse_expr(0);
+            let e = self.ast.expr_span(expr);
+            (Some(expr), e)
+        } else {
+            (None, self.ast.type_span(ty))
+        };
+        self.expect_stmt_end();
+        self.ast.push_stmt(
+            StmtKind::VarDecl {
+                name,
+                name_span,
+                ty,
+                init,
+            },
+            start.merge(end),
+            self.default_ctx,
+        )
+    }
+
+    fn parse_const_stmt(&mut self) -> StmtId {
+        let start = self.bump_span(); // `const`
+        let (name, name_span) = self.expect_ident("expected constant name after `const`");
+        let ty = if self.at(TokenKind::Eq) {
+            None
+        } else {
+            Some(self.parse_type())
+        };
+        self.expect(TokenKind::Eq, "expected `=` in `const` declaration");
+        let value = self.parse_expr(0);
+        let end = self.ast.expr_span(value);
+        self.expect_stmt_end();
+        self.ast.push_stmt(
+            StmtKind::Const {
+                name,
+                name_span,
+                ty,
+                value,
+            },
+            start.merge(end),
+            self.default_ctx,
+        )
+    }
+
+    /// Parses a simple statement without consuming its trailing statement terminator (`;` / newline).
+    /// Used both by `parse_stmt` and by 3-clause `for init; cond; post { ... }`.
+    fn parse_simple_stmt(&mut self) -> StmtId {
+        if let TokenKind::Ident(sym) = self.peek()
+            && self.peek_nth(1) == TokenKind::ColonEq
+        {
+            let name_span = self.bump_span();
+            self.bump_span(); // `:=`
+            let init = self.parse_expr(0);
+            let end = self.ast.expr_span(init);
+            let (final_name, final_ctx) = if let Some(splices) = self.expr_splices
+                && let Some(&spliced_id) = splices.get(&sym)
+                && let ExprKind::Ident(orig_sym) = self.ast.expr_kind(spliced_id)
+            {
+                (orig_sym, self.ast.expr_context(spliced_id))
+            } else {
+                (sym, self.default_ctx)
+            };
+            return self.ast.push_stmt(
+                StmtKind::ShortVarDecl {
+                    name: final_name,
+                    name_span,
+                    init,
+                },
+                name_span.merge(end),
+                final_ctx,
+            );
+        }
+
+        let lhs = self.parse_expr(0);
+        if self.eat(TokenKind::Eq) {
+            let value = self.parse_expr(0);
+            let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
+            self.ast.push_stmt(
+                StmtKind::Assign { target: lhs, value },
+                span,
+                self.default_ctx,
+            )
+        } else if let Some(op) = compound_assign_op(self.peek()) {
+            self.bump_span();
+            let value = self.parse_expr(0);
+            let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
+            self.ast.push_stmt(
+                StmtKind::CompoundAssign {
+                    op,
+                    target: lhs,
+                    value,
+                },
+                span,
+                self.default_ctx,
+            )
+        } else if self.eat(TokenKind::LArrow) {
+            let value = self.parse_expr(0);
+            let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
+            self.ast.push_stmt(
+                StmtKind::Send { chan: lhs, value },
+                span,
+                self.default_ctx,
+            )
+        } else {
+            let span = self.ast.expr_span(lhs);
+            if let ExprKind::MacroCall {
+                pkg,
+                name,
+                name_span,
+                args,
+            } = self.ast.expr_kind(lhs)
+            {
+                self.ast.push_stmt(
+                    StmtKind::MacroCall {
                         pkg,
                         name,
                         name_span,
                         args,
-                    } = self.ast.expr_kind(lhs)
-                    {
-                        self.ast.push_stmt(
-                            StmtKind::MacroCall {
-                                pkg,
-                                name,
-                                name_span,
-                                args,
-                            },
-                            span,
-                            self.ast.expr_context(lhs),
-                        )
-                    } else {
-                        self.ast
-                            .push_stmt(StmtKind::Expr(lhs), span, self.default_ctx)
-                    }
-                }
+                    },
+                    span,
+                    self.ast.expr_context(lhs),
+                )
+            } else {
+                self.ast
+                    .push_stmt(StmtKind::Expr(lhs), span, self.default_ctx)
             }
         }
     }
@@ -1940,21 +2087,77 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let cond = if self.at(TokenKind::LBrace) {
-            None
+        let (init, cond, post) = if self.at(TokenKind::LBrace) {
+            (None, None, None)
         } else {
             let prev = self.allow_struct_lit;
             self.allow_struct_lit = false;
-            let c = self.parse_expr(0);
+            let res = if self.eat(TokenKind::Semi) {
+                let c = if self.at(TokenKind::Semi) {
+                    None
+                } else {
+                    Some(self.parse_expr(0))
+                };
+                self.expect(
+                    TokenKind::Semi,
+                    "expected `;` after condition in 3-clause `for` loop",
+                );
+                let p = if self.at(TokenKind::LBrace) {
+                    None
+                } else {
+                    Some(self.parse_simple_stmt())
+                };
+                (None, c, p)
+            } else {
+                let first = self.parse_simple_stmt();
+                if self.eat(TokenKind::Semi) {
+                    let c = if self.at(TokenKind::Semi) {
+                        None
+                    } else {
+                        Some(self.parse_expr(0))
+                    };
+                    self.expect(
+                        TokenKind::Semi,
+                        "expected `;` after condition in 3-clause `for` loop",
+                    );
+                    let p = if self.at(TokenKind::LBrace) {
+                        None
+                    } else {
+                        Some(self.parse_simple_stmt())
+                    };
+                    (Some(first), c, p)
+                } else {
+                    let c = match self.ast.stmt_kind(first) {
+                        StmtKind::Expr(expr) => Some(expr),
+                        _ => {
+                            let span = self.ast.stmt_span(first);
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "expected `;` after `for` init statement or a boolean condition",
+                                )
+                                .with_code("E0110")
+                                .with_label(span, "expected condition or `;`"),
+                            );
+                            None
+                        }
+                    };
+                    (None, c, None)
+                }
+            };
             self.allow_struct_lit = prev;
-            Some(c)
+            res
         };
         let body = self.parse_block();
         let end = self.ast.stmt_span(body);
         self.skip_semis();
 
         self.ast.push_stmt(
-            StmtKind::For { cond, body },
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            },
             start.merge(end),
             self.default_ctx,
         )
@@ -2168,29 +2371,47 @@ impl<'a> Parser<'a> {
                             return BracketKind::Slice;
                         }
                         if lhs_can_be_generic {
-                            if self.allow_struct_lit && after == TokenKind::LBrace {
-                                return BracketKind::GenericStructLit;
-                            }
-                            if has_comma || after == TokenKind::LParen {
-                                return BracketKind::GenericInst;
-                            }
-                            let first = self.kinds.get(self.pos + 1).copied().unwrap_or(TokenKind::Eof);
-                            let starts_with_type = matches!(
+                            let first =
+                                self.kinds.get(self.pos + 1).copied().unwrap_or(TokenKind::Eof);
+                            let first_can_start_type = matches!(
                                 first,
-                                TokenKind::LBracket
+                                TokenKind::Ident(_)
+                                    | TokenKind::Star
+                                    | TokenKind::LBracket
+                                    | TokenKind::LParen
                                     | TokenKind::Map
                                     | TokenKind::Chan
+                                    | TokenKind::Fn
                                     | TokenKind::SelfUpper
-                            ) || matches!(first, TokenKind::Ident(s) if is_builtin_type_name(self.interner.resolve(s)));
-                            if starts_with_type {
-                                return BracketKind::GenericInst;
-                            }
-                            if after == TokenKind::Dot
-                                && elem_count == 1
-                                && let TokenKind::Ident(s) = first
-                                && self.interner.resolve(s).starts_with(|c: char| c.is_ascii_uppercase())
-                            {
-                                return BracketKind::GenericInst;
+                            );
+                            if first_can_start_type {
+                                if self.allow_struct_lit && after == TokenKind::LBrace {
+                                    return BracketKind::GenericStructLit;
+                                }
+                                if has_comma || after == TokenKind::LParen {
+                                    return BracketKind::GenericInst;
+                                }
+                                let starts_with_type = matches!(
+                                    first,
+                                    TokenKind::LBracket
+                                        | TokenKind::Map
+                                        | TokenKind::Chan
+                                        | TokenKind::Fn
+                                        | TokenKind::SelfUpper
+                                ) || matches!(first, TokenKind::Ident(s) if is_builtin_type_name(self.interner.resolve(s)));
+                                if starts_with_type {
+                                    return BracketKind::GenericInst;
+                                }
+                                if after == TokenKind::Dot
+                                    && elem_count == 1
+                                    && let TokenKind::Ident(s) = first
+                                    && self
+                                        .interner
+                                        .resolve(s)
+                                        .starts_with(|c: char| c.is_ascii_uppercase())
+                                {
+                                    return BracketKind::GenericInst;
+                                }
                             }
                         }
                         return BracketKind::Index;
@@ -2347,6 +2568,11 @@ impl<'a> Parser<'a> {
                 self.ast
                     .push_expr(ExprKind::IntLit(val), span, self.default_ctx)
             }
+            TokenKind::Float(bits) => {
+                let span = self.bump_span();
+                self.ast
+                    .push_expr(ExprKind::FloatLit(bits), span, self.default_ctx)
+            }
             TokenKind::Str(sym) => {
                 let span = self.bump_span();
                 self.ast
@@ -2367,6 +2593,7 @@ impl<'a> Parser<'a> {
                 self.ast
                     .push_expr(ExprKind::SelfValue, span, self.default_ctx)
             }
+            TokenKind::Fn => self.parse_closure_expr(),
             TokenKind::LBracket if self.peek_nth(1) == TokenKind::RBracket => {
                 self.parse_slice_lit()
             }
@@ -2405,6 +2632,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => self.parse_unary(UnaryOp::Neg),
             TokenKind::Bang => self.parse_unary(UnaryOp::Not),
+            TokenKind::Caret => self.parse_unary(UnaryOp::BitNot),
             TokenKind::Amp => self.parse_unary(UnaryOp::AddrOf),
             TokenKind::Star => self.parse_unary(UnaryOp::Deref),
             TokenKind::LArrow => {
@@ -2435,6 +2663,30 @@ impl<'a> Parser<'a> {
                     .push_expr(ExprKind::Error, span, self.default_ctx)
             }
         }
+    }
+
+    fn parse_closure_expr(&mut self) -> ExprId {
+        let start = self.bump_span(); // `fn`
+        let (_, params) = self.parse_param_list(false);
+        let return_type = if self.at(TokenKind::LBrace) {
+            None
+        } else {
+            Some(self.parse_type())
+        };
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let body = self.parse_block();
+        self.allow_struct_lit = prev;
+        let end = self.ast.stmt_span(body);
+        self.ast.push_expr(
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            },
+            start.merge(end),
+            self.default_ctx,
+        )
     }
 
     fn parse_slice_lit(&mut self) -> ExprId {
@@ -2887,11 +3139,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_ident(&mut self, message: &str) -> (Symbol, Span) {
+        if let TokenKind::Ident(sym) = self.peek() {
+            let span = self.bump_span();
+            (sym, span)
+        } else {
+            let span = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error(format!("{message}, found {}", self.peek().description()))
+                    .with_code("E0111")
+                    .with_label(span, message),
+            );
+            (self.underscore, span)
+        }
+    }
+
     fn recover_top_level(&mut self) {
         while !self.at(TokenKind::Eof) {
             if matches!(
                 self.peek(),
-                TokenKind::Fn | TokenKind::Macro | TokenKind::Hash | TokenKind::Type | TokenKind::Impl
+                TokenKind::Fn
+                    | TokenKind::Macro
+                    | TokenKind::Hash
+                    | TokenKind::Type
+                    | TokenKind::Impl
+                    | TokenKind::Const
             ) {
                 break;
             }
@@ -2987,6 +3259,22 @@ fn is_builtin_type_name(name: &str) -> bool {
     )
 }
 
+fn compound_assign_op(kind: TokenKind) -> Option<BinaryOp> {
+    match kind {
+        TokenKind::PlusEq => Some(BinaryOp::Add),
+        TokenKind::MinusEq => Some(BinaryOp::Sub),
+        TokenKind::StarEq => Some(BinaryOp::Mul),
+        TokenKind::SlashEq => Some(BinaryOp::Div),
+        TokenKind::PercentEq => Some(BinaryOp::Mod),
+        TokenKind::AmpEq => Some(BinaryOp::BitAnd),
+        TokenKind::PipeEq => Some(BinaryOp::BitOr),
+        TokenKind::CaretEq => Some(BinaryOp::BitXor),
+        TokenKind::ShlEq => Some(BinaryOp::Shl),
+        TokenKind::ShrEq => Some(BinaryOp::Shr),
+        _ => None,
+    }
+}
+
 fn infix_binding_power(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
     let pair = match kind {
         TokenKind::PipePipe => (BinaryOp::Or, 1, 2),
@@ -2999,9 +3287,14 @@ fn infix_binding_power(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
         TokenKind::GtEq => (BinaryOp::GtEq, 5, 6),
         TokenKind::Plus => (BinaryOp::Add, 7, 8),
         TokenKind::Minus => (BinaryOp::Sub, 7, 8),
+        TokenKind::Pipe => (BinaryOp::BitOr, 7, 8),
+        TokenKind::Caret => (BinaryOp::BitXor, 7, 8),
         TokenKind::Star => (BinaryOp::Mul, 9, 10),
         TokenKind::Slash => (BinaryOp::Div, 9, 10),
         TokenKind::Percent => (BinaryOp::Mod, 9, 10),
+        TokenKind::Amp => (BinaryOp::BitAnd, 9, 10),
+        TokenKind::Shl => (BinaryOp::Shl, 9, 10),
+        TokenKind::Shr => (BinaryOp::Shr, 9, 10),
         _ => return None,
     };
     Some(pair)

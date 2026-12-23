@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 use crate::gc::{self, MinkGcFrame};
+use crate::panic::{self, PanicState};
 
 /// 128 KiB stack per goroutine — comfortably supports deep Mink recursion + Rust runtime calls.
 const GOROUTINE_STACK_BYTES: usize = 128 * 1024;
@@ -109,6 +110,8 @@ pub(crate) struct Goroutine {
     arg_ptr: *mut u8,
     /// Saved precise GC root frame head whenever this `G` is NOT currently executing on an `M`.
     gc_root_top: *mut MinkGcFrame,
+    /// Saved per-goroutine panic/recover state whenever this `G` is NOT executing on an `M`.
+    panic_state: PanicState,
     status: GStatus,
 }
 
@@ -282,14 +285,16 @@ pub(crate) fn schedule_goroutine(g_ptr: *mut Goroutine) {
 ///
 /// Must only be called when [`is_on_goroutine`] is `true`.
 pub(crate) fn park_current(on_park: ParkCallback) {
-    // Save `G`'s GC root chain and transition `G` out of `Running` BEFORE calling
+    // Save `G`'s GC root chain, panic state, and transition `G` out of `Running` BEFORE calling
     // `gc::leave_mutator()` so STW never sees a gap where neither `M` nor `G` owns the roots.
     let saved_root = gc::swap_root_top(ptr::null_mut());
+    let saved_panic = panic::swap_panic_state(PanicState::default());
     let (g_ctx_ptr, m_ctx_ptr) = TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("park_current called outside M");
         let g = unsafe { &mut *m.current_g };
         g.gc_root_top = saved_root;
+        g.panic_state = saved_panic;
         g.status = GStatus::Parked;
         m.yield_action = YieldAction::Park(on_park);
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
@@ -311,11 +316,13 @@ pub extern "C" fn mink_rt_gosched() {
         return;
     }
     let saved_root = gc::swap_root_top(ptr::null_mut());
+    let saved_panic = panic::swap_panic_state(PanicState::default());
     let (g_ctx_ptr, m_ctx_ptr) = TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("gosched called outside M");
         let g = unsafe { &mut *m.current_g };
         g.gc_root_top = saved_root;
+        g.panic_state = saved_panic;
         g.status = GStatus::Runnable;
         m.yield_action = YieldAction::Requeue;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
@@ -342,11 +349,13 @@ extern "C" fn goroutine_entry_trampoline() -> ! {
 
     // Tear down `G` BEFORE leaving mutator state so STW never scans a dead stack.
     let _ = gc::swap_root_top(ptr::null_mut());
+    let _ = panic::swap_panic_state(PanicState::default());
     let (g_ctx_ptr, m_ctx_ptr) = TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("goroutine finish outside M");
         let g = unsafe { &mut *m.current_g };
         g.gc_root_top = ptr::null_mut();
+        g.panic_state = PanicState::default();
         g.status = GStatus::Dead;
         m.yield_action = YieldAction::Finish;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
@@ -394,6 +403,7 @@ pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut 
         entry,
         arg_ptr,
         gc_root_top: ptr::null_mut(),
+        panic_state: PanicState::default(),
         status: GStatus::Runnable,
     });
     let g_ptr = Box::into_raw(g);
@@ -530,7 +540,7 @@ fn worker_loop(p_idx: usize) {
         // `Runnable`, so STW scans `g.gc_root_top`). Only once active do we claim `G`'s root chain
         // and mark `G` as `Running`.
         gc::enter_mutator();
-        let (m_ctx_ptr, g_ctx_ptr, g_root_top) = TLS_MACHINE.with(|cell| {
+        let (m_ctx_ptr, g_ctx_ptr, g_root_top, g_panic) = TLS_MACHINE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let m = opt.as_mut().unwrap();
             m.current_g = g_ptr;
@@ -541,9 +551,11 @@ fn worker_loop(p_idx: usize) {
                 &mut m.m_ctx as *mut CpuContext,
                 &g.ctx as *const CpuContext,
                 g.gc_root_top,
+                std::mem::take(&mut g.panic_state),
             )
         });
         let _ = gc::swap_root_top(g_root_top);
+        let _ = panic::swap_panic_state(g_panic);
 
         // SAFETY: Switches to `G`'s stack until `G` yields, parks, or finishes.
         unsafe {

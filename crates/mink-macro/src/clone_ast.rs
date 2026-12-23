@@ -19,6 +19,7 @@ pub(crate) fn clone_expr(ast: &mut Ast, id: ExprId) -> ExprId {
 
     let new_kind = match kind {
         ExprKind::IntLit(v) => ExprKind::IntLit(v),
+        ExprKind::FloatLit(v) => ExprKind::FloatLit(v),
         ExprKind::BoolLit(v) => ExprKind::BoolLit(v),
         ExprKind::StrLit(s) => ExprKind::StrLit(s),
         ExprKind::Ident(s) => ExprKind::Ident(s),
@@ -206,6 +207,15 @@ pub(crate) fn clone_expr(ast: &mut Ast, id: ExprId) -> ExprId {
             let ni = clone_expr(ast, inner);
             ExprKind::Try(ni)
         }
+        ExprKind::Closure {
+            params,
+            return_type,
+            body,
+        } => ExprKind::Closure {
+            params,
+            return_type,
+            body,
+        },
     };
 
     ast.push_expr(new_kind, span, ctx)
@@ -271,7 +281,8 @@ pub(crate) fn build_macro_jit_ast(src_ast: &Ast) -> Ast {
                     DeclKind::Func { name, .. }
                     | DeclKind::Struct { name, .. }
                     | DeclKind::Enum { name, .. }
-                    | DeclKind::Interface { name, .. } => referenced_names.contains(&name),
+                    | DeclKind::Interface { name, .. }
+                    | DeclKind::Const { name, .. } => referenced_names.contains(&name),
                     DeclKind::Impl {
                         interface,
                         target_type,
@@ -340,6 +351,15 @@ fn type_mentions_ast(ast: &Ast, ty: TypeId, interner: &Interner) -> bool {
                 .iter()
                 .any(|&t| type_mentions_ast(ast, t, interner))
         }
+        TypeKind::Func {
+            params,
+            return_type,
+        } => {
+            ast.type_slice(params)
+                .iter()
+                .any(|&t| type_mentions_ast(ast, t, interner))
+                || return_type.is_some_and(|rt| type_mentions_ast(ast, rt, interner))
+        }
         TypeKind::Assoc { base, .. } => type_mentions_ast(ast, base, interner),
         TypeKind::SelfType | TypeKind::Error => false,
     }
@@ -398,6 +418,12 @@ fn collect_decl_names(ast: &Ast, did: DeclId, out: &mut HashSet<Symbol>) {
                 collect_decl_names(ast, mid, out);
             }
         }
+        DeclKind::Const { ty, value, .. } => {
+            if let Some(t) = ty {
+                collect_type_names(ast, t, out);
+            }
+            collect_expr_names(ast, value, out);
+        }
         DeclKind::Macro { .. } | DeclKind::MacroCall { .. } | DeclKind::Error => {}
     }
 }
@@ -435,6 +461,17 @@ fn collect_type_names(ast: &Ast, ty: TypeId, out: &mut HashSet<Symbol>) {
                 collect_type_names(ast, t, out);
             }
         }
+        TypeKind::Func {
+            params,
+            return_type,
+        } => {
+            for &t in ast.type_slice(params) {
+                collect_type_names(ast, t, out);
+            }
+            if let Some(rt) = return_type {
+                collect_type_names(ast, rt, out);
+            }
+        }
         TypeKind::SelfType | TypeKind::Error => {}
     }
 }
@@ -447,7 +484,19 @@ fn collect_stmt_names(ast: &Ast, id: StmtId, out: &mut HashSet<Symbol>) {
             }
         }
         StmtKind::ShortVarDecl { init, .. } => collect_expr_names(ast, init, out),
-        StmtKind::Assign { target, value } => {
+        StmtKind::VarDecl { ty, init, .. } => {
+            collect_type_names(ast, ty, out);
+            if let Some(e) = init {
+                collect_expr_names(ast, e, out);
+            }
+        }
+        StmtKind::Const { ty, value, .. } => {
+            if let Some(t) = ty {
+                collect_type_names(ast, t, out);
+            }
+            collect_expr_names(ast, value, out);
+        }
+        StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
             collect_expr_names(ast, target, out);
             collect_expr_names(ast, value, out);
         }
@@ -491,11 +540,22 @@ fn collect_stmt_names(ast: &Ast, id: StmtId, out: &mut HashSet<Symbol>) {
                 collect_stmt_names(ast, ast.match_arms.body()[aid.index()], out);
             }
         }
-        StmtKind::For { cond, body } => {
+        StmtKind::For {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_stmt_names(ast, i, out);
+            }
             if let Some(c) = cond {
                 collect_expr_names(ast, c, out);
             }
             collect_stmt_names(ast, body, out);
+            if let Some(p) = post {
+                collect_stmt_names(ast, p, out);
+            }
         }
         StmtKind::ForRange { iter, body, .. } => {
             collect_expr_names(ast, iter, out);
@@ -626,12 +686,30 @@ fn collect_expr_names(ast: &Ast, id: ExprId, out: &mut HashSet<Symbol>) {
                 collect_expr_names(ast, a, out);
             }
         }
+        ExprKind::Closure {
+            params,
+            return_type,
+            body,
+        } => {
+            for &pid in ast.param_slice(params) {
+                collect_type_names(ast, ast.params.ty()[pid.index()], out);
+            }
+            if let Some(rt) = return_type {
+                collect_type_names(ast, rt, out);
+            }
+            collect_stmt_names(ast, body, out);
+        }
         ExprKind::MacroCall { args, .. } => {
             for &a in ast.expr_slice(args) {
                 collect_expr_names(ast, a, out);
             }
         }
-        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::StrLit(_) | ExprKind::SelfValue | ExprKind::Error => {}
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::SelfValue
+        | ExprKind::Error => {}
     }
 }
 
@@ -655,7 +733,9 @@ fn stmt_contains_macro_call(ast: &Ast, id: StmtId) -> bool {
             .iter()
             .any(|&s| stmt_contains_macro_call(ast, s)),
         StmtKind::ShortVarDecl { init, .. } => expr_contains_macro_call(ast, init),
-        StmtKind::Assign { target, value } => {
+        StmtKind::VarDecl { init, .. } => init.is_some_and(|e| expr_contains_macro_call(ast, e)),
+        StmtKind::Const { value, .. } => expr_contains_macro_call(ast, value),
+        StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
             expr_contains_macro_call(ast, target) || expr_contains_macro_call(ast, value)
         }
         StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
@@ -690,9 +770,16 @@ fn stmt_contains_macro_call(ast: &Ast, id: StmtId) -> bool {
                     .iter()
                     .any(|&a| stmt_contains_macro_call(ast, ast.match_arms.body()[a.index()]))
         }
-        StmtKind::For { cond, body } => {
-            cond.is_some_and(|c| expr_contains_macro_call(ast, c))
+        StmtKind::For {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            init.is_some_and(|i| stmt_contains_macro_call(ast, i))
+                || cond.is_some_and(|c| expr_contains_macro_call(ast, c))
                 || stmt_contains_macro_call(ast, body)
+                || post.is_some_and(|p| stmt_contains_macro_call(ast, p))
         }
         StmtKind::ForRange { iter, body, .. } => {
             expr_contains_macro_call(ast, iter) || stmt_contains_macro_call(ast, body)
@@ -749,7 +836,9 @@ fn expr_contains_macro_call(ast: &Ast, id: ExprId) -> bool {
                     .iter()
                     .any(|&a| expr_contains_macro_call(ast, a))
         }
+        ExprKind::Closure { body, .. } => stmt_contains_macro_call(ast, body),
         ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Ident(_)

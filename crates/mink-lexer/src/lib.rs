@@ -29,6 +29,7 @@ pub enum TokenKind {
     Map,
     Range,
     Var,
+    Const,
     True,
     False,
     SelfLower,
@@ -37,6 +38,7 @@ pub enum TokenKind {
     // Identifiers and literals
     Ident(Symbol),
     Int(u64),
+    Float(u64),
     Str(Symbol),
 
     // Operators and punctuation
@@ -53,10 +55,24 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     AmpAmp,
     PipePipe,
     Bang,
     Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
     LArrow,
     FatArrow,
     Question,
@@ -83,6 +99,7 @@ impl TokenKind {
             self,
             Self::Ident(_)
                 | Self::Int(_)
+                | Self::Float(_)
                 | Self::Str(_)
                 | Self::True
                 | Self::False
@@ -123,12 +140,14 @@ impl TokenKind {
             Self::Map => "`map`",
             Self::Range => "`range`",
             Self::Var => "`var`",
+            Self::Const => "`const`",
             Self::True => "`true`",
             Self::False => "`false`",
             Self::SelfLower => "`self`",
             Self::SelfUpper => "`Self`",
             Self::Ident(_) => "identifier",
             Self::Int(_) => "integer literal",
+            Self::Float(_) => "float literal",
             Self::Str(_) => "string literal",
             Self::ColonEq => "`:=`",
             Self::Eq => "`=`",
@@ -143,10 +162,24 @@ impl TokenKind {
             Self::Star => "`*`",
             Self::Slash => "`/`",
             Self::Percent => "`%`",
+            Self::PlusEq => "`+=`",
+            Self::MinusEq => "`-=`",
+            Self::StarEq => "`*=`",
+            Self::SlashEq => "`/=`",
+            Self::PercentEq => "`%=`",
             Self::AmpAmp => "`&&`",
             Self::PipePipe => "`||`",
             Self::Bang => "`!`",
             Self::Amp => "`&`",
+            Self::Pipe => "`|`",
+            Self::Caret => "`^`",
+            Self::Shl => "`<<`",
+            Self::Shr => "`>>`",
+            Self::AmpEq => "`&=`",
+            Self::PipeEq => "`|=`",
+            Self::CaretEq => "`^=`",
+            Self::ShlEq => "`<<=`",
+            Self::ShrEq => "`>>=`",
             Self::LArrow => "`<-`",
             Self::FatArrow => "`=>`",
             Self::Question => "`?`",
@@ -235,7 +268,7 @@ impl<'a> Lexer<'a> {
             }
 
             if b.is_ascii_digit() {
-                self.lex_int(start);
+                self.lex_number(start);
                 continue;
             }
 
@@ -246,11 +279,48 @@ impl<'a> Lexer<'a> {
 
             self.pos += 1;
             let kind = match b {
-                b'+' => TokenKind::Plus,
-                b'-' => TokenKind::Minus,
-                b'*' => TokenKind::Star,
-                b'/' => TokenKind::Slash,
-                b'%' => TokenKind::Percent,
+                b'+' => {
+                    if self.eat(b'=') {
+                        TokenKind::PlusEq
+                    } else {
+                        TokenKind::Plus
+                    }
+                }
+                b'-' => {
+                    if self.eat(b'=') {
+                        TokenKind::MinusEq
+                    } else {
+                        TokenKind::Minus
+                    }
+                }
+                b'*' => {
+                    if self.eat(b'=') {
+                        TokenKind::StarEq
+                    } else {
+                        TokenKind::Star
+                    }
+                }
+                b'/' => {
+                    if self.eat(b'=') {
+                        TokenKind::SlashEq
+                    } else {
+                        TokenKind::Slash
+                    }
+                }
+                b'%' => {
+                    if self.eat(b'=') {
+                        TokenKind::PercentEq
+                    } else {
+                        TokenKind::Percent
+                    }
+                }
+                b'^' => {
+                    if self.eat(b'=') {
+                        TokenKind::CaretEq
+                    } else {
+                        TokenKind::Caret
+                    }
+                }
                 b'(' => TokenKind::LParen,
                 b')' => TokenKind::RParen,
                 b'{' => TokenKind::LBrace,
@@ -290,6 +360,12 @@ impl<'a> Lexer<'a> {
                         TokenKind::LtEq
                     } else if self.eat(b'-') {
                         TokenKind::LArrow
+                    } else if self.eat(b'<') {
+                        if self.eat(b'=') {
+                            TokenKind::ShlEq
+                        } else {
+                            TokenKind::Shl
+                        }
                     } else {
                         TokenKind::Lt
                     }
@@ -297,6 +373,12 @@ impl<'a> Lexer<'a> {
                 b'>' => {
                     if self.eat(b'=') {
                         TokenKind::GtEq
+                    } else if self.eat(b'>') {
+                        if self.eat(b'=') {
+                            TokenKind::ShrEq
+                        } else {
+                            TokenKind::Shr
+                        }
                     } else {
                         TokenKind::Gt
                     }
@@ -304,6 +386,8 @@ impl<'a> Lexer<'a> {
                 b'&' => {
                     if self.eat(b'&') {
                         TokenKind::AmpAmp
+                    } else if self.eat(b'=') {
+                        TokenKind::AmpEq
                     } else {
                         TokenKind::Amp
                     }
@@ -311,14 +395,10 @@ impl<'a> Lexer<'a> {
                 b'|' => {
                     if self.eat(b'|') {
                         TokenKind::PipePipe
+                    } else if self.eat(b'=') {
+                        TokenKind::PipeEq
                     } else {
-                        let span = self.span_from(start);
-                        self.diagnostics.push(
-                            Diagnostic::error("unexpected character `|`")
-                                .with_code("E0001")
-                                .with_label(span, "expected `||` for logical OR"),
-                        );
-                        continue;
+                        TokenKind::Pipe
                     }
                 }
                 _ => {
@@ -427,6 +507,7 @@ impl<'a> Lexer<'a> {
             "map" => TokenKind::Map,
             "range" => TokenKind::Range,
             "var" => TokenKind::Var,
+            "const" => TokenKind::Const,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "self" => TokenKind::SelfLower,
@@ -437,24 +518,110 @@ impl<'a> Lexer<'a> {
         self.emit(kind, span);
     }
 
-    fn lex_int(&mut self, start: usize) {
+    fn lex_number(&mut self, start: usize) {
+        // Radix-prefixed integer literals: 0x..., 0b..., 0o...
+        if self.bytes[start] == b'0' && self.pos + 1 < self.bytes.len() {
+            let prefix = self.bytes[start + 1];
+            let radix = match prefix {
+                b'x' | b'X' => Some(16u32),
+                b'b' | b'B' => Some(2u32),
+                b'o' | b'O' => Some(8u32),
+                _ => None,
+            };
+            if let Some(radix) = radix {
+                self.pos += 2;
+                let digits_start = self.pos;
+                while self.pos < self.bytes.len()
+                    && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
+                {
+                    self.pos += 1;
+                }
+                let span = self.span_from(start);
+                let raw = &self.src[start..self.pos];
+                let cleaned: String = self.src[digits_start..self.pos]
+                    .chars()
+                    .filter(|&c| c != '_')
+                    .collect();
+                match u64::from_str_radix(&cleaned, radix) {
+                    Ok(val) => self.emit(TokenKind::Int(val), span),
+                    Err(_) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("invalid integer literal `{raw}`"))
+                                .with_code("E0003")
+                                .with_label(span, "invalid digits or out of 64-bit range"),
+                        );
+                        self.emit(TokenKind::Int(0), span);
+                    }
+                }
+                return;
+            }
+        }
+
         while self.pos < self.bytes.len()
             && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
         {
             self.pos += 1;
         }
+
+        let mut is_float = false;
+        // Decimal point followed by at least one digit: `3.14`
+        if self.pos + 1 < self.bytes.len()
+            && self.bytes[self.pos] == b'.'
+            && self.bytes[self.pos + 1].is_ascii_digit()
+        {
+            is_float = true;
+            self.pos += 1;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+        }
+        // Optional scientific exponent: `1e5`, `2.5e-3`, `1E+9`
+        if self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b'e' | b'E')
+            && (self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                || (matches!(self.peek_at(1), Some(b'+' | b'-'))
+                    && self.peek_at(2).is_some_and(|c| c.is_ascii_digit())))
+        {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+        }
+
         let span = self.span_from(start);
         let raw = &self.src[start..self.pos];
         let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
-        match cleaned.parse::<u64>() {
-            Ok(val) => self.emit(TokenKind::Int(val), span),
-            Err(_) => {
-                self.diagnostics.push(
-                    Diagnostic::error(format!("integer literal `{raw}` is out of range"))
-                        .with_code("E0003")
-                        .with_label(span, "literal does not fit in 64 bits"),
-                );
-                self.emit(TokenKind::Int(0), span);
+        if is_float {
+            match cleaned.parse::<f64>() {
+                Ok(val) => self.emit(TokenKind::Float(val.to_bits()), span),
+                Err(_) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("invalid float literal `{raw}`"))
+                            .with_code("E0003")
+                            .with_label(span, "float literal could not be parsed"),
+                    );
+                    self.emit(TokenKind::Float(0.0f64.to_bits()), span);
+                }
+            }
+        } else {
+            match cleaned.parse::<u64>() {
+                Ok(val) => self.emit(TokenKind::Int(val), span),
+                Err(_) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("integer literal `{raw}` is out of range"))
+                            .with_code("E0003")
+                            .with_label(span, "literal does not fit in 64 bits"),
+                    );
+                    self.emit(TokenKind::Int(0), span);
+                }
             }
         }
     }

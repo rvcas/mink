@@ -176,6 +176,28 @@ pub(crate) fn swap_root_top(new_top: *mut MinkGcFrame) -> *mut MinkGcFrame {
     with_tls_mutator(|tls| tls.state.root_top.swap(new_top, Ordering::AcqRel))
 }
 
+/// Captures the current thread's `(root_top, frame_depth)` for panic-unwind frame restoration.
+pub(crate) fn current_root_state() -> (*mut MinkGcFrame, usize) {
+    with_tls_mutator(|tls| {
+        (
+            tls.state.root_top.load(Ordering::Acquire),
+            tls.frame_depth.get(),
+        )
+    })
+}
+
+/// Restores the current thread's `(root_top, frame_depth)` after a panic unwinds inner frames.
+pub(crate) fn restore_root_state(root_top: *mut MinkGcFrame, frame_depth: usize) {
+    let should_leave = with_tls_mutator(|tls| {
+        tls.state.root_top.store(root_top, Ordering::Release);
+        tls.frame_depth.set(frame_depth);
+        frame_depth == 0 && !sched::is_on_goroutine() && tls.active.get()
+    });
+    if should_leave {
+        leave_mutator();
+    }
+}
+
 /// Pushes a compiler-allocated [`MinkGcFrame`] onto the current thread/goroutine's root chain.
 ///
 /// # Safety

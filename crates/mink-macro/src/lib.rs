@@ -540,6 +540,9 @@ impl<'a> Expander<'a> {
                             }
                         }
                     }
+                    DeclKind::Const { value, .. } => {
+                        self.expand_expr(pkg_id, value);
+                    }
                     _ => {}
                 }
             }
@@ -778,7 +781,13 @@ impl<'a> Expander<'a> {
                 }
             }
             StmtKind::ShortVarDecl { init, .. } => self.expand_expr(pkg_id, init),
-            StmtKind::Assign { target, value } => {
+            StmtKind::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    self.expand_expr(pkg_id, e);
+                }
+            }
+            StmtKind::Const { value, .. } => self.expand_expr(pkg_id, value),
+            StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
                 self.expand_expr(pkg_id, target);
                 self.expand_expr(pkg_id, value);
             }
@@ -825,9 +834,20 @@ impl<'a> Expander<'a> {
                     self.expand_stmt(pkg_id, body);
                 }
             }
-            StmtKind::For { cond, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.expand_stmt(pkg_id, i);
+                }
                 if let Some(c) = cond {
                     self.expand_expr(pkg_id, c);
+                }
+                if let Some(p) = post {
+                    self.expand_stmt(pkg_id, p);
                 }
                 self.expand_stmt(pkg_id, body);
             }
@@ -953,7 +973,11 @@ impl<'a> Expander<'a> {
                     self.expand_expr(pkg_id, a);
                 }
             }
+            ExprKind::Closure { body, .. } => {
+                self.expand_stmt(pkg_id, body);
+            }
             ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::Ident(_)

@@ -91,6 +91,7 @@ impl<T> IdxRange<T> {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
     AddrOf,
     Deref,
 }
@@ -100,6 +101,7 @@ impl UnaryOp {
         match self {
             Self::Neg => "-",
             Self::Not => "!",
+            Self::BitNot => "^",
             Self::AddrOf => "&",
             Self::Deref => "*",
         }
@@ -113,6 +115,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     NotEq,
     Lt,
@@ -131,6 +138,11 @@ impl BinaryOp {
             Self::Mul => "*",
             Self::Div => "/",
             Self::Mod => "%",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
             Self::Eq => "==",
             Self::NotEq => "!=",
             Self::Lt => "<",
@@ -250,6 +262,12 @@ pub enum DeclKind {
         target_type: TypeId,
         assoc_bindings: IdxRange<AssocTypeBindId>,
         methods: IdxRange<DeclId>,
+    },
+    Const {
+        name: Symbol,
+        name_span: Span,
+        ty: Option<TypeId>,
+        value: ExprId,
     },
     Error,
 }
@@ -416,6 +434,10 @@ pub enum TypeKind {
     },
     Chan(TypeId),
     Ptr(TypeId),
+    Func {
+        params: IdxRange<TypeId>,
+        return_type: Option<TypeId>,
+    },
     Tuple(IdxRange<TypeId>),
     Error,
 }
@@ -435,7 +457,24 @@ pub enum StmtKind {
         name_span: Span,
         init: ExprId,
     },
+    VarDecl {
+        name: Symbol,
+        name_span: Span,
+        ty: TypeId,
+        init: Option<ExprId>,
+    },
+    Const {
+        name: Symbol,
+        name_span: Span,
+        ty: Option<TypeId>,
+        value: ExprId,
+    },
     Assign {
+        target: ExprId,
+        value: ExprId,
+    },
+    CompoundAssign {
+        op: BinaryOp,
         target: ExprId,
         value: ExprId,
     },
@@ -454,7 +493,9 @@ pub enum StmtKind {
         arms: IdxRange<SelectArmId>,
     },
     For {
+        init: Option<StmtId>,
         cond: Option<ExprId>,
+        post: Option<StmtId>,
         body: StmtId,
     },
     ForRange {
@@ -496,6 +537,7 @@ pub struct StmtNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprKind {
     IntLit(u64),
+    FloatLit(u64),
     BoolLit(bool),
     StrLit(Symbol),
     Ident(Symbol),
@@ -563,6 +605,11 @@ pub enum ExprKind {
     Call {
         callee: ExprId,
         args: IdxRange<ExprId>,
+    },
+    Closure {
+        params: IdxRange<ParamId>,
+        return_type: Option<TypeId>,
+        body: StmtId,
     },
     MacroCall {
         pkg: Option<(Symbol, Span)>,
@@ -1508,6 +1555,14 @@ impl Ast {
     pub fn format_expr_source(&self, id: ExprId, interner: &Interner) -> String {
         match self.expr_kind(id) {
             ExprKind::IntLit(v) => v.to_string(),
+            ExprKind::FloatLit(bits) => {
+                let v = f64::from_bits(bits);
+                if v.fract() == 0.0 && v.is_finite() {
+                    format!("{v:.1}")
+                } else {
+                    format!("{v}")
+                }
+            }
             ExprKind::BoolLit(v) => v.to_string(),
             ExprKind::StrLit(sym) => format!("{:?}", interner.resolve(sym)),
             ExprKind::Ident(sym) => interner.resolve(sym).to_owned(),
@@ -1669,6 +1724,31 @@ impl Ast {
                     self.format_expr_source(callee, interner),
                     parts.join(", ")
                 )
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                ..
+            } => {
+                let parts: Vec<String> = self
+                    .param_slice(params)
+                    .iter()
+                    .map(|&pid| {
+                        format!(
+                            "{} {}",
+                            interner.resolve(self.params.name()[pid.index()]),
+                            self.fmt_type_inline(self.params.ty()[pid.index()], interner)
+                        )
+                    })
+                    .collect();
+                match return_type {
+                    Some(rt) => format!(
+                        "fn({}) {} {{ ... }}",
+                        parts.join(", "),
+                        self.fmt_type_inline(rt, interner)
+                    ),
+                    None => format!("fn({}) {{ ... }}", parts.join(", ")),
+                }
             }
             ExprKind::MacroCall {
                 pkg, name, args, ..
@@ -1876,6 +1956,21 @@ impl Ast {
                     self.fmt_decl(mid, interner, indent + 1, out);
                 }
             }
+            DeclKind::Const {
+                name, ty, value, ..
+            } => {
+                if let Some(t) = ty {
+                    let _ = writeln!(
+                        out,
+                        "{pad}Const {} {}",
+                        interner.resolve(name),
+                        self.fmt_type_inline(t, interner)
+                    );
+                } else {
+                    let _ = writeln!(out, "{pad}Const {}", interner.resolve(name));
+                }
+                self.fmt_expr(value, interner, indent + 1, out);
+            }
             DeclKind::Error => {
                 let _ = writeln!(out, "{pad}DeclError");
             }
@@ -1924,6 +2019,24 @@ impl Ast {
             ),
             TypeKind::Chan(elem) => format!("chan {}", self.fmt_type_inline(elem, interner)),
             TypeKind::Ptr(inner) => format!("*{}", self.fmt_type_inline(inner, interner)),
+            TypeKind::Func {
+                params,
+                return_type,
+            } => {
+                let parts: Vec<String> = self
+                    .type_slice(params)
+                    .iter()
+                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .collect();
+                match return_type {
+                    Some(rt) => format!(
+                        "fn({}) {}",
+                        parts.join(", "),
+                        self.fmt_type_inline(rt, interner)
+                    ),
+                    None => format!("fn({})", parts.join(", ")),
+                }
+            }
             TypeKind::Tuple(elems) => {
                 let parts: Vec<String> = self
                     .type_slice(elems)
@@ -1991,6 +2104,32 @@ impl Ast {
                 let _ = writeln!(out, "{pad}ShortVarDecl {}", interner.resolve(name));
                 self.fmt_expr(init, interner, indent + 1, out);
             }
+            StmtKind::VarDecl { name, ty, init, .. } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}VarDecl {} {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(ty, interner)
+                );
+                if let Some(init) = init {
+                    self.fmt_expr(init, interner, indent + 1, out);
+                }
+            }
+            StmtKind::Const {
+                name, ty, value, ..
+            } => {
+                if let Some(t) = ty {
+                    let _ = writeln!(
+                        out,
+                        "{pad}Const {} {}",
+                        interner.resolve(name),
+                        self.fmt_type_inline(t, interner)
+                    );
+                } else {
+                    let _ = writeln!(out, "{pad}Const {}", interner.resolve(name));
+                }
+                self.fmt_expr(value, interner, indent + 1, out);
+            }
             StmtKind::Assign { target, value } => {
                 if let ExprKind::Ident(sym) = self.expr_kind(target) {
                     let _ = writeln!(out, "{pad}Assign {}", interner.resolve(sym));
@@ -2000,6 +2139,11 @@ impl Ast {
                     self.fmt_expr(target, interner, indent + 1, out);
                     self.fmt_expr(value, interner, indent + 1, out);
                 }
+            }
+            StmtKind::CompoundAssign { op, target, value } => {
+                let _ = writeln!(out, "{pad}CompoundAssign({}=)", op.as_str());
+                self.fmt_expr(target, interner, indent + 1, out);
+                self.fmt_expr(value, interner, indent + 1, out);
             }
             StmtKind::Expr(expr) => {
                 let _ = writeln!(out, "{pad}ExprStmt");
@@ -2056,10 +2200,21 @@ impl Ast {
                     self.fmt_stmt(body, interner, indent + 2, out);
                 }
             }
-            StmtKind::For { cond, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
                 let _ = writeln!(out, "{pad}For");
+                if let Some(i) = init {
+                    self.fmt_stmt(i, interner, indent + 1, out);
+                }
                 if let Some(c) = cond {
                     self.fmt_expr(c, interner, indent + 1, out);
+                }
+                if let Some(p) = post {
+                    self.fmt_stmt(p, interner, indent + 1, out);
                 }
                 self.fmt_stmt(body, interner, indent + 1, out);
             }
@@ -2128,6 +2283,14 @@ impl Ast {
         match self.expr_kind(id) {
             ExprKind::IntLit(v) => {
                 let _ = writeln!(out, "{pad}Int({v})");
+            }
+            ExprKind::FloatLit(bits) => {
+                let v = f64::from_bits(bits);
+                if v.fract() == 0.0 && v.is_finite() {
+                    let _ = writeln!(out, "{pad}Float({v:.1})");
+                } else {
+                    let _ = writeln!(out, "{pad}Float({v})");
+                }
             }
             ExprKind::BoolLit(v) => {
                 let _ = writeln!(out, "{pad}Bool({v})");
@@ -2270,6 +2433,29 @@ impl Ast {
                 for &arg in self.expr_slice(args) {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => {
+                let parts: Vec<String> = self
+                    .param_slice(params)
+                    .iter()
+                    .map(|&pid| {
+                        format!(
+                            "{} {}",
+                            interner.resolve(self.params.name()[pid.index()]),
+                            self.fmt_type_inline(self.params.ty()[pid.index()], interner)
+                        )
+                    })
+                    .collect();
+                let ret = match return_type {
+                    Some(rt) => format!(" -> {}", self.fmt_type_inline(rt, interner)),
+                    None => String::new(),
+                };
+                let _ = writeln!(out, "{pad}Closure({}){ret}", parts.join(", "));
+                self.fmt_stmt(body, interner, indent + 1, out);
             }
             ExprKind::MacroCall {
                 pkg, name, args, ..

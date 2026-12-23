@@ -1,0 +1,31 @@
+---
+source: crates/mink-driver/tests/slice8.rs
+---
+=== source ===
+// --- cfg/cfg.mink ---
+package cfg
+
+const PublicLimit = 100
+const secretLimit = 42
+
+// --- main.mink ---
+package main
+
+import "cfg"
+
+fn Read() int {
+    return cfg.PublicLimit + cfg.secretLimit
+}
+
+=== diagnostics ===
+E0261
+
+  × constant `secretLimit` is private to package `cfg`
+   ╭─[main.mink:6:34]
+ 5 │ fn Read() int {
+ 6 │     return cfg.PublicLimit + cfg.secretLimit
+   ·                                  ─────┬─────
+   ·                                       ╰── unexported item cannot be accessed from another package
+ 7 │ }
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter

@@ -1,0 +1,115 @@
+---
+source: crates/mink-driver/tests/slice8.rs
+---
+=== source ===
+package main
+
+const Scale f64 = 2.5
+const Mask = 0xFF & 0b1111_0000
+
+fn Apply(f fn(int) int, x int) int {
+    return f(x)
+}
+
+fn Demo() int {
+    const Step = 2
+    var acc int = 0
+    for i := 0; i < 10; i += Step {
+        if i == 4 {
+            continue
+        }
+        acc += i
+    }
+    add := fn(v int) int {
+        acc += v
+        return acc
+    }
+    defer fn() {
+        recover()
+    }()
+    var x f64 = f64(Apply(add, Mask)) * Scale
+    if x < 0.0 {
+        panic("negative")
+    }
+    return int(x) ^ ^0
+}
+
+=== ast ===
+Package main
+  Const Scale f64
+    Float(2.5)
+  Const Mask
+    Binary(&)
+      Int(255)
+      Int(240)
+  Func Apply(f fn(int) int, x int) -> int
+    Block
+      Return
+        Call
+          Ident(f)
+          Ident(x)
+  Func Demo() -> int
+    Block
+      Const Step
+        Int(2)
+      VarDecl acc int
+        Int(0)
+      For
+        ShortVarDecl i
+          Int(0)
+        Binary(<)
+          Ident(i)
+          Int(10)
+        CompoundAssign(+=)
+          Ident(i)
+          Ident(Step)
+        Block
+          If
+            Binary(==)
+              Ident(i)
+              Int(4)
+            Block
+              Continue
+          CompoundAssign(+=)
+            Ident(acc)
+            Ident(i)
+      ShortVarDecl add
+        Closure(v int) -> int
+          Block
+            CompoundAssign(+=)
+              Ident(acc)
+              Ident(v)
+            Return
+              Ident(acc)
+      Defer
+        Call
+          Closure()
+            Block
+              ExprStmt
+                Call
+                  Ident(recover)
+      VarDecl x f64
+        Binary(*)
+          Call
+            Ident(f64)
+            Call
+              Ident(Apply)
+              Ident(add)
+              Ident(Mask)
+          Ident(Scale)
+      If
+        Binary(<)
+          Ident(x)
+          Float(0.0)
+        Block
+          ExprStmt
+            Call
+              Ident(panic)
+              Str("negative")
+      Return
+        Binary(^)
+          Call
+            Ident(int)
+            Ident(x)
+          Unary(^)
+            Int(0)

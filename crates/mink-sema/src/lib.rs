@@ -14,9 +14,59 @@ use mink_span::{Interner, PkgId, Span, Symbol};
 
 pub use mink_types::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConstId(pub u32);
+
+impl ConstId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Compile-time evaluated constant value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstValue {
+    Int(i64),
+    Uint(u64),
+    Float(u64),
+    Bool(bool),
+    Str(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDef {
+    pub id: ConstId,
+    pub pkg: PkgId,
+    pub name: Symbol,
+    pub name_span: Span,
+    pub ty: TyId,
+    pub value: ConstValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSource {
+    Local(LocalId),
+    OuterCapture(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureInfo {
+    pub source: CaptureSource,
+    /// Value type `T` of the captured variable; the closure env stores a `*T` GC pointer.
+    pub ty: TyId,
+    /// Hidden pointer local (`*T`) in the closure's `func_locals` holding the loaded heap cell ptr.
+    pub local_in_closure: LocalId,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
     Local(LocalId),
+    Capture {
+        cap_ptr_local: LocalId,
+        capture_idx: u32,
+    },
+    Const(ConstId),
     Func(FuncId),
     Struct(StructId),
     Enum(EnumId),
@@ -32,6 +82,9 @@ pub enum BuiltinCall {
     Delete,
     Close,
     Gc,
+    Panic,
+    Recover,
+    Cast(TyId),
     MacroIntrinsic(MacroIntrinsic),
 }
 
@@ -128,6 +181,8 @@ pub struct FuncSig {
     pub return_ty: TyId,
     pub return_span: Span,
     pub body: StmtId,
+    pub is_closure: bool,
+    pub captures: Vec<CaptureInfo>,
 }
 
 impl FuncSig {
@@ -163,6 +218,7 @@ pub struct TypedPackage {
     pub enums: Vec<EnumDef>,
     pub interfaces: Vec<InterfaceDef>,
     pub impls: Vec<InterfaceImpl>,
+    pub consts: Vec<ConstDef>,
     pub functions: Vec<FuncSig>,
     pub decl_to_func: Vec<Option<FuncId>>,
     pub func_locals: Vec<Vec<LocalInfo>>,
@@ -176,6 +232,8 @@ pub struct TypedPackage {
     pub expr_interface_coercions: Vec<Option<InterfaceCoercion>>,
     pub expr_enum_inits: Vec<Option<EnumInitInfo>>,
     pub expr_try: Vec<Option<TryInfo>>,
+    pub expr_const_values: Vec<Option<ConstValue>>,
+    pub expr_closures: Vec<Option<FuncId>>,
     pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
     pub stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
@@ -263,6 +321,8 @@ pub fn check_package_with_mode(
         enums: Vec::new(),
         interfaces: Vec::new(),
         impls: Vec::new(),
+        consts: Vec::new(),
+        const_by_name: HashMap::new(),
         type_by_name: HashMap::new(),
         interface_by_name: HashMap::new(),
         inherent_methods: HashMap::new(),
@@ -280,6 +340,8 @@ pub fn check_package_with_mode(
         expr_interface_coercions: vec![None; ast.exprs.len()],
         expr_enum_inits: vec![None; ast.exprs.len()],
         expr_try: vec![None; ast.exprs.len()],
+        expr_const_values: vec![None; ast.exprs.len()],
+        expr_closures: vec![None; ast.exprs.len()],
         pattern_resolutions: vec![None; ast.patterns.len()],
         stmt_locals: vec![None; ast.stmts.len()],
         stmt_for_range_locals: vec![None; ast.stmts.len()],
@@ -296,6 +358,7 @@ pub fn check_package_with_mode(
         checker.interner,
         checker.diagnostics,
     );
+    checker.collect_consts();
     checker.collect_functions_and_impls();
     checker.check_bodies();
 
@@ -305,6 +368,7 @@ pub fn check_package_with_mode(
         enums: checker.enums,
         interfaces: checker.interfaces,
         impls: checker.impls,
+        consts: checker.consts,
         functions: checker.functions,
         decl_to_func: checker.decl_to_func,
         func_locals: checker.func_locals,
@@ -318,6 +382,8 @@ pub fn check_package_with_mode(
         expr_interface_coercions: checker.expr_interface_coercions,
         expr_enum_inits: checker.expr_enum_inits,
         expr_try: checker.expr_try,
+        expr_const_values: checker.expr_const_values,
+        expr_closures: checker.expr_closures,
         pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
         stmt_for_range_locals: checker.stmt_for_range_locals,
@@ -363,6 +429,8 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) enums: Vec<EnumDef>,
     pub(crate) interfaces: Vec<InterfaceDef>,
     pub(crate) impls: Vec<InterfaceImpl>,
+    pub(crate) consts: Vec<ConstDef>,
+    pub(crate) const_by_name: HashMap<(PkgId, Symbol), ConstId>,
     pub(crate) type_by_name: HashMap<(PkgId, Symbol), OwnerType>,
     pub(crate) interface_by_name: HashMap<(PkgId, Symbol), InterfaceId>,
     pub(crate) inherent_methods: HashMap<(OwnerType, Symbol), FuncId>,
@@ -380,6 +448,8 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) expr_interface_coercions: Vec<Option<InterfaceCoercion>>,
     pub(crate) expr_enum_inits: Vec<Option<EnumInitInfo>>,
     pub(crate) expr_try: Vec<Option<TryInfo>>,
+    pub(crate) expr_const_values: Vec<Option<ConstValue>>,
+    pub(crate) expr_closures: Vec<Option<FuncId>>,
     pub(crate) pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub(crate) stmt_locals: Vec<Option<LocalId>>,
     pub(crate) stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
@@ -816,6 +886,7 @@ impl<'a> PackageChecker<'a> {
                     DeclKind::Struct { .. }
                     | DeclKind::Enum { .. }
                     | DeclKind::Interface { .. }
+                    | DeclKind::Const { .. }
                     | DeclKind::Error => {}
                 }
             }
@@ -960,6 +1031,8 @@ impl<'a> PackageChecker<'a> {
             return_ty,
             return_span,
             body: body_stmt,
+            is_closure: false,
+            captures: Vec::new(),
         });
         if let Some(ow) = inherent_owner {
             self.inherent_methods.insert((ow, name), id);
@@ -1326,6 +1399,25 @@ impl<'a> PackageChecker<'a> {
                     self.types.ptr(inner_ty)
                 }
             }
+            TypeKind::Func {
+                params,
+                return_type,
+            } => {
+                let param_ids: Vec<TypeId> = self.ast.type_slice(params).to_vec();
+                let resolved_params: Vec<TyId> = param_ids
+                    .into_iter()
+                    .map(|t| self.resolve_type(t, scope))
+                    .collect();
+                let ret_ty = match return_type {
+                    Some(rt) => self.resolve_type(rt, scope),
+                    None => TyId::UNIT,
+                };
+                if resolved_params.contains(&TyId::ERROR) || ret_ty == TyId::ERROR {
+                    TyId::ERROR
+                } else {
+                    self.types.func_ty(resolved_params, ret_ty)
+                }
+            }
             TypeKind::Tuple(range) => {
                 let ids: Vec<TypeId> = self.ast.type_slice(range).to_vec();
                 let elems: Vec<TyId> = ids
@@ -1339,6 +1431,362 @@ impl<'a> PackageChecker<'a> {
                 }
             }
             TypeKind::Error => TyId::ERROR,
+        }
+    }
+
+    pub(crate) fn collect_consts(&mut self) {
+        let pkg_decls = self.package_decls();
+        for (pkg, decls) in pkg_decls {
+            let scope = TypeScope::empty(pkg);
+            for decl_id in decls {
+                let DeclKind::Const {
+                    name,
+                    name_span,
+                    ty,
+                    value,
+                } = self.ast.decl_kind(decl_id)
+                else {
+                    continue;
+                };
+                if let Some(&prev_id) = self.const_by_name.get(&(pkg, name)) {
+                    let prev_span = self.consts[prev_id.index()].name_span;
+                    let s = self.interner.resolve(name);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("duplicate constant `{s}`"))
+                            .with_code("E0201")
+                            .with_label(name_span, "redefined here")
+                            .with_label(prev_span, "first defined here"),
+                    );
+                    continue;
+                }
+                let annotated_ty = ty.map(|t| self.resolve_type(t, &scope));
+                if let Some((final_ty, val)) =
+                    self.eval_const_expr(pkg, value, annotated_ty, &HashMap::new())
+                {
+                    let cid = ConstId(self.consts.len() as u32);
+                    self.consts.push(ConstDef {
+                        id: cid,
+                        pkg,
+                        name,
+                        name_span,
+                        ty: final_ty,
+                        value: val,
+                    });
+                    self.const_by_name.insert((pkg, name), cid);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn eval_const_expr(
+        &mut self,
+        pkg: PkgId,
+        expr_id: mink_ast::ExprId,
+        expected: Option<TyId>,
+        local_consts: &HashMap<Symbol, (TyId, ConstValue)>,
+    ) -> Option<(TyId, ConstValue)> {
+        use mink_ast::{BinaryOp, ExprKind, UnaryOp};
+        let span = self.ast.expr_span(expr_id);
+        let raw = match self.ast.expr_kind(expr_id) {
+            ExprKind::IntLit(v) => {
+                let ty = expected
+                    .filter(|&t| self.types.is_integer(t))
+                    .unwrap_or(TyId::INT);
+                if self.types.is_unsigned_int(ty) {
+                    (ty, ConstValue::Uint(v))
+                } else {
+                    (ty, ConstValue::Int(v as i64))
+                }
+            }
+            ExprKind::FloatLit(bits) => {
+                let ty = expected
+                    .filter(|&t| self.types.is_float(t))
+                    .unwrap_or(TyId::F64);
+                (ty, ConstValue::Float(bits))
+            }
+            ExprKind::BoolLit(b) => (TyId::BOOL, ConstValue::Bool(b)),
+            ExprKind::StrLit(sym) => (TyId::STRING, ConstValue::Str(self.interner.resolve(sym).to_owned())),
+            ExprKind::Ident(sym) => {
+                if let Some(found) = local_consts.get(&sym) {
+                    found.clone()
+                } else if let Some(&cid) = self.const_by_name.get(&(pkg, sym)) {
+                    let c = &self.consts[cid.index()];
+                    (c.ty, c.value.clone())
+                } else {
+                    let name = self.interner.resolve(sym);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`{name}` is not a compile-time constant"))
+                            .with_code("E0291")
+                            .with_label(span, "expected a constant expression"),
+                    );
+                    return None;
+                }
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                if let ExprKind::Ident(pkg_alias) = self.ast.expr_kind(base)
+                    && let Some(&target_pkg) = self.pkg_imports[pkg.index()].get(&pkg_alias)
+                    && let Some(&cid) = self.const_by_name.get(&(target_pkg, field))
+                {
+                    self.check_exported(pkg, target_pkg, field, field_span, "constant");
+                    let c = &self.consts[cid.index()];
+                    (c.ty, c.value.clone())
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("expected a compile-time constant expression")
+                            .with_code("E0291")
+                            .with_label(span, "not a constant expression"),
+                    );
+                    return None;
+                }
+            }
+            ExprKind::Unary { op, operand } => {
+                let (ty, val) = self.eval_const_expr(pkg, operand, expected, local_consts)?;
+                match (op, val) {
+                    (UnaryOp::Neg, ConstValue::Int(v)) => (ty, ConstValue::Int(v.wrapping_neg())),
+                    (UnaryOp::Neg, ConstValue::Float(bits)) => {
+                        (ty, ConstValue::Float((-f64::from_bits(bits)).to_bits()))
+                    }
+                    (UnaryOp::Not, ConstValue::Bool(b)) => (TyId::BOOL, ConstValue::Bool(!b)),
+                    (UnaryOp::BitNot, ConstValue::Int(v)) => (ty, ConstValue::Int(!v)),
+                    (UnaryOp::BitNot, ConstValue::Uint(v)) => (ty, ConstValue::Uint(!v)),
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error("unsupported unary operation in constant expression")
+                                .with_code("E0291")
+                                .with_label(span, "cannot evaluate at compile time"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let is_cmp = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                );
+                let operand_exp = if is_cmp { None } else { expected };
+                let (lty, lval) = self.eval_const_expr(pkg, lhs, operand_exp, local_consts)?;
+                let (_rty, rval) = self.eval_const_expr(pkg, rhs, Some(lty), local_consts)?;
+                match (lval, rval) {
+                    (ConstValue::Int(a), ConstValue::Int(b)) => match op {
+                        BinaryOp::Add => (lty, ConstValue::Int(a.wrapping_add(b))),
+                        BinaryOp::Sub => (lty, ConstValue::Int(a.wrapping_sub(b))),
+                        BinaryOp::Mul => (lty, ConstValue::Int(a.wrapping_mul(b))),
+                        BinaryOp::Div if b != 0 => (lty, ConstValue::Int(a.wrapping_div(b))),
+                        BinaryOp::Mod if b != 0 => (lty, ConstValue::Int(a.wrapping_rem(b))),
+                        BinaryOp::BitAnd => (lty, ConstValue::Int(a & b)),
+                        BinaryOp::BitOr => (lty, ConstValue::Int(a | b)),
+                        BinaryOp::BitXor => (lty, ConstValue::Int(a ^ b)),
+                        BinaryOp::Shl => (lty, ConstValue::Int(a.wrapping_shl(b as u32))),
+                        BinaryOp::Shr => (lty, ConstValue::Int(a.wrapping_shr(b as u32))),
+                        BinaryOp::Eq => (TyId::BOOL, ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => (TyId::BOOL, ConstValue::Bool(a != b)),
+                        BinaryOp::Lt => (TyId::BOOL, ConstValue::Bool(a < b)),
+                        BinaryOp::LtEq => (TyId::BOOL, ConstValue::Bool(a <= b)),
+                        BinaryOp::Gt => (TyId::BOOL, ConstValue::Bool(a > b)),
+                        BinaryOp::GtEq => (TyId::BOOL, ConstValue::Bool(a >= b)),
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("invalid constant integer operation")
+                                    .with_code("E0291")
+                                    .with_label(span, "cannot evaluate at compile time"),
+                            );
+                            return None;
+                        }
+                    },
+                    (ConstValue::Uint(a), ConstValue::Uint(b)) => match op {
+                        BinaryOp::Add => (lty, ConstValue::Uint(a.wrapping_add(b))),
+                        BinaryOp::Sub => (lty, ConstValue::Uint(a.wrapping_sub(b))),
+                        BinaryOp::Mul => (lty, ConstValue::Uint(a.wrapping_mul(b))),
+                        BinaryOp::Div if b != 0 => (lty, ConstValue::Uint(a / b)),
+                        BinaryOp::Mod if b != 0 => (lty, ConstValue::Uint(a % b)),
+                        BinaryOp::BitAnd => (lty, ConstValue::Uint(a & b)),
+                        BinaryOp::BitOr => (lty, ConstValue::Uint(a | b)),
+                        BinaryOp::BitXor => (lty, ConstValue::Uint(a ^ b)),
+                        BinaryOp::Shl => (lty, ConstValue::Uint(a.wrapping_shl(b as u32))),
+                        BinaryOp::Shr => (lty, ConstValue::Uint(a.wrapping_shr(b as u32))),
+                        BinaryOp::Eq => (TyId::BOOL, ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => (TyId::BOOL, ConstValue::Bool(a != b)),
+                        BinaryOp::Lt => (TyId::BOOL, ConstValue::Bool(a < b)),
+                        BinaryOp::LtEq => (TyId::BOOL, ConstValue::Bool(a <= b)),
+                        BinaryOp::Gt => (TyId::BOOL, ConstValue::Bool(a > b)),
+                        BinaryOp::GtEq => (TyId::BOOL, ConstValue::Bool(a >= b)),
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("invalid constant unsigned integer operation")
+                                    .with_code("E0291")
+                                    .with_label(span, "cannot evaluate at compile time"),
+                            );
+                            return None;
+                        }
+                    },
+                    (ConstValue::Float(ab), ConstValue::Float(bb)) => {
+                        let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
+                        match op {
+                            BinaryOp::Add => (lty, ConstValue::Float((a + b).to_bits())),
+                            BinaryOp::Sub => (lty, ConstValue::Float((a - b).to_bits())),
+                            BinaryOp::Mul => (lty, ConstValue::Float((a * b).to_bits())),
+                            BinaryOp::Div => (lty, ConstValue::Float((a / b).to_bits())),
+                            BinaryOp::Eq => (TyId::BOOL, ConstValue::Bool(a == b)),
+                            BinaryOp::NotEq => (TyId::BOOL, ConstValue::Bool(a != b)),
+                            BinaryOp::Lt => (TyId::BOOL, ConstValue::Bool(a < b)),
+                            BinaryOp::LtEq => (TyId::BOOL, ConstValue::Bool(a <= b)),
+                            BinaryOp::Gt => (TyId::BOOL, ConstValue::Bool(a > b)),
+                            BinaryOp::GtEq => (TyId::BOOL, ConstValue::Bool(a >= b)),
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error("invalid constant float operation")
+                                        .with_code("E0291")
+                                        .with_label(span, "cannot evaluate at compile time"),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    (ConstValue::Bool(a), ConstValue::Bool(b)) => match op {
+                        BinaryOp::And => (TyId::BOOL, ConstValue::Bool(a && b)),
+                        BinaryOp::Or => (TyId::BOOL, ConstValue::Bool(a || b)),
+                        BinaryOp::Eq => (TyId::BOOL, ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => (TyId::BOOL, ConstValue::Bool(a != b)),
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("invalid constant bool operation")
+                                    .with_code("E0291")
+                                    .with_label(span, "cannot evaluate at compile time"),
+                            );
+                            return None;
+                        }
+                    },
+                    (ConstValue::Str(a), ConstValue::Str(b)) => match op {
+                        BinaryOp::Add => (TyId::STRING, ConstValue::Str(format!("{a}{b}"))),
+                        BinaryOp::Eq => (TyId::BOOL, ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => (TyId::BOOL, ConstValue::Bool(a != b)),
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("invalid constant string operation")
+                                    .with_code("E0291")
+                                    .with_label(span, "cannot evaluate at compile time"),
+                            );
+                            return None;
+                        }
+                    },
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error("mismatched operand types in constant expression")
+                                .with_code("E0291")
+                                .with_label(span, "incompatible constant operand types"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let arg_ids: Vec<_> = self.ast.expr_slice(args).to_vec();
+                if let ExprKind::Ident(sym) = self.ast.expr_kind(callee)
+                    && let Some(target_ty) = self.primitive_numeric_ty(sym)
+                    && arg_ids.len() == 1
+                {
+                    let (_, val) = self.eval_const_expr(pkg, arg_ids[0], None, local_consts)?;
+                    let casted = match val {
+                        ConstValue::Int(v) => {
+                            if self.types.is_float(target_ty) {
+                                ConstValue::Float((v as f64).to_bits())
+                            } else if self.types.is_unsigned_int(target_ty) {
+                                ConstValue::Uint(v as u64)
+                            } else {
+                                ConstValue::Int(v)
+                            }
+                        }
+                        ConstValue::Uint(v) => {
+                            if self.types.is_float(target_ty) {
+                                ConstValue::Float((v as f64).to_bits())
+                            } else if self.types.is_unsigned_int(target_ty) {
+                                ConstValue::Uint(v)
+                            } else {
+                                ConstValue::Int(v as i64)
+                            }
+                        }
+                        ConstValue::Float(bits) => {
+                            let f = f64::from_bits(bits);
+                            if self.types.is_float(target_ty) {
+                                ConstValue::Float(bits)
+                            } else if self.types.is_unsigned_int(target_ty) {
+                                ConstValue::Uint(f as u64)
+                            } else {
+                                ConstValue::Int(f as i64)
+                            }
+                        }
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot cast non-numeric value in constant")
+                                    .with_code("E0291")
+                                    .with_label(span, "expected numeric constant"),
+                            );
+                            return None;
+                        }
+                    };
+                    (target_ty, casted)
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("function call is not allowed in a constant expression")
+                            .with_code("E0291")
+                            .with_label(span, "expected a compile-time constant"),
+                    );
+                    return None;
+                }
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error("expected a compile-time constant expression")
+                        .with_code("E0291")
+                        .with_label(span, "cannot be evaluated at compile time"),
+                );
+                return None;
+            }
+        };
+
+        if let Some(exp) = expected
+            && exp != TyId::ERROR
+            && raw.0 != exp
+        {
+            let exp_s = self.ty_name(exp);
+            let got_s = self.ty_name(raw.0);
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "mismatched constant type: expected `{exp_s}`, found `{got_s}`"
+                ))
+                .with_code("E0206")
+                .with_label(span, format!("expected `{exp_s}`")),
+            );
+            return None;
+        }
+        Some(raw)
+    }
+
+    pub(crate) fn primitive_numeric_ty(&self, sym: Symbol) -> Option<TyId> {
+        match self.interner.resolve(sym) {
+            "int" => Some(TyId::INT),
+            "uint" => Some(TyId::UINT),
+            "i8" => Some(TyId::I8),
+            "i16" => Some(TyId::I16),
+            "i32" => Some(TyId::I32),
+            "i64" => Some(TyId::I64),
+            "u8" | "byte" => Some(TyId::U8),
+            "u16" => Some(TyId::U16),
+            "u32" => Some(TyId::U32),
+            "u64" => Some(TyId::U64),
+            "f32" => Some(TyId::F32),
+            "f64" => Some(TyId::F64),
+            _ => None,
         }
     }
 

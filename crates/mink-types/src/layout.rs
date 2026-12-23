@@ -335,6 +335,7 @@ pub fn layout_of(
         | TyKind::U64
         | TyKind::F64
         | TyKind::IntVar(_)
+        | TyKind::FloatVar(_)
         | TyKind::Ast => TypeLayout {
             size: 8,
             align: 8,
@@ -346,6 +347,13 @@ pub fn layout_of(
             align: 8,
             field_offsets: Vec::new(),
             ptr_bitmap: 1,
+        },
+        // First-class function / closure fat pointer: (fn_ptr: *const () @ 0, env_ptr: *mut u8 @ 8).
+        TyKind::Func { .. } => TypeLayout {
+            size: 16,
+            align: 8,
+            field_offsets: vec![0, 8],
+            ptr_bitmap: 0b10,
         },
         // Immutable string fat value: (ptr: *u8 @ 0, len: int @ 8).
         TyKind::String => TypeLayout {

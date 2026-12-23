@@ -183,6 +183,7 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
         match node {
             HostNode::Expr(eid) => match ast.expr_kind(*eid) {
                 ExprKind::IntLit(_) => "int",
+                ExprKind::FloatLit(_) => "float",
                 ExprKind::BoolLit(_) => "bool",
                 ExprKind::StrLit(_) => "string",
                 ExprKind::Ident(_) => "ident",
@@ -200,6 +201,7 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
                 ExprKind::Unary { .. } => "unary",
                 ExprKind::Binary { .. } => "binary",
                 ExprKind::Call { .. } => "call",
+                ExprKind::Closure { .. } => "closure",
                 ExprKind::GenericInst { .. } => "generic_inst",
                 ExprKind::MacroCall { .. } => "macro_call",
                 ExprKind::Recv(_) => "recv",
@@ -214,6 +216,7 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
                 DeclKind::Interface { .. } => "interface",
                 DeclKind::Func { .. } => "fn",
                 DeclKind::Impl { .. } => "impl",
+                DeclKind::Const { .. } => "const",
                 DeclKind::Macro { .. } => "macro",
                 DeclKind::MacroCall { .. } => "macro_call",
                 DeclKind::Error => "error",

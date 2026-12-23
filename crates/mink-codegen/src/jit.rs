@@ -8,8 +8,9 @@ use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
 
 use crate::lower::{
-    declare_all_functions, declare_all_go_thunks, declare_all_vtables, declare_runtime_helpers,
-    define_all_go_thunks, define_all_vtables, lower_function,
+    declare_all_fn_wrappers, declare_all_functions, declare_all_go_thunks, declare_all_vtables,
+    declare_runtime_helpers, define_all_fn_wrappers, define_all_go_thunks, define_all_vtables,
+    lower_function,
 };
 
 /// In-process Cranelift JIT compiled program sharing the exact same CLIF
@@ -71,6 +72,7 @@ impl JitProgram {
         let mut module = JITModule::new(jit_builder);
         let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
         let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
+        let fn_wrappers = declare_all_fn_wrappers(pkg, &mut module, diagnostics)?;
         let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
         let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
@@ -86,6 +88,7 @@ impl JitProgram {
                 &mut module,
                 &func_ids,
                 &vtable_ids,
+                &fn_wrappers,
                 &go_thunks,
                 &rt,
                 &mut ctx,
@@ -109,6 +112,15 @@ impl JitProgram {
             &mut module,
             &func_ids,
             &vtable_ids,
+            &mut ctx,
+            &mut fb_ctx,
+            diagnostics,
+        )?;
+        define_all_fn_wrappers(
+            pkg,
+            &mut module,
+            &func_ids,
+            &fn_wrappers,
             &mut ctx,
             &mut fb_ctx,
             diagnostics,
@@ -168,6 +180,20 @@ impl JitProgram {
         // SAFETY: Caller invokes a compiled 1-arg `(i32) -> i32` Mink function.
         let func: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(ptr) };
         func(a)
+    }
+
+    pub fn call_f64(&self, name: &str) -> f64 {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Caller invokes a compiled 0-arg `() -> f64` Mink function.
+        let func: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
+        func()
+    }
+
+    pub fn call_f32(&self, name: &str) -> f32 {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Caller invokes a compiled 0-arg `() -> f32` Mink function.
+        let func: extern "C" fn() -> f32 = unsafe { std::mem::transmute(ptr) };
+        func()
     }
 
     pub fn call_bool(&self, name: &str) -> bool {

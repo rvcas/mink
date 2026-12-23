@@ -40,10 +40,10 @@ function u0:0(i64, i64) -> i64 system_v {
     sig6 = () system_v
     sig7 = () system_v
     fn0 = u0:2 sig0
-    fn1 = u0:17 sig1
-    fn2 = u0:22 sig2
-    fn3 = u0:24 sig3
-    fn4 = u0:25 sig4
+    fn1 = u0:22 sig1
+    fn2 = u0:27 sig2
+    fn3 = u0:29 sig3
+    fn4 = u0:30 sig4
     fn5 = u0:4 sig5
     fn6 = u0:3 sig6
     fn7 = u0:3 sig7

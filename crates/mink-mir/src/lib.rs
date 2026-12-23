@@ -4,7 +4,8 @@ use std::fmt::Write;
 use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
 use mink_mono::{MonoFuncId, MonoPlan, VtableId};
 use mink_sema::{
-    BuiltinCall, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
+    BuiltinCall, CaptureSource, ConstValue, MethodDispatch, ReceiverMode, Resolution,
+    ResolvedPattern, TypedPackage,
 };
 use mink_span::Interner;
 use mink_types::{
@@ -97,9 +98,18 @@ impl MirPackage {
                 let parts: Vec<String> = elems.iter().map(|&e| self.format_ty(e)).collect();
                 format!("({})", parts.join(", "))
             }
+            TyKind::Func { params, ret } => {
+                let parts: Vec<String> = params.iter().map(|&p| self.format_ty(p)).collect();
+                if *ret == TyId::UNIT {
+                    format!("fn({})", parts.join(", "))
+                } else {
+                    format!("fn({}) {}", parts.join(", "), self.format_ty(*ret))
+                }
+            }
             TyKind::Param(idx, _) => format!("P{idx}"),
             TyKind::Assoc { base, .. } => format!("{}.Assoc", self.format_ty(*base)),
             TyKind::IntVar(_) => "{integer}".to_owned(),
+            TyKind::FloatVar(_) => "{float}".to_owned(),
             TyKind::TypeVar(_) => "_".to_owned(),
             TyKind::Error => "<error>".to_owned(),
         }
@@ -110,10 +120,13 @@ impl MirPackage {
 pub struct MirFunction {
     pub id: MonoFuncId,
     pub name: String,
+    pub is_closure: bool,
+    pub captures: Vec<LocalId>,
     pub params: Vec<LocalId>,
     pub locals: Vec<MirLocal>,
     pub return_ty: TyId,
     pub blocks: Vec<BasicBlock>,
+    pub panic_unwind_bb: Option<BlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +174,10 @@ pub enum GoTarget {
         receiver: Operand,
         interface: InterfaceId,
         method_idx: u32,
+    },
+    Indirect {
+        callee: Operand,
+        ret_ty: TyId,
     },
 }
 
@@ -214,6 +231,8 @@ pub enum MirStmt {
         chan: Operand,
     },
     GcCollect,
+    PanicLeave,
+    PanicRethrow,
     MacroIntrinsicVoid {
         kind: MacroIntrinsic,
         args: Vec<Operand>,
@@ -223,6 +242,7 @@ pub enum MirStmt {
 #[derive(Debug, Clone)]
 pub enum Rvalue {
     Use(Operand),
+    ZeroInit,
     Unary {
         op: UnaryOp,
         operand: Operand,
@@ -231,6 +251,11 @@ pub enum Rvalue {
         op: BinaryOp,
         lhs: Operand,
         rhs: Operand,
+    },
+    Cast {
+        operand: Operand,
+        src_ty: TyId,
+        dst_ty: TyId,
     },
     AddrOf(Place),
     Aggregate(Vec<Operand>),
@@ -247,6 +272,14 @@ pub enum Rvalue {
         value_ty: TyId,
         via_ptr: bool,
     },
+    MakeClosure {
+        func: MonoFuncId,
+        captures: Vec<Operand>,
+    },
+    MakeFnValue {
+        func: MonoFuncId,
+    },
+    Recover,
     StrLit(String),
     StrConcat {
         lhs: Operand,
@@ -316,6 +349,7 @@ pub enum Rvalue {
 pub enum Operand {
     Place(Place),
     ConstInt(i64, TyId),
+    ConstFloat(u64, TyId),
     ConstBool(bool),
 }
 
@@ -333,6 +367,15 @@ pub enum Terminator {
         dst: Option<LocalId>,
         next: BlockId,
     },
+    /// Indirect call through a 16-byte `fn(...)` fat pointer `{ fn_ptr, env_ptr }`.
+    CallIndirect {
+        callee: Operand,
+        args: Vec<Operand>,
+        param_tys: Vec<TyId>,
+        ret_ty: TyId,
+        dst: Option<LocalId>,
+        next: BlockId,
+    },
     /// Dynamic fat-pointer interface method call through the receiver's vtable.
     VtableCall {
         receiver: Operand,
@@ -342,15 +385,24 @@ pub enum Terminator {
         dst: Option<LocalId>,
         next: BlockId,
     },
+    PanicRaise {
+        msg: Operand,
+    },
     Return(Option<Operand>),
     Unreachable,
 }
 
+#[derive(Clone)]
 enum DeferTarget {
     Direct(MonoFuncId),
     Dynamic {
         interface: InterfaceId,
         method_idx: u32,
+    },
+    Indirect {
+        callee_local: LocalId,
+        param_tys: Vec<TyId>,
+        ret_ty: TyId,
     },
 }
 
@@ -419,6 +471,7 @@ pub fn lower_package(
             .collect();
         let param_count = sig.total_param_count();
         let params: Vec<LocalId> = (0..param_count).map(|i| LocalId(i as u32)).collect();
+        let captures: Vec<LocalId> = sig.captures.iter().map(|c| c.local_in_closure).collect();
 
         let mut defer_stmts = Vec::new();
         collect_defer_stmts(ast, sig.body, &mut defer_stmts);
@@ -428,6 +481,7 @@ pub fn lower_package(
             typed,
             plan,
             interner,
+            orig_func: mono.orig_func,
             mono_id: mono.id,
             type_args: &mono.type_args,
             types: &mut types,
@@ -455,14 +509,39 @@ pub fn lower_package(
             }
         }
 
+        let panic_unwind_bb = if builder.defers.is_empty() {
+            None
+        } else {
+            let unwind_bb = builder.new_block();
+            builder.current = unwind_bb;
+            builder.emit_defer_chain();
+            builder.push_stmt(MirStmt::PanicRethrow);
+            if concrete_return_ty == TyId::UNIT {
+                builder.terminate(Terminator::Return(None));
+            } else {
+                let zero_ret = builder.new_temp(concrete_return_ty);
+                builder.push_stmt(MirStmt::Assign {
+                    dst: Place::local(zero_ret),
+                    rvalue: Rvalue::ZeroInit,
+                });
+                builder.terminate(Terminator::Return(Some(Operand::Place(Place::local(
+                    zero_ret,
+                )))));
+            }
+            Some(unwind_bb)
+        };
+
         let blocks = builder.blocks;
         functions.push(MirFunction {
             id: mono.id,
             name: mono.link_name.clone(),
+            is_closure: sig.is_closure,
+            captures,
             params,
             locals,
             return_ty: concrete_return_ty,
             blocks,
+            panic_unwind_bb,
         });
     }
 
@@ -523,6 +602,7 @@ struct FnBuilder<'a> {
     typed: &'a TypedPackage,
     plan: &'a MonoPlan,
     interner: &'a Interner,
+    orig_func: mink_sema::FuncId,
     mono_id: MonoFuncId,
     type_args: &'a [TyId],
     types: &'a mut TypeArena,
@@ -579,19 +659,34 @@ impl<'a> FnBuilder<'a> {
         };
 
         let (target, param_tys): (DeferTarget, Vec<TyId>) = match self.ast.expr_kind(expr) {
-            ExprKind::Call { .. } => {
-                let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, expr)) else {
-                    return;
-                };
-                let mono = &self.plan.functions[callee_mono.index()];
-                let sig = &self.typed.functions[mono.orig_func.index()];
-                let param_count = sig.total_param_count();
-                let tys = self.typed.func_locals[sig.id.index()]
-                    .iter()
-                    .take(param_count)
-                    .map(|p| substitute_ty(self.types, p.ty, &mono.type_args, &self.typed.impls))
-                    .collect();
-                (DeferTarget::Direct(callee_mono), tys)
+            ExprKind::Call { callee, .. } => {
+                if let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, expr)) {
+                    let mono = &self.plan.functions[callee_mono.index()];
+                    let sig = &self.typed.functions[mono.orig_func.index()];
+                    let param_count = sig.total_param_count();
+                    let tys = self.typed.func_locals[sig.id.index()]
+                        .iter()
+                        .take(param_count)
+                        .map(|p| {
+                            substitute_ty(self.types, p.ty, &mono.type_args, &self.typed.impls)
+                        })
+                        .collect();
+                    (DeferTarget::Direct(callee_mono), tys)
+                } else {
+                    let callee_ty = self.expr_ty(callee);
+                    let TyKind::Func { params, ret } = self.types.kind(callee_ty).clone() else {
+                        return;
+                    };
+                    let callee_local = self.new_temp(callee_ty);
+                    (
+                        DeferTarget::Indirect {
+                            callee_local,
+                            param_tys: params.clone(),
+                            ret_ty: ret,
+                        },
+                        params,
+                    )
+                }
             }
             ExprKind::MethodCall { .. } => {
                 let Some(mc) = self.typed.expr_method_calls[expr.index()] else {
@@ -676,21 +771,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    fn emit_return(&mut self, val: Option<Operand>) {
-        if self.defers.is_empty() {
-            self.terminate(Terminator::Return(val));
-            return;
-        }
-
-        let saved_ret = val.map(|op| {
-            let tmp = self.new_temp(self.return_ty);
-            self.push_stmt(MirStmt::Assign {
-                dst: Place::local(tmp),
-                rvalue: Rvalue::Use(op),
-            });
-            Operand::Place(Place::local(tmp))
-        });
-
+    fn emit_defer_chain(&mut self) {
         for idx in (0..self.defers.len()).rev() {
             let flag = self.defers[idx].active_flag;
             let args: Vec<Operand> = self.defers[idx]
@@ -698,6 +779,7 @@ impl<'a> FnBuilder<'a> {
                 .iter()
                 .map(|&l| Operand::Place(Place::local(l)))
                 .collect();
+            let target = self.defers[idx].target.clone();
 
             let run_bb = self.new_block();
             let next_bb = self.new_block();
@@ -709,7 +791,7 @@ impl<'a> FnBuilder<'a> {
             });
 
             self.current = run_bb;
-            match self.defers[idx].target {
+            match target {
                 DeferTarget::Direct(callee) => {
                     self.terminate(Terminator::Call {
                         callee,
@@ -734,11 +816,43 @@ impl<'a> FnBuilder<'a> {
                         next: next_bb,
                     });
                 }
+                DeferTarget::Indirect {
+                    callee_local,
+                    param_tys,
+                    ret_ty,
+                } => {
+                    self.terminate(Terminator::CallIndirect {
+                        callee: Operand::Place(Place::local(callee_local)),
+                        args,
+                        param_tys,
+                        ret_ty,
+                        dst: None,
+                        next: next_bb,
+                    });
+                }
             }
 
             self.current = next_bb;
         }
+    }
 
+    fn emit_return(&mut self, val: Option<Operand>) {
+        if self.defers.is_empty() {
+            self.terminate(Terminator::Return(val));
+            return;
+        }
+
+        let saved_ret = val.map(|op| {
+            let tmp = self.new_temp(self.return_ty);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(tmp),
+                rvalue: Rvalue::Use(op),
+            });
+            Operand::Place(Place::local(tmp))
+        });
+
+        self.push_stmt(MirStmt::PanicLeave);
+        self.emit_defer_chain();
         self.terminate(Terminator::Return(saved_ret));
     }
 
@@ -766,6 +880,18 @@ impl<'a> FnBuilder<'a> {
                     self.lower_expr_into(init, Place::local(dst));
                 }
             }
+            StmtKind::VarDecl { init, .. } => {
+                if let (Some(init), Some(dst)) = (init, self.typed.stmt_locals[id.index()]) {
+                    if self.locals[dst.index()].storage == Storage::Heap {
+                        let ty = self.locals[dst.index()].ty;
+                        let layout =
+                            layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
+                        self.push_stmt(MirStmt::HeapAlloc { dst, layout });
+                    }
+                    self.lower_expr_into(init, Place::local(dst));
+                }
+            }
+            StmtKind::Const { .. } => {}
             StmtKind::Assign { target, value } => {
                 if let ExprKind::Index { base, index } = self.ast.expr_kind(target) {
                     let base_ty = self.expr_ty(base);
@@ -785,6 +911,32 @@ impl<'a> FnBuilder<'a> {
                 }
                 let dst = self.lower_place(target);
                 self.lower_expr_into(value, dst);
+            }
+            StmtKind::CompoundAssign { op, target, value } => {
+                let target_ty = self.expr_ty(target);
+                let dst = self.lower_place(target);
+                let rhs = self.lower_expr(value);
+                let tmp = self.new_temp(target_ty);
+                let rvalue = if target_ty == TyId::STRING && op == BinaryOp::Add {
+                    Rvalue::StrConcat {
+                        lhs: Operand::Place(dst.clone()),
+                        rhs,
+                    }
+                } else {
+                    Rvalue::Binary {
+                        op,
+                        lhs: Operand::Place(dst.clone()),
+                        rhs,
+                    }
+                };
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(tmp),
+                    rvalue,
+                });
+                self.push_stmt(MirStmt::Assign {
+                    dst,
+                    rvalue: Rvalue::Use(Operand::Place(Place::local(tmp))),
+                });
             }
             StmtKind::Expr(expr) => {
                 let _ = self.lower_expr(expr);
@@ -921,6 +1073,15 @@ impl<'a> FnBuilder<'a> {
                 let Some(&slot_idx) = self.defer_stmt_to_slot.get(&id) else {
                     return;
                 };
+                if let DeferTarget::Indirect { callee_local, .. } = self.defers[slot_idx].target
+                    && let ExprKind::Call { callee, .. } = self.ast.expr_kind(expr)
+                {
+                    let callee_op = self.lower_expr(callee);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(callee_local),
+                        rvalue: Rvalue::Use(callee_op),
+                    });
+                }
                 let arg_ops = self.lower_call_args_for_defer(expr);
                 let arg_locals = self.defers[slot_idx].arg_locals.clone();
                 let flag = self.defers[slot_idx].active_flag;
@@ -1004,9 +1165,22 @@ impl<'a> FnBuilder<'a> {
                     self.terminate(Terminator::Unreachable);
                 }
             }
-            StmtKind::For { cond, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(init_stmt) = init {
+                    self.lower_stmt(init_stmt);
+                }
                 let head_bb = self.new_block();
                 let body_bb = self.new_block();
+                let post_bb = if post.is_some() {
+                    Some(self.new_block())
+                } else {
+                    None
+                };
                 let exit_bb = self.new_block();
 
                 self.terminate(Terminator::Goto(head_bb));
@@ -1026,16 +1200,25 @@ impl<'a> FnBuilder<'a> {
                     }
                 }
 
+                let continue_target = post_bb.unwrap_or(head_bb);
                 self.loop_stack.push(LoopTargets {
-                    continue_bb: head_bb,
+                    continue_bb: continue_target,
                     break_bb: exit_bb,
                 });
                 self.current = body_bb;
                 self.lower_stmt(body);
                 if !self.is_terminated(self.current) {
-                    self.terminate(Terminator::Goto(head_bb));
+                    self.terminate(Terminator::Goto(continue_target));
                 }
                 self.loop_stack.pop();
+
+                if let (Some(p_bb), Some(post_stmt)) = (post_bb, post) {
+                    self.current = p_bb;
+                    self.lower_stmt(post_stmt);
+                    if !self.is_terminated(self.current) {
+                        self.terminate(Terminator::Goto(head_bb));
+                    }
+                }
 
                 self.current = exit_bb;
             }
@@ -1513,6 +1696,10 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 match self.typed.expr_resolutions[id.index()] {
                     Some(Resolution::Local(lid)) => Place::local(lid),
+                    Some(Resolution::Capture { cap_ptr_local, .. }) => Place {
+                        base: cap_ptr_local,
+                        projections: vec![Projection::Deref],
+                    },
                     _ => Place::local(LocalId(0)),
                 }
             }
@@ -1684,6 +1871,23 @@ impl<'a> FnBuilder<'a> {
     fn lower_expr_raw(&mut self, id: ExprId) -> Operand {
         let ty = self.expr_ty(id);
 
+        if let Some(cv) = self.typed.expr_const_values[id.index()].clone() {
+            return match cv {
+                ConstValue::Int(v) => Operand::ConstInt(v, ty),
+                ConstValue::Uint(v) => Operand::ConstInt(v as i64, ty),
+                ConstValue::Float(bits) => Operand::ConstFloat(bits, ty),
+                ConstValue::Bool(b) => Operand::ConstBool(b),
+                ConstValue::Str(s) => {
+                    let dst = self.new_temp(TyId::STRING);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::StrLit(s),
+                    });
+                    Operand::Place(Place::local(dst))
+                }
+            };
+        }
+
         if let Some(enum_init) = self.typed.expr_enum_inits[id.index()] {
             let fields = self.lower_enum_init_fields(id);
             let dst = self.new_temp(ty);
@@ -1699,6 +1903,7 @@ impl<'a> FnBuilder<'a> {
 
         match self.ast.expr_kind(id) {
             ExprKind::IntLit(v) => Operand::ConstInt(v as i64, ty),
+            ExprKind::FloatLit(bits) => Operand::ConstFloat(bits, ty),
             ExprKind::BoolLit(v) => Operand::ConstBool(v),
             ExprKind::StrLit(sym) => {
                 let text = self.interner.resolve(sym).to_owned();
@@ -1712,10 +1917,38 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 match self.typed.expr_resolutions[id.index()] {
                     Some(Resolution::Local(lid)) => Operand::Place(Place::local(lid)),
+                    Some(Resolution::Capture { cap_ptr_local, .. }) => Operand::Place(Place {
+                        base: cap_ptr_local,
+                        projections: vec![Projection::Deref],
+                    }),
+                    Some(Resolution::Func(_)) => {
+                        let callee = self.plan.call_targets[&(self.mono_id, id)];
+                        let dst = self.new_temp(ty);
+                        self.push_stmt(MirStmt::Assign {
+                            dst: Place::local(dst),
+                            rvalue: Rvalue::MakeFnValue { func: callee },
+                        });
+                        Operand::Place(Place::local(dst))
+                    }
                     _ => Operand::ConstInt(0, TyId::INT),
                 }
             }
-            ExprKind::GenericInst { base, .. } => self.lower_expr_raw(base),
+            ExprKind::GenericInst { base, .. } => {
+                if matches!(
+                    self.typed.expr_resolutions[id.index()],
+                    Some(Resolution::Func(_))
+                ) {
+                    let callee = self.plan.call_targets[&(self.mono_id, id)];
+                    let dst = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::MakeFnValue { func: callee },
+                    });
+                    Operand::Place(Place::local(dst))
+                } else {
+                    self.lower_expr_raw(base)
+                }
+            }
             ExprKind::Tuple(elems) => {
                 let ops: Vec<Operand> = self
                     .ast
@@ -1887,7 +2120,24 @@ impl<'a> FnBuilder<'a> {
                 });
                 Operand::Place(Place::local(dst))
             }
-            ExprKind::Field { .. } | ExprKind::TupleIndex { .. } => {
+            ExprKind::Field { .. } => {
+                if matches!(
+                    self.typed.expr_resolutions[id.index()],
+                    Some(Resolution::Func(_))
+                ) {
+                    let callee = self.plan.call_targets[&(self.mono_id, id)];
+                    let dst = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::MakeFnValue { func: callee },
+                    });
+                    Operand::Place(Place::local(dst))
+                } else {
+                    let place = self.lower_place(id);
+                    Operand::Place(place)
+                }
+            }
+            ExprKind::TupleIndex { .. } => {
                 let place = self.lower_place(id);
                 Operand::Place(place)
             }
@@ -2165,6 +2415,34 @@ impl<'a> FnBuilder<'a> {
                             });
                             Operand::ConstInt(0, TyId::UNIT)
                         }
+                        BuiltinCall::Panic => {
+                            let msg = self.lower_expr(arg_ids[0]);
+                            self.terminate(Terminator::PanicRaise { msg });
+                            Operand::ConstInt(0, TyId::UNIT)
+                        }
+                        BuiltinCall::Recover => {
+                            let dst = self.new_temp(ty);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(dst),
+                                rvalue: Rvalue::Recover,
+                            });
+                            Operand::Place(Place::local(dst))
+                        }
+                        BuiltinCall::Cast(raw_dst_ty) => {
+                            let dst_ty = self.sub_ty(raw_dst_ty);
+                            let src_ty = self.expr_ty(arg_ids[0]);
+                            let op = self.lower_expr(arg_ids[0]);
+                            let dst = self.new_temp(dst_ty);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(dst),
+                                rvalue: Rvalue::Cast {
+                                    operand: op,
+                                    src_ty,
+                                    dst_ty,
+                                },
+                            });
+                            Operand::Place(Place::local(dst))
+                        }
                         BuiltinCall::MacroIntrinsic(kind) => {
                             let arg_ops: Vec<Operand> =
                                 arg_ids.iter().map(|&a| self.lower_expr(a)).collect();
@@ -2189,16 +2467,66 @@ impl<'a> FnBuilder<'a> {
                         }
                     };
                 }
-                let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, id)) else {
-                    return Operand::ConstInt(0, TyId::INT);
+                if let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, id)) {
+                    let arg_ops: Vec<Operand> = self
+                        .ast
+                        .expr_slice(args)
+                        .iter()
+                        .map(|&a| self.lower_expr(a))
+                        .collect();
+                    return self.emit_call(callee_mono, arg_ops, ty);
+                }
+                if let ExprKind::Call { callee, .. } = self.ast.expr_kind(id) {
+                    let callee_ty = self.expr_ty(callee);
+                    if let TyKind::Func { params, ret } = self.types.kind(callee_ty).clone() {
+                        let callee_op = self.lower_expr(callee);
+                        let arg_ops: Vec<Operand> = self
+                            .ast
+                            .expr_slice(args)
+                            .iter()
+                            .map(|&a| self.lower_expr(a))
+                            .collect();
+                        return self.emit_call_indirect(callee_op, arg_ops, params, ret);
+                    }
+                }
+                Operand::ConstInt(0, TyId::INT)
+            }
+            ExprKind::Closure { .. } => {
+                let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, id)) else {
+                    return Operand::ConstInt(0, TyId::ERROR);
                 };
-                let arg_ops: Vec<Operand> = self
-                    .ast
-                    .expr_slice(args)
-                    .iter()
-                    .map(|&a| self.lower_expr(a))
-                    .collect();
-                self.emit_call(callee, arg_ops, ty)
+                let closure_fid = self.typed.expr_closures[id.index()].expect("closure fid");
+                let cap_infos = self.typed.functions[closure_fid.index()].captures.clone();
+                let mut cap_ops = Vec::with_capacity(cap_infos.len());
+                for cap in cap_infos {
+                    match cap.source {
+                        CaptureSource::Local(outer_lid) => {
+                            let concrete_cap_ty = self.sub_ty(cap.ty);
+                            let ptr_ty = self.types.ptr(concrete_cap_ty);
+                            let tmp = self.new_temp(ptr_ty);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(tmp),
+                                rvalue: Rvalue::AddrOf(Place::local(outer_lid)),
+                            });
+                            cap_ops.push(Operand::Place(Place::local(tmp)));
+                        }
+                        CaptureSource::OuterCapture(outer_idx) => {
+                            let enclosing_cap_local = self.typed.functions[self.orig_func.index()]
+                                .captures[outer_idx as usize]
+                                .local_in_closure;
+                            cap_ops.push(Operand::Place(Place::local(enclosing_cap_local)));
+                        }
+                    }
+                }
+                let dst = self.new_temp(ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::MakeClosure {
+                        func: callee_mono,
+                        captures: cap_ops,
+                    },
+                });
+                Operand::Place(Place::local(dst))
             }
             ExprKind::MethodCall { receiver, args, .. } => {
                 let Some(info) = self.typed.expr_method_calls[id.index()] else {
@@ -2275,22 +2603,38 @@ impl<'a> FnBuilder<'a> {
 
     fn lower_go_stmt(&mut self, expr: ExprId) {
         match self.ast.expr_kind(expr) {
-            ExprKind::Call { args, .. } => {
-                let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, expr)) else {
-                    return;
-                };
+            ExprKind::Call { callee, args } => {
                 let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
-                let mut arg_ops = Vec::with_capacity(arg_ids.len());
-                let mut arg_tys = Vec::with_capacity(arg_ids.len());
-                for a in arg_ids {
-                    arg_tys.push(self.expr_ty(a));
-                    arg_ops.push(self.lower_expr(a));
+                if let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, expr)) {
+                    let mut arg_ops = Vec::with_capacity(arg_ids.len());
+                    let mut arg_tys = Vec::with_capacity(arg_ids.len());
+                    for a in arg_ids {
+                        arg_tys.push(self.expr_ty(a));
+                        arg_ops.push(self.lower_expr(a));
+                    }
+                    self.push_stmt(MirStmt::GoSpawn {
+                        target: GoTarget::Direct(callee_mono),
+                        args: arg_ops,
+                        arg_tys,
+                    });
+                } else {
+                    let callee_ty = self.expr_ty(callee);
+                    if let TyKind::Func { params, ret } = self.types.kind(callee_ty).clone() {
+                        let callee_op = self.lower_expr(callee);
+                        let mut arg_ops = Vec::with_capacity(arg_ids.len());
+                        for a in arg_ids {
+                            arg_ops.push(self.lower_expr(a));
+                        }
+                        self.push_stmt(MirStmt::GoSpawn {
+                            target: GoTarget::Indirect {
+                                callee: callee_op,
+                                ret_ty: ret,
+                            },
+                            args: arg_ops,
+                            arg_tys: params,
+                        });
+                    }
                 }
-                self.push_stmt(MirStmt::GoSpawn {
-                    target: GoTarget::Direct(callee),
-                    args: arg_ops,
-                    arg_tys,
-                });
             }
             ExprKind::MethodCall { receiver, args, .. } => {
                 let Some(info) = self.typed.expr_method_calls[expr.index()] else {
@@ -2361,6 +2705,34 @@ impl<'a> FnBuilder<'a> {
         self.terminate(Terminator::Call {
             callee,
             args,
+            dst,
+            next,
+        });
+        self.current = next;
+        match dst {
+            Some(lid) => Operand::Place(Place::local(lid)),
+            None => Operand::ConstInt(0, TyId::UNIT),
+        }
+    }
+
+    fn emit_call_indirect(
+        &mut self,
+        callee: Operand,
+        args: Vec<Operand>,
+        param_tys: Vec<TyId>,
+        ret_ty: TyId,
+    ) -> Operand {
+        let dst = if ret_ty == TyId::UNIT {
+            None
+        } else {
+            Some(self.new_temp(ret_ty))
+        };
+        let next = self.new_block();
+        self.terminate(Terminator::CallIndirect {
+            callee,
+            args,
+            param_tys,
+            ret_ty,
             dst,
             next,
         });
@@ -2456,6 +2828,9 @@ pub fn format_package(pkg: &MirPackage) -> String {
                                 fmt_operand(receiver, pkg, &mut out);
                                 let _ = write!(out, ".vtable[{method_idx}]");
                             }
+                            GoTarget::Indirect { callee, .. } => {
+                                fmt_operand(callee, pkg, &mut out);
+                            }
                         }
                         out.push('(');
                         for (i, a) in args.iter().enumerate() {
@@ -2480,6 +2855,12 @@ pub fn format_package(pkg: &MirPackage) -> String {
                     }
                     MirStmt::GcCollect => {
                         out.push_str("    gc_collect()\n");
+                    }
+                    MirStmt::PanicLeave => {
+                        out.push_str("    panic_leave()\n");
+                    }
+                    MirStmt::PanicRethrow => {
+                        out.push_str("    panic_rethrow()\n");
                     }
                     MirStmt::MacroIntrinsicVoid { kind, args } => {
                         let _ = write!(out, "    {}(", kind.source_name());
@@ -2533,6 +2914,10 @@ fn fmt_operand(op: &Operand, pkg: &MirPackage, out: &mut String) {
         Operand::ConstInt(v, ty) => {
             let _ = write!(out, "{v}_{}", pkg.format_ty(*ty));
         }
+        Operand::ConstFloat(bits, ty) => {
+            let v = f64::from_bits(*bits);
+            let _ = write!(out, "{v}_{}", pkg.format_ty(*ty));
+        }
         Operand::ConstBool(v) => {
             let _ = write!(out, "{v}");
         }
@@ -2542,6 +2927,7 @@ fn fmt_operand(op: &Operand, pkg: &MirPackage, out: &mut String) {
 fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
     match rv {
         Rvalue::Use(op) => fmt_operand(op, pkg, out),
+        Rvalue::ZeroInit => out.push_str("zero_init()"),
         Rvalue::Unary { op, operand } => {
             let _ = write!(out, "{}(", op.as_str());
             fmt_operand(operand, pkg, out);
@@ -2551,6 +2937,13 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(lhs, pkg, out);
             let _ = write!(out, " {} ", op.as_str());
             fmt_operand(rhs, pkg, out);
+        }
+        Rvalue::Cast {
+            operand, dst_ty, ..
+        } => {
+            let _ = write!(out, "cast<{}>(", pkg.format_ty(*dst_ty));
+            fmt_operand(operand, pkg, out);
+            out.push(')');
         }
         Rvalue::AddrOf(place) => {
             out.push('&');
@@ -2597,6 +2990,18 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(value, pkg, out);
             out.push(')');
         }
+        Rvalue::MakeClosure { func, captures } => {
+            let _ = write!(out, "make_closure({}", pkg.functions[func.index()].name);
+            for cap in captures {
+                out.push_str(", ");
+                fmt_operand(cap, pkg, out);
+            }
+            out.push(')');
+        }
+        Rvalue::MakeFnValue { func } => {
+            let _ = write!(out, "make_fn({})", pkg.functions[func.index()].name);
+        }
+        Rvalue::Recover => out.push_str("recover()"),
         Rvalue::StrLit(s) => {
             let _ = write!(out, "str({s:?})");
         }
@@ -2758,6 +3163,27 @@ fn fmt_terminator(term: &Terminator, pkg: &MirPackage, out: &mut String) {
             }
             let _ = write!(out, ") -> bb{}", next.0);
         }
+        Terminator::CallIndirect {
+            callee,
+            args,
+            dst,
+            next,
+            ..
+        } => {
+            if let Some(d) = dst {
+                let _ = write!(out, "%{} = ", d.0);
+            }
+            out.push_str("call_indirect ");
+            fmt_operand(callee, pkg, out);
+            out.push('(');
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_operand(arg, pkg, out);
+            }
+            let _ = write!(out, ") -> bb{}", next.0);
+        }
         Terminator::VtableCall {
             receiver,
             method_idx,
@@ -2779,6 +3205,11 @@ fn fmt_terminator(term: &Terminator, pkg: &MirPackage, out: &mut String) {
                 fmt_operand(arg, pkg, out);
             }
             let _ = write!(out, ") -> bb{}", next.0);
+        }
+        Terminator::PanicRaise { msg } => {
+            out.push_str("panic(");
+            fmt_operand(msg, pkg, out);
+            out.push(')');
         }
         Terminator::Return(None) => out.push_str("return"),
         Terminator::Return(Some(op)) => {

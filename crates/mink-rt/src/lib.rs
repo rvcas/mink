@@ -13,6 +13,7 @@ pub mod chan;
 pub mod gc;
 pub mod heap;
 pub mod map;
+pub mod panic;
 pub mod sched;
 pub mod slice;
 pub mod string;
@@ -37,6 +38,10 @@ pub use heap::{
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
     mink_rt_map_new, mink_rt_map_set,
+};
+pub use panic::{
+    MinkPanicFrame, mink_rt_panic_enter, mink_rt_panic_leave, mink_rt_panic_raise,
+    mink_rt_panic_recover, mink_rt_panic_rethrow,
 };
 pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, sched_stats};
 pub use slice::{
@@ -76,6 +81,11 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("mink_rt_init", mink_rt_init as *const u8),
         ("mink_rt_panic", mink_rt_panic as *const u8),
+        ("mink_rt_panic_enter", mink_rt_panic_enter as *const u8),
+        ("mink_rt_panic_leave", mink_rt_panic_leave as *const u8),
+        ("mink_rt_panic_raise", mink_rt_panic_raise as *const u8),
+        ("mink_rt_panic_recover", mink_rt_panic_recover as *const u8),
+        ("mink_rt_panic_rethrow", mink_rt_panic_rethrow as *const u8),
         ("mink_rt_alloc", mink_rt_alloc as *const u8),
         ("mink_rt_gc_push_frame", mink_rt_gc_push_frame as *const u8),
         ("mink_rt_gc_pop_frame", mink_rt_gc_pop_frame as *const u8),

@@ -9,7 +9,8 @@ use mink_ast::{Ast, ExprId, ExprKind, PatternId, StmtId, StmtKind, UnaryOp};
 use mink_types::{LocalId, Storage, TyId, TyKind};
 
 use crate::{
-    FuncSig, LocalInfo, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
+    CaptureSource, FuncSig, LocalInfo, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern,
+    TypedPackage,
 };
 
 /// Runs escape analysis across all functions in `typed` and fills `local.storage`
@@ -123,6 +124,15 @@ impl<'a> FnEscapeCtx<'a> {
                     self.points_to[dst.index()].extend(srcs);
                 }
             }
+            StmtKind::VarDecl { init, .. } => {
+                if let Some(init_expr) = init {
+                    let srcs = self.walk_expr(init_expr);
+                    if let Some(dst) = self.typed.stmt_locals[id.index()] {
+                        self.points_to[dst.index()].extend(srcs);
+                    }
+                }
+            }
+            StmtKind::Const { .. } => {}
             StmtKind::Assign { target, value } => {
                 let srcs = self.walk_expr(value);
                 if let Some(dst_local) = self.direct_local(target) {
@@ -137,6 +147,10 @@ impl<'a> FnEscapeCtx<'a> {
                         self.points_to[base_local.index()].extend(srcs);
                     }
                 }
+            }
+            StmtKind::CompoundAssign { target, value, .. } => {
+                let _ = self.walk_expr(target);
+                let _ = self.walk_expr(value);
             }
             StmtKind::Expr(expr) | StmtKind::Defer { expr } => {
                 let _ = self.walk_expr(expr);
@@ -161,11 +175,22 @@ impl<'a> FnEscapeCtx<'a> {
                     self.walk_stmt(body);
                 }
             }
-            StmtKind::For { cond, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.walk_stmt(i);
+                }
                 if let Some(c) = cond {
                     let _ = self.walk_expr(c);
                 }
                 self.walk_stmt(body);
+                if let Some(p) = post {
+                    self.walk_stmt(p);
+                }
             }
             StmtKind::ForRange { iter, body, .. } => {
                 let srcs = self.walk_expr(iter);
@@ -275,9 +300,11 @@ impl<'a> FnEscapeCtx<'a> {
         let can_hold_ptr = has_iface_coercion || self.ty_can_hold_ptr(ty);
 
         let srcs = match self.ast.expr_kind(id) {
-            ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::StrLit(_) | ExprKind::Error => {
-                Vec::new()
-            }
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::Error => Vec::new(),
             ExprKind::GenericInst { base, .. } => self.walk_expr(base),
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 if let Some(Resolution::Local(lid)) = self.typed.expr_resolutions[id.index()] {
@@ -373,7 +400,8 @@ impl<'a> FnEscapeCtx<'a> {
                 }
                 out
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                let _ = self.walk_expr(callee);
                 if self.typed.expr_enum_inits[id.index()].is_some() {
                     let mut out = Vec::new();
                     for &arg in self.ast.expr_slice(args) {
@@ -405,6 +433,19 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                     Vec::new()
                 }
+            }
+            ExprKind::Closure { .. } => {
+                // Every outer local captured by a closure lives in a shared GC-heap cell
+                // so the closure (and any nested closures / goroutines) can read & mutate it.
+                if let Some(cfid) = self.typed.expr_closures[id.index()] {
+                    for cap in &self.typed.functions[cfid.index()].captures {
+                        if let CaptureSource::Local(lid) = cap.source {
+                            self.addr_taken[lid.index()] = true;
+                            self.escaped[lid.index()] = true;
+                        }
+                    }
+                }
+                Vec::new()
             }
             ExprKind::MethodCall { receiver, args, .. } => {
                 if self.typed.expr_enum_inits[id.index()].is_some() {
@@ -570,6 +611,12 @@ impl<'a> FnEscapeCtx<'a> {
     fn place_involves_deref(&self, mut id: ExprId) -> bool {
         loop {
             match self.ast.expr_kind(id) {
+                ExprKind::Ident(_) => {
+                    return matches!(
+                        self.typed.expr_resolutions[id.index()],
+                        Some(Resolution::Capture { .. })
+                    );
+                }
                 ExprKind::Unary {
                     op: UnaryOp::Deref, ..
                 }

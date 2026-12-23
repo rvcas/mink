@@ -1,0 +1,132 @@
+---
+source: crates/mink-driver/tests/slice8.rs
+---
+=== source ===
+package main
+
+fn Scale(n int) f64 {
+    k := 2.5
+    f := fn(x int) f64 {
+        return f64(x) * k
+    }
+    return f(n)
+}
+
+=== clif ===
+; fn Scale
+function u0:0(i64) -> f64 system_v {
+    ss0 = explicit_slot 8, align = 8
+    ss1 = explicit_slot 16, align = 8
+    ss2 = explicit_slot 8, align = 8
+    ss3 = explicit_slot 16, align = 8
+    ss4 = explicit_slot 80, align = 8
+    gv0 = symbol colocated userextname0
+    gv1 = symbol colocated userextname1
+    gv2 = symbol colocated userextname2
+    gv3 = symbol colocated userextname3
+    gv4 = symbol colocated userextname5
+    gv5 = symbol colocated userextname8
+    sig0 = (i64) system_v
+    sig1 = (i64, i64, i64) -> i64 system_v
+    sig2 = (i64, i64) -> f64 system_v
+    sig3 = (i64, i64, i64) -> i64 system_v
+    sig4 = (i64, i64) system_v
+    sig5 = (i64, i64) -> f64 system_v
+    sig6 = () system_v
+    fn0 = u0:3 sig0
+    fn1 = u0:2 sig1
+    fn2 = colocated u0:1 sig2
+    fn3 = u0:2 sig3
+    fn4 = u0:7 sig4
+    fn5 = u0:4 sig6
+
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = iconst.i64 0
+    store v2, v1  ; v2 = 0
+    v3 = stack_addr.i64 ss1
+    v4 = iconst.i64 0
+    store v4, v3  ; v4 = 0
+    store v4, v3+8  ; v4 = 0
+    v5 = stack_addr.i64 ss2
+    v6 = iconst.i64 0
+    store v6, v5  ; v6 = 0
+    v7 = stack_addr.i64 ss3
+    v8 = iconst.i64 0
+    store v8, v7  ; v8 = 0
+    store v8, v7+8  ; v8 = 0
+    v9 = stack_addr.i64 ss4
+    v10 = iconst.i64 0
+    v11 = iconst.i64 4
+    store v10, v9  ; v10 = 0
+    store v11, v9+8  ; v11 = 4
+    v12 = stack_addr.i64 ss0
+    v13 = symbol_value.i64 gv0
+    store v12, v9+16
+    store v13, v9+24
+    v14 = stack_addr.i64 ss1
+    v15 = symbol_value.i64 gv1
+    store v14, v9+32
+    store v15, v9+40
+    v16 = stack_addr.i64 ss2
+    v17 = symbol_value.i64 gv2
+    store v16, v9+48
+    store v17, v9+56
+    v18 = stack_addr.i64 ss3
+    v19 = symbol_value.i64 gv3
+    store v18, v9+64
+    store v19, v9+72
+    call fn0(v9)
+    v20 = symbol_value.i64 gv4
+    v21 = iconst.i64 8
+    v22 = iconst.i64 8
+    v23 = call fn1(v21, v22, v20)  ; v21 = 8, v22 = 8
+    v24 = stack_addr.i64 ss0
+    store v23, v24
+    v25 = f64const 0x1.4000000000000p1
+    v26 = stack_addr.i64 ss0
+    v27 = load.i64 v26
+    store v25, v27  ; v25 = 0x1.4000000000000p1
+    v28 = stack_addr.i64 ss0
+    v29 = load.i64 v28
+    v30 = stack_addr.i64 ss2
+    store v29, v30
+    v31 = stack_addr.i64 ss3
+    v32 = func_addr.i64 fn2
+    v33 = symbol_value.i64 gv5
+    v34 = iconst.i64 8
+    v35 = iconst.i64 8
+    v36 = call fn3(v34, v35, v33)  ; v34 = 8, v35 = 8
+    v37 = stack_addr.i64 ss2
+    v38 = load.i64 v37
+    call fn4(v36, v38)
+    store v38, v36
+    store v32, v31
+    store v36, v31+8
+    v39 = stack_addr.i64 ss1
+    v40 = stack_addr.i64 ss3
+    v41 = load.i64 v40
+    store v41, v39
+    v42 = load.i64 v40+8
+    store v42, v39+8
+    v43 = stack_addr.i64 ss1
+    v44 = load.i64 v43
+    v45 = load.i64 v43+8
+    v46 = call_indirect sig5, v44(v45, v0)
+    v47 -> v46
+    jump block1
+
+block1:
+    call fn5()
+    return v47
+}
+
+; fn Scale__closure_1
+function u0:0(i64, i64) -> f64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 v0
+    v3 = fcvt_from_sint.f64 v1
+    v4 = load.f64 v2
+    v5 = fmul v3, v4
+    return v5
+}

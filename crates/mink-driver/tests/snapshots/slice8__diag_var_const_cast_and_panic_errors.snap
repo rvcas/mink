@@ -1,0 +1,83 @@
+---
+source: crates/mink-driver/tests/slice8.rs
+---
+=== source ===
+package main
+
+fn NonConst(x int) int {
+    return x + 1
+}
+
+const BadConst = NonConst(1)
+
+fn Bad(n int) int {
+    var uninit int
+    badCast := f64("nope")
+    panic(123)
+    r := recover(1)
+    y := n(1)
+    return uninit + int(badCast) + y
+}
+
+=== diagnostics ===
+E0291
+
+  × function call is not allowed in a constant expression
+   ╭─[test.mink:7:18]
+ 6 │ 
+ 7 │ const BadConst = NonConst(1)
+   ·                  ─────┬─────
+   ·                       ╰── expected a compile-time constant
+ 8 │ 
+   ╰────
+E0290
+
+  × variable `uninit` must be initialized at declaration
+    ╭─[test.mink:10:5]
+  9 │ fn Bad(n int) int {
+ 10 │     var uninit int
+    ·     ───────┬──────
+    ·            ╰── missing `= <expr>` initializer
+ 11 │     badCast := f64("nope")
+    ╰────
+  help: Mink has no zero initialization; use `Option[T]` with `None` if empty
+E0288
+
+  × cannot convert `string` to `f64`
+    ╭─[test.mink:11:20]
+ 10 │     var uninit int
+ 11 │     badCast := f64("nope")
+    ·                    ───┬──
+    ·                       ╰── expected a numeric expression
+ 12 │     panic(123)
+    ╰────
+E0286
+
+  × `panic` message must be `string`, found `{integer}`
+    ╭─[test.mink:12:11]
+ 11 │     badCast := f64("nope")
+ 12 │     panic(123)
+    ·           ─┬─
+    ·            ╰── expected `string`, found `{integer}`
+ 13 │     r := recover(1)
+    ╰────
+E0287
+
+  × `recover` expects 0 arguments, found 1
+    ╭─[test.mink:13:10]
+ 12 │     panic(123)
+ 13 │     r := recover(1)
+    ·          ─────┬────
+    ·               ╰── expected `recover()`
+ 14 │     y := n(1)
+    ╰────
+E0214
+
+  × expression of type `int` is not callable
+    ╭─[test.mink:14:10]
+ 13 │     r := recover(1)
+ 14 │     y := n(1)
+    ·          ┬
+    ·          ╰── expected a function value `fn(...)`
+ 15 │     return uninit + int(badCast) + y
+    ╰────

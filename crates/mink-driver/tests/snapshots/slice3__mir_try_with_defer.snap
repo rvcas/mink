@@ -62,10 +62,12 @@ fn Run(%0 (b): int, %1 (log): *int) -> Result[int, int] {
     %12 (_t12) = %2 + 1_int
     %13 (_t13) = enum(tag=0, %12)
     %14 (_t14) = %13
+    panic_leave()
     branch %3 ? bb6 : bb7
   bb3:
     %10 (_t10) = enum(tag=1, (%6 as v1).0)
     %11 (_t11) = %10
+    panic_leave()
     branch %3 ? bb4 : bb5
   bb4:
     call Mark(%4, %5) -> bb5
@@ -75,4 +77,12 @@ fn Run(%0 (b): int, %1 (log): *int) -> Result[int, int] {
     call Mark(%4, %5) -> bb7
   bb7:
     return %14
+  bb8:
+    branch %3 ? bb9 : bb10
+  bb9:
+    call Mark(%4, %5) -> bb10
+  bb10:
+    panic_rethrow()
+    %15 (_t15) = zero_init()
+    return %15
 }

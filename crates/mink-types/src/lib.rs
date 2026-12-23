@@ -31,6 +31,7 @@ macro_rules! define_ty_id {
 }
 
 define_ty_id!(FuncId);
+define_ty_id!(ClosureId);
 define_ty_id!(StructId);
 define_ty_id!(EnumId);
 define_ty_id!(InterfaceId);
@@ -245,6 +246,11 @@ pub enum TyKind {
     Enum(EnumId, Vec<TyId>),
     /// Interface value type (fat pointer `(data_ptr, vtable_ptr)`, no `dyn` keyword).
     Interface(InterfaceId),
+    /// First-class function / closure value (fat pointer `(fn_ptr, env_ptr)`).
+    Func {
+        params: Vec<TyId>,
+        ret: TyId,
+    },
     Option(TyId),
     Result(TyId, TyId),
     Tuple(Vec<TyId>),
@@ -258,6 +264,8 @@ pub enum TyKind {
     },
     /// Local inference variable for untyped integer literals inside a function body.
     IntVar(u32),
+    /// Local inference variable for untyped floating-point literals inside a function body.
+    FloatVar(u32),
     /// General local inference variable (e.g. `None`, `Ok(v)`, `Err(e)`, inferred generic calls).
     TypeVar(u32),
     Error,
@@ -459,6 +467,10 @@ impl TypeArena {
         self.intern(TyKind::Interface(iid))
     }
 
+    pub fn func_ty(&mut self, params: Vec<TyId>, ret: TyId) -> TyId {
+        self.intern(TyKind::Func { params, ret })
+    }
+
     pub fn option_ty(&mut self, inner: TyId) -> TyId {
         self.intern(TyKind::Option(inner))
     }
@@ -490,6 +502,10 @@ impl TypeArena {
         self.intern(TyKind::IntVar(var))
     }
 
+    pub fn float_var(&mut self, var: u32) -> TyId {
+        self.intern(TyKind::FloatVar(var))
+    }
+
     pub fn type_var(&mut self, var: u32) -> TyId {
         self.intern(TyKind::TypeVar(var))
     }
@@ -509,6 +525,14 @@ impl TypeArena {
                 | TyKind::U64
                 | TyKind::IntVar(_)
         )
+    }
+
+    pub fn is_float(&self, id: TyId) -> bool {
+        matches!(self.kind(id), TyKind::F32 | TyKind::F64 | TyKind::FloatVar(_))
+    }
+
+    pub fn is_numeric(&self, id: TyId) -> bool {
+        self.is_integer(id) || self.is_float(id)
     }
 
     pub fn is_signed_int(&self, id: TyId) -> bool {
@@ -543,6 +567,7 @@ impl TypeArena {
                 | TyKind::Tuple(_)
                 | TyKind::Enum(_, _)
                 | TyKind::Interface(_)
+                | TyKind::Func { .. }
                 | TyKind::Option(_)
                 | TyKind::Result(_, _)
         )
@@ -583,6 +608,9 @@ impl TypeArena {
             }
             TyKind::Struct(_, args) | TyKind::Enum(_, args) | TyKind::Tuple(args) => {
                 args.iter().any(|&a| self.contains_param(a))
+            }
+            TyKind::Func { params, ret } => {
+                params.iter().any(|&p| self.contains_param(p)) || self.contains_param(*ret)
             }
             _ => false,
         }
@@ -704,6 +732,21 @@ impl TypeArena {
                 }
             }
             TyKind::Interface(iid) => interner.resolve(interfaces[iid.index()].name).to_owned(),
+            TyKind::Func { params, ret } => {
+                let parts: Vec<String> = params
+                    .iter()
+                    .map(|&p| self.display(p, structs, enums, interfaces, interner))
+                    .collect();
+                if *ret == TyId::UNIT {
+                    format!("fn({})", parts.join(", "))
+                } else {
+                    format!(
+                        "fn({}) {}",
+                        parts.join(", "),
+                        self.display(*ret, structs, enums, interfaces, interner)
+                    )
+                }
+            }
             TyKind::Option(inner) => format!(
                 "Option[{}]",
                 self.display(*inner, structs, enums, interfaces, interner)
@@ -727,6 +770,7 @@ impl TypeArena {
                 interner.resolve(*name)
             ),
             TyKind::IntVar(_) => "{integer}".to_owned(),
+            TyKind::FloatVar(_) => "{float}".to_owned(),
             TyKind::TypeVar(_) => "_".to_owned(),
             TyKind::Error => "<error>".to_owned(),
         }
@@ -802,6 +846,17 @@ impl TypeArena {
             TyKind::Interface(iid) => {
                 format!("iface_{}", interner.resolve(interfaces[iid.index()].name))
             }
+            TyKind::Func { params, ret } => {
+                let parts: Vec<String> = params
+                    .iter()
+                    .map(|&p| self.mangle(p, structs, enums, interfaces, interner))
+                    .collect();
+                format!(
+                    "fn_{}_ret_{}",
+                    parts.join("_"),
+                    self.mangle(*ret, structs, enums, interfaces, interner)
+                )
+            }
             TyKind::Option(inner) => format!(
                 "Option_{}",
                 self.mangle(*inner, structs, enums, interfaces, interner)
@@ -825,6 +880,7 @@ impl TypeArena {
                 interner.resolve(*name)
             ),
             TyKind::IntVar(v) => format!("iv{v}"),
+            TyKind::FloatVar(v) => format!("fv{v}"),
             TyKind::TypeVar(v) => format!("tv{v}"),
             TyKind::Error => "err".to_owned(),
         }

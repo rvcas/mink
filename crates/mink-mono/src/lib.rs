@@ -83,7 +83,8 @@ pub fn monomorphize(ast: &Ast, typed: &mut TypedPackage, interner: &Interner) ->
     // preserve their exact link names and indices.
     let fn_count = collector.typed.functions.len();
     for idx in 0..fn_count {
-        if collector.typed.functions[idx].type_params.is_empty() {
+        let sig = &collector.typed.functions[idx];
+        if sig.type_params.is_empty() && !sig.is_closure {
             collector.ensure_func(FuncId(idx as u32), Vec::new());
         }
     }
@@ -232,7 +233,13 @@ impl<'a> Collector<'a> {
             StmtKind::ShortVarDecl { init, .. } => {
                 self.walk_expr(mono_id, type_args, init);
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::VarDecl { init, .. } => {
+                if let Some(init_expr) = init {
+                    self.walk_expr(mono_id, type_args, init_expr);
+                }
+            }
+            StmtKind::Const { .. } => {}
+            StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
                 self.walk_expr(mono_id, type_args, target);
                 self.walk_expr(mono_id, type_args, value);
             }
@@ -283,11 +290,22 @@ impl<'a> Collector<'a> {
                     self.walk_stmt(mono_id, type_args, body);
                 }
             }
-            StmtKind::For { cond, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.walk_stmt(mono_id, type_args, i);
+                }
                 if let Some(c) = cond {
                     self.walk_expr(mono_id, type_args, c);
                 }
                 self.walk_stmt(mono_id, type_args, body);
+                if let Some(p) = post {
+                    self.walk_stmt(mono_id, type_args, p);
+                }
             }
             StmtKind::ForRange { iter, body, .. } => {
                 self.walk_expr(mono_id, type_args, iter);
@@ -316,14 +334,34 @@ impl<'a> Collector<'a> {
 
         match self.ast.expr_kind(id) {
             ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
             | ExprKind::StrLit(_)
-            | ExprKind::Ident(_)
             | ExprKind::SelfValue
             | ExprKind::MacroCall { .. }
             | ExprKind::Error => {}
+            ExprKind::Ident(_) => {
+                if let Some(Resolution::Func(fid)) = self.typed.expr_resolutions[id.index()]
+                    && self.typed.functions[fid.index()].type_params.is_empty()
+                {
+                    let target = self.ensure_func(fid, Vec::new());
+                    self.call_targets.insert((mono_id, id), target);
+                }
+            }
             ExprKind::GenericInst { base, .. } => {
-                self.walk_expr(mono_id, type_args, base);
+                if let Some(Resolution::Func(fid)) = self.typed.expr_resolutions[id.index()] {
+                    let raw_args = self.typed.expr_call_type_args[id.index()].clone();
+                    let sub_args: Vec<TyId> = raw_args
+                        .into_iter()
+                        .map(|t| {
+                            substitute_ty(&mut self.typed.types, t, type_args, &self.typed.impls)
+                        })
+                        .collect();
+                    let target = self.ensure_func(fid, sub_args);
+                    self.call_targets.insert((mono_id, id), target);
+                } else {
+                    self.walk_expr(mono_id, type_args, base);
+                }
             }
             ExprKind::Unary { operand, .. } | ExprKind::Recv(operand) | ExprKind::Try(operand) => {
                 self.walk_expr(mono_id, type_args, operand);
@@ -332,7 +370,17 @@ impl<'a> Collector<'a> {
                 self.walk_expr(mono_id, type_args, lhs);
                 self.walk_expr(mono_id, type_args, rhs);
             }
-            ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
+            ExprKind::Field { base, .. } => {
+                if let Some(Resolution::Func(fid)) = self.typed.expr_resolutions[id.index()]
+                    && self.typed.functions[fid.index()].type_params.is_empty()
+                {
+                    let target = self.ensure_func(fid, Vec::new());
+                    self.call_targets.insert((mono_id, id), target);
+                } else {
+                    self.walk_expr(mono_id, type_args, base);
+                }
+            }
+            ExprKind::TupleIndex { base, .. } => {
                 self.walk_expr(mono_id, type_args, base);
             }
             ExprKind::SliceLit { elems, .. } => {
@@ -393,13 +441,23 @@ impl<'a> Collector<'a> {
                     self.walk_expr(mono_id, type_args, v);
                 }
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                let is_direct_fn = self.typed.expr_enum_inits[id.index()].is_none()
+                    && self.typed.expr_builtins[id.index()].is_none()
+                    && matches!(
+                        self.typed.expr_resolutions[id.index()],
+                        Some(Resolution::Func(_))
+                    );
+                if !is_direct_fn && self.typed.expr_enum_inits[id.index()].is_none()
+                    && self.typed.expr_builtins[id.index()].is_none()
+                {
+                    self.walk_expr(mono_id, type_args, callee);
+                }
                 let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
                 for a in arg_ids {
                     self.walk_expr(mono_id, type_args, a);
                 }
-                if self.typed.expr_enum_inits[id.index()].is_none()
-                    && self.typed.expr_builtins[id.index()].is_none()
+                if is_direct_fn
                     && let Some(Resolution::Func(callee_fid)) =
                         self.typed.expr_resolutions[id.index()]
                 {
@@ -411,6 +469,12 @@ impl<'a> Collector<'a> {
                         })
                         .collect();
                     let target = self.ensure_func(callee_fid, sub_call_args);
+                    self.call_targets.insert((mono_id, id), target);
+                }
+            }
+            ExprKind::Closure { .. } => {
+                if let Some(cfid) = self.typed.expr_closures[id.index()] {
+                    let target = self.ensure_func(cfid, type_args.to_vec());
                     self.call_targets.insert((mono_id, id), target);
                 }
             }

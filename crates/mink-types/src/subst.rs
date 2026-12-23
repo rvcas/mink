@@ -57,6 +57,14 @@ pub fn substitute_ty(
                 .collect();
             types.tuple(new_elems)
         }
+        TyKind::Func { params, ret } => {
+            let new_params = params
+                .into_iter()
+                .map(|p| substitute_ty(types, p, type_args, impls))
+                .collect();
+            let new_ret = substitute_ty(types, ret, type_args, impls);
+            types.func_ty(new_params, new_ret)
+        }
         TyKind::Assoc {
             base,
             interface,
@@ -127,6 +135,21 @@ fn match_ty_inner(
             .iter()
             .zip(ab)
             .all(|(&x, &y)| match_ty_inner(types, x, y, bindings)),
+        (
+            TyKind::Func {
+                params: pa,
+                ret: ra,
+            },
+            TyKind::Func {
+                params: pb,
+                ret: rb,
+            },
+        ) if pa.len() == pb.len() => {
+            pa.iter()
+                .zip(pb)
+                .all(|(&x, &y)| match_ty_inner(types, x, y, bindings))
+                && match_ty_inner(types, *ra, *rb, bindings)
+        }
         _ => pattern == concrete,
     }
 }
@@ -225,6 +248,14 @@ pub fn substitute_self_and_assoc(
                 .map(|e| substitute_self_and_assoc(types, e, target_ty, interface, assoc_map))
                 .collect();
             types.tuple(new_elems)
+        }
+        TyKind::Func { params, ret } => {
+            let new_params = params
+                .into_iter()
+                .map(|p| substitute_self_and_assoc(types, p, target_ty, interface, assoc_map))
+                .collect();
+            let new_ret = substitute_self_and_assoc(types, ret, target_ty, interface, assoc_map);
+            types.func_ty(new_params, new_ret)
         }
         _ => ty,
     }
