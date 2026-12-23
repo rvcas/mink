@@ -36,6 +36,7 @@ mink-driver = { path = "crates/mink-driver" }
 mink-test-support = { path = "crates/mink-test-support" }
 
 miette = { version = "7.6.0", features = ["fancy"] }
+clap = { version = "4.6.10", features = ["derive"] }
 soa-rs = "1.0.1"
 insta = "1.49.0"
 indoc = "2.0.9"
