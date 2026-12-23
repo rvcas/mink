@@ -1,0 +1,22 @@
+---
+source: crates/mink-driver/tests/slice2.rs
+---
+=== source ===
+package main
+
+fn Bad() int {
+    t := (10, true)
+    return t.2
+}
+
+=== diagnostics ===
+E0232
+
+  × tuple index `2` out of bounds for `({integer}, bool)`
+   ╭─[test.mink:5:14]
+ 4 │     t := (10, true)
+ 5 │     return t.2
+   ·              ┬
+   ·              ╰── tuple has only 2 element(s)
+ 6 │ }
+   ╰────

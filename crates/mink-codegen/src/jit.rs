@@ -7,7 +7,7 @@ use cranelift_module::{FuncId as ClifFuncId, Module};
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
 
-use crate::lower::{declare_all_functions, lower_function};
+use crate::lower::{declare_all_functions, declare_runtime_helpers, lower_function};
 
 /// In-process Cranelift JIT compiled program sharing the exact same CLIF
 /// lowering as the AOT backend. Used for in-process end-to-end execution tests
@@ -54,6 +54,7 @@ impl JitProgram {
 
         let mut module = JITModule::new(jit_builder);
         let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+        let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
         let mut ctx = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
@@ -61,7 +62,7 @@ impl JitProgram {
 
         for (i, func) in pkg.functions.iter().enumerate() {
             ctx.clear();
-            lower_function(func, pkg, &mut module, &func_ids, &mut ctx, &mut fb_ctx);
+            lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
             if let Err(err) = module.define_function(func_ids[i], &mut ctx) {
                 diagnostics.push(
                     Diagnostic::error(format!("Cranelift JIT failed on `{}`: {err}", func.name))

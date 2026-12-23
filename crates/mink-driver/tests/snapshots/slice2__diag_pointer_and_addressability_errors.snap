@@ -1,0 +1,54 @@
+---
+source: crates/mink-driver/tests/slice2.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+}
+
+impl Point {
+    fn Bump(*self) {
+        self.X = self.X + 1
+    }
+}
+
+fn Bad(n int) int {
+    Point{X: 1}.Bump()
+    p := &(n + 1)
+    return *n
+}
+
+=== diagnostics ===
+E0235
+
+  × cannot call pointer-receiver method `Bump` on non-addressable value
+    ╭─[test.mink:14:5]
+ 13 │ fn Bad(n int) int {
+ 14 │     Point{X: 1}.Bump()
+    ·     ─────┬─────
+    ·          ╰── value is not addressable
+ 15 │     p := &(n + 1)
+    ╰────
+  help: bind the value to a local variable first
+E0236
+
+  × cannot take address of non-addressable expression
+    ╭─[test.mink:15:12]
+ 14 │     Point{X: 1}.Bump()
+ 15 │     p := &(n + 1)
+    ·            ──┬──
+    ·              ╰── expected a variable, field, or dereference
+ 16 │     return *n
+    ╰────
+E0237
+
+  × cannot dereference non-pointer type `int`
+    ╭─[test.mink:16:13]
+ 15 │     p := &(n + 1)
+ 16 │     return *n
+    ·             ┬
+    ·             ╰── expected a pointer `*T`
+ 17 │ }
+    ╰────

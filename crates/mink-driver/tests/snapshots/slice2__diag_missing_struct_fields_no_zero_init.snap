@@ -1,0 +1,27 @@
+---
+source: crates/mink-driver/tests/slice2.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+fn Bad() Point {
+    return Point{X: 1}
+}
+
+=== diagnostics ===
+E0229
+
+  × missing field(s) in `Point` literal: Y
+    ╭─[test.mink:9:12]
+  8 │ fn Bad() Point {
+  9 │     return Point{X: 1}
+    ·            ─────┬─────
+    ·                 ╰── missing: Y
+ 10 │ }
+    ╰────
+  help: Mink does not zero-initialize structs; every field must be set

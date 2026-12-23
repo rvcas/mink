@@ -1,156 +1,117 @@
-use std::collections::HashMap;
-use std::fmt;
+pub mod escape;
+pub mod layout;
+pub mod ty;
 
-use mink_ast::{Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, StmtId, StmtKind, TypeId, TypeKind, UnaryOp};
+use std::collections::{HashMap, HashSet};
+
+use mink_ast::{
+    Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, ReceiverKind, StmtId, StmtKind,
+    TypeId, TypeKind, UnaryOp,
+};
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_span::{Interner, Span, Symbol};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FuncId(pub u32);
-
-impl FuncId {
-    #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalId(pub u32);
-
-impl LocalId {
-    #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-/// Resolved semantic type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Ty {
-    Unit,
-    Bool,
-    Int,
-    Uint,
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-    /// Local inference variable for untyped integer literals inside a function body.
-    IntVar(u32),
-    Error,
-}
-
-impl Ty {
-    pub const fn is_integer(self) -> bool {
-        matches!(
-            self,
-            Self::Int
-                | Self::Uint
-                | Self::I8
-                | Self::I16
-                | Self::I32
-                | Self::I64
-                | Self::U8
-                | Self::U16
-                | Self::U32
-                | Self::U64
-                | Self::IntVar(_)
-        )
-    }
-
-    pub const fn is_signed_int(self) -> bool {
-        matches!(
-            self,
-            Self::Int | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::IntVar(_)
-        )
-    }
-
-    pub const fn is_unsigned_int(self) -> bool {
-        matches!(self, Self::Uint | Self::U8 | Self::U16 | Self::U32 | Self::U64)
-    }
-
-    pub const fn bit_width(self) -> Option<u32> {
-        match self {
-            Self::Bool | Self::I8 | Self::U8 => Some(8),
-            Self::I16 | Self::U16 => Some(16),
-            Self::I32 | Self::U32 | Self::F32 => Some(32),
-            Self::Int | Self::Uint | Self::I64 | Self::U64 | Self::F64 => Some(64),
-            Self::Unit | Self::IntVar(_) | Self::Error => None,
-        }
-    }
-}
-
-impl fmt::Display for Ty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Unit => "()",
-            Self::Bool => "bool",
-            Self::Int => "int",
-            Self::Uint => "uint",
-            Self::I8 => "i8",
-            Self::I16 => "i16",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
-            Self::U8 => "u8",
-            Self::U16 => "u16",
-            Self::U32 => "u32",
-            Self::U64 => "u64",
-            Self::F32 => "f32",
-            Self::F64 => "f64",
-            Self::IntVar(_) => "{integer}",
-            Self::Error => "<error>",
-        };
-        f.write_str(s)
-    }
-}
+pub use escape::Storage;
+pub use layout::{TypeLayout, layout_of};
+pub use ty::{FieldDef, FuncId, LocalId, StructDef, StructId, TyId, TyKind, TypeArena};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
     Local(LocalId),
     Func(FuncId),
+    Struct(StructId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldAccessInfo {
+    pub struct_id: StructId,
+    pub field_idx: u32,
+    pub auto_deref_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TupleIndexInfo {
+    pub index: u32,
+    pub auto_deref_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverMode {
+    Static,
+    PassDirect,
+    AutoAddrOf,
+    AutoDeref,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodCallInfo {
+    pub func_id: FuncId,
+    pub receiver_mode: ReceiverMode,
 }
 
 #[derive(Debug, Clone)]
 pub struct FuncSig {
     pub id: FuncId,
     pub decl: DeclId,
+    /// Full symbol name (`Add` for free functions, `Point::Scale` for methods).
+    pub link_name: String,
     pub name: Symbol,
     pub name_span: Span,
-    pub params: Vec<(Symbol, Ty, Span)>,
-    pub return_ty: Ty,
+    pub owner_struct: Option<StructId>,
+    pub receiver: ReceiverKind,
+    /// Explicit parameters AFTER `self` (if any).
+    pub params: Vec<(Symbol, TyId, Span)>,
+    pub return_ty: TyId,
     pub return_span: Span,
     pub body: StmtId,
+}
+
+impl FuncSig {
+    pub fn total_param_count(&self) -> usize {
+        self.params.len() + usize::from(!matches!(self.receiver, ReceiverKind::None))
+    }
+
+    pub fn receiver_ty(&self, types: &mut TypeArena) -> Option<TyId> {
+        let sid = self.owner_struct?;
+        match self.receiver {
+            ReceiverKind::None => None,
+            ReceiverKind::Value(_) => Some(types.struct_ty(sid)),
+            ReceiverKind::Ptr(_) => {
+                let s = types.struct_ty(sid);
+                Some(types.ptr(s))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalInfo {
     pub id: LocalId,
     pub name: Symbol,
-    pub ty: Ty,
+    pub ty: TyId,
     pub span: Span,
+    pub storage: Storage,
 }
 
 /// Dense Data-Oriented side-tables produced by semantic analysis and indexed
 /// directly by AST IDs (`DeclId`, `StmtId`, `ExprId`).
 #[derive(Debug)]
 pub struct TypedPackage {
+    pub types: TypeArena,
+    pub structs: Vec<StructDef>,
     pub functions: Vec<FuncSig>,
     pub decl_to_func: Vec<Option<FuncId>>,
     pub func_locals: Vec<Vec<LocalInfo>>,
-    pub expr_types: Vec<Ty>,
+    pub expr_types: Vec<TyId>,
     pub expr_resolutions: Vec<Option<Resolution>>,
+    pub expr_fields: Vec<Option<FieldAccessInfo>>,
+    pub expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
+    pub expr_method_calls: Vec<Option<MethodCallInfo>>,
     pub stmt_locals: Vec<Option<LocalId>>,
 }
 
-/// Runs name resolution and local Hindley-Milner / bidirectional type checking
-/// over a parsed [`Ast`].
+/// Runs name resolution, local HM/bidirectional type checking, struct cycle
+/// checks, and escape analysis over a parsed [`Ast`].
 pub fn check_package(
     ast: &Ast,
     interner: &Interner,
@@ -160,137 +121,318 @@ pub fn check_package(
         ast,
         interner,
         diagnostics,
+        types: TypeArena::new(),
+        structs: Vec::new(),
+        struct_by_name: HashMap::new(),
+        methods: HashMap::new(),
         functions: Vec::new(),
         func_by_name: HashMap::new(),
         decl_to_func: vec![None; ast.decls.len()],
         func_locals: Vec::new(),
-        expr_types: vec![Ty::Error; ast.exprs.len()],
+        expr_types: vec![TyId::ERROR; ast.exprs.len()],
         expr_resolutions: vec![None; ast.exprs.len()],
+        expr_fields: vec![None; ast.exprs.len()],
+        expr_tuple_indices: vec![None; ast.exprs.len()],
+        expr_method_calls: vec![None; ast.exprs.len()],
         stmt_locals: vec![None; ast.stmts.len()],
     };
-    checker.collect_signatures();
+    checker.collect_structs();
+    checker.resolve_struct_fields();
+    layout::check_struct_cycles(&checker.types, &checker.structs, interner, checker.diagnostics);
+    checker.collect_functions_and_impls();
     checker.check_bodies();
 
-    TypedPackage {
+    let mut pkg = TypedPackage {
+        types: checker.types,
+        structs: checker.structs,
         functions: checker.functions,
         decl_to_func: checker.decl_to_func,
         func_locals: checker.func_locals,
         expr_types: checker.expr_types,
         expr_resolutions: checker.expr_resolutions,
+        expr_fields: checker.expr_fields,
+        expr_tuple_indices: checker.expr_tuple_indices,
+        expr_method_calls: checker.expr_method_calls,
         stmt_locals: checker.stmt_locals,
+    };
+
+    if !checker.diagnostics.has_errors() {
+        escape::analyze_escapes(ast, &mut pkg);
     }
+
+    pkg
 }
 
 struct PackageChecker<'a> {
     ast: &'a Ast,
     interner: &'a Interner,
     diagnostics: &'a mut DiagnosticBag,
+    types: TypeArena,
+    structs: Vec<StructDef>,
+    struct_by_name: HashMap<Symbol, StructId>,
+    methods: HashMap<(StructId, Symbol), FuncId>,
     functions: Vec<FuncSig>,
     func_by_name: HashMap<Symbol, FuncId>,
     decl_to_func: Vec<Option<FuncId>>,
     func_locals: Vec<Vec<LocalInfo>>,
-    expr_types: Vec<Ty>,
+    expr_types: Vec<TyId>,
     expr_resolutions: Vec<Option<Resolution>>,
+    expr_fields: Vec<Option<FieldAccessInfo>>,
+    expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
+    expr_method_calls: Vec<Option<MethodCallInfo>>,
     stmt_locals: Vec<Option<LocalId>>,
 }
 
 impl<'a> PackageChecker<'a> {
-    fn collect_signatures(&mut self) {
+    fn collect_structs(&mut self) {
         for &decl_id in &self.ast.top_level {
-            let DeclKind::Func {
-                name,
-                name_span,
-                params,
-                return_type,
-                body,
+            let DeclKind::Struct {
+                name, name_span, ..
             } = self.ast.decl_kind(decl_id)
             else {
                 continue;
             };
 
-            if let Some(&prev_id) = self.func_by_name.get(&name) {
-                let prev = &self.functions[prev_id.index()];
-                let fn_name = self.interner.resolve(name);
+            if let Some(&prev_id) = self.struct_by_name.get(&name) {
+                let prev = &self.structs[prev_id.index()];
+                let s = self.interner.resolve(name);
                 self.diagnostics.push(
-                    Diagnostic::error(format!("duplicate function `{fn_name}`"))
-                        .with_code("E0200")
-                        .with_label(name_span, format!("`{fn_name}` redefined here"))
+                    Diagnostic::error(format!("duplicate type `{s}`"))
+                        .with_code("E0221")
+                        .with_label(name_span, format!("`{s}` redefined here"))
                         .with_secondary_label(prev.name_span, "previous definition here"),
                 );
                 continue;
             }
 
-            let mut seen_params: HashMap<Symbol, Span> = HashMap::new();
-            let mut param_sigs = Vec::new();
-            for &pid in self.ast.param_slice(params) {
-                let pname = self.ast.params.name()[pid.index()];
-                let pname_span = self.ast.params.name_span()[pid.index()];
-                let pty_id = self.ast.params.ty()[pid.index()];
-                let pty = self.resolve_type(pty_id);
-
-                if let Some(&prev_span) = seen_params.get(&pname) {
-                    let s = self.interner.resolve(pname);
-                    self.diagnostics.push(
-                        Diagnostic::error(format!("duplicate parameter `{s}`"))
-                            .with_code("E0201")
-                            .with_label(pname_span, "duplicate parameter name")
-                            .with_secondary_label(prev_span, "first declared here"),
-                    );
-                } else {
-                    seen_params.insert(pname, pname_span);
-                }
-                param_sigs.push((pname, pty, pname_span));
-            }
-
-            let (return_ty, return_span) = match return_type {
-                Some(ty_id) => (self.resolve_type(ty_id), self.ast.type_span(ty_id)),
-                None => (Ty::Unit, name_span),
-            };
-
-            let id = FuncId(self.functions.len() as u32);
-            self.functions.push(FuncSig {
+            let id = StructId(self.structs.len() as u32);
+            self.structs.push(StructDef {
                 id,
                 decl: decl_id,
                 name,
                 name_span,
-                params: param_sigs,
-                return_ty,
-                return_span,
-                body,
+                fields: Vec::new(),
             });
-            self.func_by_name.insert(name, id);
-            self.decl_to_func[decl_id.index()] = Some(id);
-            self.func_locals.push(Vec::new());
+            self.struct_by_name.insert(name, id);
         }
     }
 
-    fn resolve_type(&mut self, id: TypeId) -> Ty {
+    fn resolve_struct_fields(&mut self) {
+        let count = self.structs.len();
+        for idx in 0..count {
+            let decl_id = self.structs[idx].decl;
+            let DeclKind::Struct { fields, .. } = self.ast.decl_kind(decl_id) else {
+                continue;
+            };
+            let field_ids: Vec<_> = self.ast.field_slice(fields).to_vec();
+            let mut seen: HashMap<Symbol, Span> = HashMap::new();
+            let mut resolved = Vec::with_capacity(field_ids.len());
+
+            for fid in field_ids {
+                let fname = self.ast.fields.name()[fid.index()];
+                let fname_span = self.ast.fields.name_span()[fid.index()];
+                let fty_id = self.ast.fields.ty()[fid.index()];
+                let fty = self.resolve_type(fty_id);
+
+                if let Some(&prev_span) = seen.get(&fname) {
+                    let s = self.interner.resolve(fname);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("duplicate struct field `{s}`"))
+                            .with_code("E0222")
+                            .with_label(fname_span, "duplicate field")
+                            .with_secondary_label(prev_span, "first declared here"),
+                    );
+                } else {
+                    seen.insert(fname, fname_span);
+                }
+                resolved.push(FieldDef {
+                    name: fname,
+                    name_span: fname_span,
+                    ty: fty,
+                });
+            }
+
+            self.structs[idx].fields = resolved;
+        }
+    }
+
+    fn collect_functions_and_impls(&mut self) {
+        let top_level = self.ast.top_level.clone();
+        for decl_id in top_level {
+            match self.ast.decl_kind(decl_id) {
+                DeclKind::Func { .. } => {
+                    self.register_func(decl_id, None);
+                }
+                DeclKind::Impl {
+                    target_name,
+                    target_span,
+                    methods,
+                } => {
+                    let Some(&sid) = self.struct_by_name.get(&target_name) else {
+                        let s = self.interner.resolve(target_name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("cannot `impl` unknown type `{s}`"))
+                                .with_code("E0223")
+                                .with_label(target_span, "type not found in this package"),
+                        );
+                        continue;
+                    };
+                    let method_ids: Vec<DeclId> = self.ast.decl_slice(methods).to_vec();
+                    for mid in method_ids {
+                        self.register_func(mid, Some(sid));
+                    }
+                }
+                DeclKind::Struct { .. } | DeclKind::Error => {}
+            }
+        }
+    }
+
+    fn register_func(&mut self, decl_id: DeclId, owner: Option<StructId>) {
+        let DeclKind::Func {
+            name,
+            name_span,
+            receiver,
+            params,
+            return_type,
+            body,
+        } = self.ast.decl_kind(decl_id)
+        else {
+            return;
+        };
+
+        if let Some(sid) = owner {
+            if let Some(&prev_id) = self.methods.get(&(sid, name)) {
+                let prev = &self.functions[prev_id.index()];
+                let mname = self.interner.resolve(name);
+                let sname = self.interner.resolve(self.structs[sid.index()].name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("duplicate method `{mname}` on `{sname}`"))
+                        .with_code("E0200")
+                        .with_label(name_span, "redefined here")
+                        .with_secondary_label(prev.name_span, "previous definition here"),
+                );
+                return;
+            }
+        } else if let Some(&prev_id) = self.func_by_name.get(&name) {
+            let prev = &self.functions[prev_id.index()];
+            let fn_name = self.interner.resolve(name);
+            self.diagnostics.push(
+                Diagnostic::error(format!("duplicate function `{fn_name}`"))
+                    .with_code("E0200")
+                    .with_label(name_span, format!("`{fn_name}` redefined here"))
+                    .with_secondary_label(prev.name_span, "previous definition here"),
+            );
+            return;
+        }
+
+        let mut seen_params: HashMap<Symbol, Span> = HashMap::new();
+        let mut param_sigs = Vec::new();
+        let param_ids: Vec<_> = self.ast.param_slice(params).to_vec();
+        for pid in param_ids {
+            let pname = self.ast.params.name()[pid.index()];
+            let pname_span = self.ast.params.name_span()[pid.index()];
+            let pty_id = self.ast.params.ty()[pid.index()];
+            let pty = self.resolve_type(pty_id);
+
+            if let Some(&prev_span) = seen_params.get(&pname) {
+                let s = self.interner.resolve(pname);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("duplicate parameter `{s}`"))
+                        .with_code("E0201")
+                        .with_label(pname_span, "duplicate parameter name")
+                        .with_secondary_label(prev_span, "first declared here"),
+                );
+            } else {
+                seen_params.insert(pname, pname_span);
+            }
+            param_sigs.push((pname, pty, pname_span));
+        }
+
+        let (return_ty, return_span) = match return_type {
+            Some(ty_id) => (self.resolve_type(ty_id), self.ast.type_span(ty_id)),
+            None => (TyId::UNIT, name_span),
+        };
+
+        let link_name = match owner {
+            Some(sid) => format!(
+                "{}__{}",
+                self.interner.resolve(self.structs[sid.index()].name),
+                self.interner.resolve(name)
+            ),
+            None => self.interner.resolve(name).to_owned(),
+        };
+
+        let id = FuncId(self.functions.len() as u32);
+        self.functions.push(FuncSig {
+            id,
+            decl: decl_id,
+            link_name,
+            name,
+            name_span,
+            owner_struct: owner,
+            receiver,
+            params: param_sigs,
+            return_ty,
+            return_span,
+            body,
+        });
+        if let Some(sid) = owner {
+            self.methods.insert((sid, name), id);
+        } else {
+            self.func_by_name.insert(name, id);
+        }
+        self.decl_to_func[decl_id.index()] = Some(id);
+        self.func_locals.push(Vec::new());
+    }
+
+    fn resolve_type(&mut self, id: TypeId) -> TyId {
         match self.ast.type_kind(id) {
             TypeKind::Named(sym) => match self.interner.resolve(sym) {
-                "bool" => Ty::Bool,
-                "int" => Ty::Int,
-                "uint" => Ty::Uint,
-                "i8" => Ty::I8,
-                "i16" => Ty::I16,
-                "i32" => Ty::I32,
-                "i64" => Ty::I64,
-                "u8" | "byte" => Ty::U8,
-                "u16" => Ty::U16,
-                "u32" => Ty::U32,
-                "u64" => Ty::U64,
-                "f32" => Ty::F32,
-                "f64" => Ty::F64,
+                "bool" => TyId::BOOL,
+                "int" => TyId::INT,
+                "uint" => TyId::UINT,
+                "i8" => TyId::I8,
+                "i16" => TyId::I16,
+                "i32" => TyId::I32,
+                "i64" => TyId::I64,
+                "u8" | "byte" => TyId::U8,
+                "u16" => TyId::U16,
+                "u32" => TyId::U32,
+                "u64" => TyId::U64,
+                "f32" => TyId::F32,
+                "f64" => TyId::F64,
                 other => {
-                    let span = self.ast.type_span(id);
-                    self.diagnostics.push(
-                        Diagnostic::error(format!("unknown type `{other}`"))
-                            .with_code("E0202")
-                            .with_label(span, "not found in this scope"),
-                    );
-                    Ty::Error
+                    if let Some(&sid) = self.struct_by_name.get(&sym) {
+                        self.types.struct_ty(sid)
+                    } else {
+                        let span = self.ast.type_span(id);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("unknown type `{other}`"))
+                                .with_code("E0202")
+                                .with_label(span, "not found in this scope"),
+                        );
+                        TyId::ERROR
+                    }
                 }
             },
-            TypeKind::Error => Ty::Error,
+            TypeKind::Ptr(inner) => {
+                let inner_ty = self.resolve_type(inner);
+                if inner_ty == TyId::ERROR {
+                    TyId::ERROR
+                } else {
+                    self.types.ptr(inner_ty)
+                }
+            }
+            TypeKind::Tuple(range) => {
+                let ids: Vec<TypeId> = self.ast.type_slice(range).to_vec();
+                let elems: Vec<TyId> = ids.into_iter().map(|t| self.resolve_type(t)).collect();
+                if elems.contains(&TyId::ERROR) {
+                    TyId::ERROR
+                } else {
+                    self.types.tuple(elems)
+                }
+            }
+            TypeKind::Error => TyId::ERROR,
         }
     }
 
@@ -302,6 +444,7 @@ impl<'a> PackageChecker<'a> {
                 pkg: self,
                 func: &func,
                 scopes: vec![HashMap::new()],
+                self_local: None,
                 locals: Vec::new(),
                 int_vars: Vec::new(),
                 loop_depth: 0,
@@ -310,29 +453,44 @@ impl<'a> PackageChecker<'a> {
             body_checker.check();
         }
     }
+
+    fn ty_name(&self, id: TyId) -> String {
+        self.types.display(id, &self.structs, self.interner)
+    }
 }
 
 struct FnChecker<'a, 'b> {
     pkg: &'a mut PackageChecker<'b>,
     func: &'a FuncSig,
     scopes: Vec<HashMap<Symbol, LocalId>>,
+    self_local: Option<LocalId>,
     locals: Vec<LocalInfo>,
-    /// Union-find / substitution table for local integer literal type variables.
-    int_vars: Vec<Option<Ty>>,
+    int_vars: Vec<Option<TyId>>,
     loop_depth: u32,
     touched_exprs: Vec<ExprId>,
 }
 
 impl<'a, 'b> FnChecker<'a, 'b> {
     fn check(mut self) {
+        if let Some(recv_ty) = self.func.receiver_ty(&mut self.pkg.types) {
+            let recv_span = match self.func.receiver {
+                ReceiverKind::Value(s) | ReceiverKind::Ptr(s) => s,
+                ReceiverKind::None => self.func.name_span,
+            };
+            // `self` is LocalId(0) for methods with a receiver.
+            let lid = self.define_local(self.func.name, recv_ty, recv_span);
+            self.self_local = Some(lid);
+        }
+
         for &(name, ty, span) in &self.func.params {
             let lid = self.define_local(name, ty, span);
             self.scopes[0].insert(name, lid);
         }
 
         let returns = self.check_stmt(self.func.body);
-        if self.func.return_ty != Ty::Unit && self.func.return_ty != Ty::Error && !returns {
+        if self.func.return_ty != TyId::UNIT && self.func.return_ty != TyId::ERROR && !returns {
             let fn_name = self.pkg.interner.resolve(self.func.name);
+            let ret_name = self.pkg.ty_name(self.func.return_ty);
             let body_span = self.pkg.ast.stmt_span(self.func.body);
             self.pkg.diagnostics.push(
                 Diagnostic::error(format!(
@@ -341,24 +499,25 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 .with_code("E0210")
                 .with_label(
                     self.func.return_span,
-                    format!("expected return type `{}`", self.func.return_ty),
+                    format!("expected return type `{ret_name}`"),
                 )
                 .with_secondary_label(body_span, "control flow can reach end of function body")
                 .with_help("add an explicit `return` statement (Mink has no implicit returns)"),
             );
         }
 
-        // Finalize any unconstrained integer literal vars to `int`.
+        // Finalize unconstrained integer literal vars to `int`.
         for i in 0..self.int_vars.len() {
             if self.int_vars[i].is_none() {
-                self.int_vars[i] = Some(Ty::Int);
+                self.int_vars[i] = Some(TyId::INT);
             }
         }
         for i in 0..self.locals.len() {
             let resolved = self.resolve_ty(self.locals[i].ty);
             self.locals[i].ty = resolved;
         }
-        for &eid in &self.touched_exprs {
+        for i in 0..self.touched_exprs.len() {
+            let eid = self.touched_exprs[i];
             let resolved = self.resolve_ty(self.pkg.expr_types[eid.index()]);
             self.pkg.expr_types[eid.index()] = resolved;
         }
@@ -366,9 +525,15 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         self.pkg.func_locals[self.func.id.index()] = self.locals;
     }
 
-    fn define_local(&mut self, name: Symbol, ty: Ty, span: Span) -> LocalId {
+    fn define_local(&mut self, name: Symbol, ty: TyId, span: Span) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
-        self.locals.push(LocalInfo { id, name, ty, span });
+        self.locals.push(LocalInfo {
+            id,
+            name,
+            ty,
+            span,
+            storage: Storage::Register,
+        });
         id
     }
 
@@ -381,46 +546,79 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         None
     }
 
-    fn fresh_int_var(&mut self) -> Ty {
+    fn fresh_int_var(&mut self) -> TyId {
         let id = self.int_vars.len() as u32;
         self.int_vars.push(None);
-        Ty::IntVar(id)
+        self.pkg.types.int_var(id)
     }
 
-    fn resolve_ty(&self, mut ty: Ty) -> Ty {
-        while let Ty::IntVar(v) = ty {
-            match self.int_vars[v as usize] {
-                Some(next) if next != ty => ty = next,
-                _ => break,
+    fn resolve_ty(&mut self, ty: TyId) -> TyId {
+        match self.pkg.types.kind(ty).clone() {
+            TyKind::IntVar(v) => match self.int_vars[v as usize] {
+                Some(next) if next != ty => self.resolve_ty(next),
+                _ => ty,
+            },
+            TyKind::Ptr(inner) => {
+                let r = self.resolve_ty(inner);
+                if r == inner {
+                    ty
+                } else {
+                    self.pkg.types.ptr(r)
+                }
             }
+            TyKind::Tuple(elems) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let r = self.resolve_ty(e);
+                    if r != e {
+                        changed = true;
+                    }
+                    out.push(r);
+                }
+                if changed {
+                    self.pkg.types.tuple(out)
+                } else {
+                    ty
+                }
+            }
+            _ => ty,
         }
-        ty
     }
 
-    fn unify(&mut self, expected: Ty, actual: Ty) -> Result<Ty, (Ty, Ty)> {
+    fn unify(&mut self, expected: TyId, actual: TyId) -> Result<TyId, (TyId, TyId)> {
         let a = self.resolve_ty(expected);
         let b = self.resolve_ty(actual);
         if a == b {
             return Ok(a);
         }
-        if a == Ty::Error || b == Ty::Error {
-            return Ok(Ty::Error);
+        if a == TyId::ERROR || b == TyId::ERROR {
+            return Ok(TyId::ERROR);
         }
-        match (a, b) {
-            (Ty::IntVar(v), other) if other.is_integer() => {
-                self.int_vars[v as usize] = Some(other);
-                Ok(other)
+        match (self.pkg.types.kind(a).clone(), self.pkg.types.kind(b).clone()) {
+            (TyKind::IntVar(v), _) if self.pkg.types.is_integer(b) => {
+                self.int_vars[v as usize] = Some(b);
+                Ok(b)
             }
-            (other, Ty::IntVar(v)) if other.is_integer() => {
-                self.int_vars[v as usize] = Some(other);
-                Ok(other)
+            (_, TyKind::IntVar(v)) if self.pkg.types.is_integer(a) => {
+                self.int_vars[v as usize] = Some(a);
+                Ok(a)
+            }
+            (TyKind::Ptr(pa), TyKind::Ptr(pb)) => {
+                let inner = self.unify(pa, pb).map_err(|_| (a, b))?;
+                Ok(self.pkg.types.ptr(inner))
+            }
+            (TyKind::Tuple(ea), TyKind::Tuple(eb)) if ea.len() == eb.len() => {
+                let mut elems = Vec::with_capacity(ea.len());
+                for (xa, xb) in ea.into_iter().zip(eb) {
+                    elems.push(self.unify(xa, xb).map_err(|_| (a, b))?);
+                }
+                Ok(self.pkg.types.tuple(elems))
             }
             _ => Err((a, b)),
         }
     }
 
-    /// Typechecks a statement and returns `true` if execution definitely exits
-    /// the enclosing function (e.g. via `return` or an infinite loop without `break`).
     fn check_stmt(&mut self, id: StmtId) -> bool {
         match self.pkg.ast.stmt_kind(id) {
             StmtKind::Block(range) => {
@@ -441,7 +639,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 init,
             } => {
                 let init_ty = self.check_expr(init, None);
-                if init_ty == Ty::Unit {
+                if init_ty == TyId::UNIT {
                     let init_span = self.pkg.ast.expr_span(init);
                     self.pkg.diagnostics.push(
                         Diagnostic::error("cannot bind a void expression to a variable")
@@ -469,33 +667,38 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.pkg.stmt_locals[id.index()] = Some(lid);
                 false
             }
-            StmtKind::Assign {
-                target,
-                target_span,
-                value,
-            } => {
-                let Some(lid) = self.lookup_local(target) else {
-                    let name = self.pkg.interner.resolve(target);
+            StmtKind::Assign { target, value } => {
+                let target_ty = self.check_expr(target, None);
+                if target_ty != TyId::ERROR && !self.is_addressable(target) {
+                    let span = self.pkg.ast.expr_span(target);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!("cannot find variable `{name}` in this scope"))
-                            .with_code("E0205")
-                            .with_label(target_span, "not declared in this scope")
-                            .with_help(format!("use `{name} := ...` to declare a new variable")),
+                        Diagnostic::error("invalid assignment target")
+                            .with_code("E0224")
+                            .with_label(span, "cannot assign to this expression"),
                     );
                     self.check_expr(value, None);
                     return false;
-                };
-                self.pkg.stmt_locals[id.index()] = Some(lid);
-                let expected = self.resolve_ty(self.locals[lid.index()].ty);
+                }
+                if let Some(Resolution::Local(lid)) = self.pkg.expr_resolutions[target.index()] {
+                    self.pkg.stmt_locals[id.index()] = Some(lid);
+                }
+                let expected = self.resolve_ty(target_ty);
                 let val_ty = self.check_expr(value, Some(expected));
                 if let Err((exp, got)) = self.unify(expected, val_ty) {
                     let val_span = self.pkg.ast.expr_span(value);
-                    let decl_span = self.locals[lid.index()].span;
+                    let target_span = self.pkg.ast.expr_span(target);
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!("mismatched types: expected `{exp}`, found `{got}`"))
-                            .with_code("E0206")
-                            .with_label(val_span, format!("expected `{exp}`, found `{got}`"))
-                            .with_secondary_label(decl_span, format!("variable has type `{exp}`")),
+                        Diagnostic::error(format!(
+                            "mismatched types: expected `{exp_s}`, found `{got_s}`"
+                        ))
+                        .with_code("E0206")
+                        .with_label(val_span, format!("expected `{exp_s}`, found `{got_s}`"))
+                        .with_secondary_label(
+                            target_span,
+                            format!("assignment target has type `{exp_s}`"),
+                        ),
                     );
                 }
                 false
@@ -509,13 +712,15 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 then_block,
                 else_branch,
             } => {
-                let cond_ty = self.check_expr(cond, Some(Ty::Bool));
-                if let Err((exp, got)) = self.unify(Ty::Bool, cond_ty) {
+                let cond_ty = self.check_expr(cond, Some(TyId::BOOL));
+                if let Err((exp, got)) = self.unify(TyId::BOOL, cond_ty) {
                     let span = self.pkg.ast.expr_span(cond);
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!("`if` condition must be `bool`, found `{got}`"))
+                        Diagnostic::error(format!("`if` condition must be `bool`, found `{got_s}`"))
                             .with_code("E0207")
-                            .with_label(span, format!("expected `{exp}`, found `{got}`")),
+                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
                     );
                 }
                 let then_returns = self.check_stmt(then_block);
@@ -527,36 +732,37 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             }
             StmtKind::For { cond, body } => {
                 if let Some(c) = cond {
-                    let cond_ty = self.check_expr(c, Some(Ty::Bool));
-                    if let Err((exp, got)) = self.unify(Ty::Bool, cond_ty) {
+                    let cond_ty = self.check_expr(c, Some(TyId::BOOL));
+                    if let Err((exp, got)) = self.unify(TyId::BOOL, cond_ty) {
                         let span = self.pkg.ast.expr_span(c);
+                        let exp_s = self.pkg.ty_name(exp);
+                        let got_s = self.pkg.ty_name(got);
                         self.pkg.diagnostics.push(
                             Diagnostic::error(format!(
-                                "`for` condition must be `bool`, found `{got}`"
+                                "`for` condition must be `bool`, found `{got_s}`"
                             ))
                             .with_code("E0207")
-                            .with_label(span, format!("expected `{exp}`, found `{got}`")),
+                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
                         );
                     }
                 }
                 self.loop_depth += 1;
                 self.check_stmt(body);
                 self.loop_depth -= 1;
-                // Only an infinite loop without any `break` would definitely diverge;
-                // keep Slice 1 conservative unless no break exists.
                 cond.is_none() && !self.contains_break(body)
             }
             StmtKind::Return(expr) => {
                 let expected = self.func.return_ty;
                 let stmt_span = self.pkg.ast.stmt_span(id);
                 match (expected, expr) {
-                    (Ty::Unit, None) => {}
-                    (Ty::Unit, Some(e)) => {
+                    (TyId::UNIT, None) => {}
+                    (TyId::UNIT, Some(e)) => {
                         let actual = self.check_expr(e, None);
                         let e_span = self.pkg.ast.expr_span(e);
+                        let got_s = self.pkg.ty_name(actual);
                         self.pkg.diagnostics.push(
                             Diagnostic::error(format!(
-                                "cannot return value of type `{actual}` from a function with no return type"
+                                "cannot return value of type `{got_s}` from a function with no return type"
                             ))
                             .with_code("E0208")
                             .with_label(e_span, "unexpected return value")
@@ -566,33 +772,34 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             ),
                         );
                     }
-                    (Ty::Error, None) => {}
+                    (TyId::ERROR, None) => {}
                     (exp, None) => {
+                        let exp_s = self.pkg.ty_name(exp);
                         self.pkg.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "missing return value: expected `{exp}`"
-                            ))
-                            .with_code("E0209")
-                            .with_label(stmt_span, format!("expected a value of type `{exp}`"))
-                            .with_secondary_label(
-                                self.func.return_span,
-                                format!("return type `{exp}` declared here"),
-                            ),
+                            Diagnostic::error(format!("missing return value: expected `{exp_s}`"))
+                                .with_code("E0209")
+                                .with_label(stmt_span, format!("expected a value of type `{exp_s}`"))
+                                .with_secondary_label(
+                                    self.func.return_span,
+                                    format!("return type `{exp_s}` declared here"),
+                                ),
                         );
                     }
                     (exp, Some(e)) => {
                         let actual = self.check_expr(e, Some(exp));
                         if let Err((exp, got)) = self.unify(exp, actual) {
                             let e_span = self.pkg.ast.expr_span(e);
+                            let exp_s = self.pkg.ty_name(exp);
+                            let got_s = self.pkg.ty_name(got);
                             self.pkg.diagnostics.push(
                                 Diagnostic::error(format!(
-                                    "mismatched return type: expected `{exp}`, found `{got}`"
+                                    "mismatched return type: expected `{exp_s}`, found `{got_s}`"
                                 ))
                                 .with_code("E0206")
-                                .with_label(e_span, format!("expected `{exp}`, found `{got}`"))
+                                .with_label(e_span, format!("expected `{exp_s}`, found `{got_s}`"))
                                 .with_secondary_label(
                                     self.func.return_span,
-                                    format!("return type `{exp}` declared here"),
+                                    format!("return type `{exp_s}` declared here"),
                                 ),
                             );
                         }
@@ -643,27 +850,63 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.contains_break(then_block)
                     || else_branch.is_some_and(|eb| self.contains_break(eb))
             }
-            // Inner loops absorb their own `break`.
             StmtKind::For { .. } => false,
             _ => false,
         }
     }
 
-    fn check_expr(&mut self, id: ExprId, expected: Option<Ty>) -> Ty {
+    fn is_addressable(&self, id: ExprId) -> bool {
+        match self.pkg.ast.expr_kind(id) {
+            ExprKind::Ident(_) | ExprKind::SelfValue => {
+                matches!(self.pkg.expr_resolutions[id.index()], Some(Resolution::Local(_)))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref, ..
+            } => true,
+            ExprKind::Field { base, .. } => {
+                self.pkg.expr_fields[id.index()].is_some_and(|f| f.auto_deref_count > 0)
+                    || self.is_addressable(base)
+            }
+            ExprKind::TupleIndex { base, .. } => {
+                self.pkg.expr_tuple_indices[id.index()].is_some_and(|t| t.auto_deref_count > 0)
+                    || self.is_addressable(base)
+            }
+            _ => false,
+        }
+    }
+
+    fn check_expr(&mut self, id: ExprId, expected: Option<TyId>) -> TyId {
         let ty = match self.pkg.ast.expr_kind(id) {
             ExprKind::IntLit(_) => match expected.map(|t| self.resolve_ty(t)) {
-                Some(t) if t.is_integer() => t,
+                Some(t) if self.pkg.types.is_integer(t) => t,
                 _ => self.fresh_int_var(),
             },
-            ExprKind::BoolLit(_) => Ty::Bool,
+            ExprKind::BoolLit(_) => TyId::BOOL,
+            ExprKind::SelfValue => match self.self_local {
+                Some(lid) => {
+                    self.pkg.expr_resolutions[id.index()] = Some(Resolution::Local(lid));
+                    self.resolve_ty(self.locals[lid.index()].ty)
+                }
+                None => {
+                    let span = self.pkg.ast.expr_span(id);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("`self` is not available in this function")
+                            .with_code("E0225")
+                            .with_label(span, "function has no `self` receiver"),
+                    );
+                    TyId::ERROR
+                }
+            },
             ExprKind::Ident(sym) => {
                 if let Some(lid) = self.lookup_local(sym) {
                     self.pkg.expr_resolutions[id.index()] = Some(Resolution::Local(lid));
                     self.resolve_ty(self.locals[lid.index()].ty)
                 } else if let Some(&fid) = self.pkg.func_by_name.get(&sym) {
                     self.pkg.expr_resolutions[id.index()] = Some(Resolution::Func(fid));
-                    // Function symbol used directly (only valid as a call callee in Slice 1).
-                    Ty::Error
+                    TyId::ERROR
+                } else if let Some(&sid) = self.pkg.struct_by_name.get(&sym) {
+                    self.pkg.expr_resolutions[id.index()] = Some(Resolution::Struct(sid));
+                    TyId::ERROR
                 } else {
                     let name = self.pkg.interner.resolve(sym);
                     let span = self.pkg.ast.expr_span(id);
@@ -672,52 +915,478 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             .with_code("E0205")
                             .with_label(span, "not found in this scope"),
                     );
-                    Ty::Error
+                    TyId::ERROR
                 }
             }
-            ExprKind::Unary { op, operand } => match op {
-                UnaryOp::Neg => {
-                    let inner = self.check_expr(operand, expected);
-                    let inner = self.resolve_ty(inner);
-                    if inner != Ty::Error && !inner.is_signed_int() {
-                        let span = self.pkg.ast.expr_span(operand);
-                        self.pkg.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot apply unary `-` to type `{inner}`"
-                            ))
-                            .with_code("E0212")
-                            .with_label(span, "expected a signed integer"),
-                        );
-                        Ty::Error
-                    } else {
-                        inner
+            ExprKind::Tuple(range) => {
+                let elem_exprs: Vec<ExprId> = self.pkg.ast.expr_slice(range).to_vec();
+                let expected_elems = expected.and_then(|e| {
+                    let r = self.resolve_ty(e);
+                    match self.pkg.types.kind(r) {
+                        TyKind::Tuple(es) if es.len() == elem_exprs.len() => Some(es.clone()),
+                        _ => None,
                     }
+                });
+                let mut elem_tys = Vec::with_capacity(elem_exprs.len());
+                for (i, eid) in elem_exprs.into_iter().enumerate() {
+                    let exp_i = expected_elems.as_ref().map(|v| v[i]);
+                    elem_tys.push(self.check_expr(eid, exp_i));
                 }
-                UnaryOp::Not => {
-                    let inner = self.check_expr(operand, Some(Ty::Bool));
-                    if let Err((exp, got)) = self.unify(Ty::Bool, inner) {
-                        let span = self.pkg.ast.expr_span(operand);
-                        self.pkg.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot apply unary `!` to type `{got}`"
-                            ))
-                            .with_code("E0212")
-                            .with_label(span, format!("expected `{exp}`, found `{got}`")),
-                        );
-                        Ty::Error
-                    } else {
-                        Ty::Bool
-                    }
+                if elem_tys.contains(&TyId::ERROR) {
+                    TyId::ERROR
+                } else {
+                    self.pkg.types.tuple(elem_tys)
                 }
-            },
+            }
+            ExprKind::StructLit {
+                name,
+                name_span,
+                fields,
+            } => self.check_struct_lit(id, name, name_span, fields),
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => self.check_field_access(id, base, field, field_span),
+            ExprKind::TupleIndex {
+                base,
+                index,
+                index_span,
+            } => self.check_tuple_index(id, base, index, index_span),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                method_span,
+                args,
+            } => self.check_method_call(id, receiver, method, method_span, args),
+            ExprKind::Unary { op, operand } => self.check_unary(op, operand, expected),
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(id, op, lhs, rhs, expected),
             ExprKind::Call { callee, args } => self.check_call(id, callee, args),
-            ExprKind::Error => Ty::Error,
+            ExprKind::Error => TyId::ERROR,
         };
 
         self.pkg.expr_types[id.index()] = ty;
         self.touched_exprs.push(id);
         ty
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        expr_id: ExprId,
+        name: Symbol,
+        name_span: Span,
+        fields: IdxRange<mink_ast::FieldInitId>,
+    ) -> TyId {
+        let init_ids: Vec<_> = self.pkg.ast.field_init_slice(fields).to_vec();
+        let Some(&sid) = self.pkg.struct_by_name.get(&name) else {
+            let s = self.pkg.interner.resolve(name);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!("unknown struct `{s}`"))
+                    .with_code("E0226")
+                    .with_label(name_span, "struct not found in this scope"),
+            );
+            for fid in init_ids {
+                let val = self.pkg.ast.field_inits.value()[fid.index()];
+                self.check_expr(val, None);
+            }
+            return TyId::ERROR;
+        };
+
+        self.pkg.expr_resolutions[expr_id.index()] = Some(Resolution::Struct(sid));
+        let struct_def = self.pkg.structs[sid.index()].clone();
+        let mut provided: HashSet<Symbol> = HashSet::new();
+
+        for fid in init_ids {
+            let fname = self.pkg.ast.field_inits.name()[fid.index()];
+            let fname_span = self.pkg.ast.field_inits.name_span()[fid.index()];
+            let val_expr = self.pkg.ast.field_inits.value()[fid.index()];
+
+            if !provided.insert(fname) {
+                let fs = self.pkg.interner.resolve(fname);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("duplicate field `{fs}` in struct literal"))
+                        .with_code("E0227")
+                        .with_label(fname_span, "field specified more than once"),
+                );
+                self.check_expr(val_expr, None);
+                continue;
+            }
+
+            if let Some(fdef) = struct_def.fields.iter().find(|f| f.name == fname) {
+                let actual = self.check_expr(val_expr, Some(fdef.ty));
+                if let Err((exp, got)) = self.unify(fdef.ty, actual) {
+                    let val_span = self.pkg.ast.expr_span(val_expr);
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "mismatched field type: expected `{exp_s}`, found `{got_s}`"
+                        ))
+                        .with_code("E0206")
+                        .with_label(val_span, format!("expected `{exp_s}`, found `{got_s}`"))
+                        .with_secondary_label(
+                            fdef.name_span,
+                            format!("field declared with type `{exp_s}`"),
+                        ),
+                    );
+                }
+            } else {
+                let fs = self.pkg.interner.resolve(fname);
+                let ss = self.pkg.interner.resolve(struct_def.name);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("struct `{ss}` has no field named `{fs}`"))
+                        .with_code("E0228")
+                        .with_label(fname_span, "unknown field")
+                        .with_secondary_label(struct_def.name_span, "struct defined here"),
+                );
+                self.check_expr(val_expr, None);
+            }
+        }
+
+        // Enforce Mink's "no zero initialization" rule: every field must be initialized.
+        let missing: Vec<&str> = struct_def
+            .fields
+            .iter()
+            .filter(|f| !provided.contains(&f.name))
+            .map(|f| self.pkg.interner.resolve(f.name))
+            .collect();
+        if !missing.is_empty() {
+            let ss = self.pkg.interner.resolve(struct_def.name);
+            let span = self.pkg.ast.expr_span(expr_id);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!(
+                    "missing field(s) in `{ss}` literal: {}",
+                    missing.join(", ")
+                ))
+                .with_code("E0229")
+                .with_label(span, format!("missing: {}", missing.join(", ")))
+                .with_help("Mink does not zero-initialize structs; every field must be set"),
+            );
+        }
+
+        self.pkg.types.struct_ty(sid)
+    }
+
+    fn check_field_access(
+        &mut self,
+        expr_id: ExprId,
+        base: ExprId,
+        field: Symbol,
+        field_span: Span,
+    ) -> TyId {
+        let base_ty = self.check_expr(base, None);
+        let mut cur = self.resolve_ty(base_ty);
+        if cur == TyId::ERROR {
+            return TyId::ERROR;
+        }
+
+        let mut derefs = 0u8;
+        while let Some(inner) = self.pkg.types.pointee(cur) {
+            derefs += 1;
+            cur = self.resolve_ty(inner);
+        }
+
+        let TyKind::Struct(sid) = *self.pkg.types.kind(cur) else {
+            let cur_s = self.pkg.ty_name(base_ty);
+            let fs = self.pkg.interner.resolve(field);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!("cannot access field `{fs}` on type `{cur_s}`"))
+                    .with_code("E0230")
+                    .with_label(field_span, "not a struct or pointer to struct"),
+            );
+            return TyId::ERROR;
+        };
+
+        let def = &self.pkg.structs[sid.index()];
+        if let Some((idx, fdef)) = def.fields.iter().enumerate().find(|(_, f)| f.name == field) {
+            self.pkg.expr_fields[expr_id.index()] = Some(FieldAccessInfo {
+                struct_id: sid,
+                field_idx: idx as u32,
+                auto_deref_count: derefs,
+            });
+            fdef.ty
+        } else {
+            let fs = self.pkg.interner.resolve(field);
+            let ss = self.pkg.interner.resolve(def.name);
+            let def_span = def.name_span;
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!("no field `{fs}` on struct `{ss}`"))
+                    .with_code("E0228")
+                    .with_label(field_span, "unknown field")
+                    .with_secondary_label(def_span, "struct defined here"),
+            );
+            TyId::ERROR
+        }
+    }
+
+    fn check_tuple_index(
+        &mut self,
+        expr_id: ExprId,
+        base: ExprId,
+        index: u32,
+        index_span: Span,
+    ) -> TyId {
+        let base_ty = self.check_expr(base, None);
+        let mut cur = self.resolve_ty(base_ty);
+        if cur == TyId::ERROR {
+            return TyId::ERROR;
+        }
+
+        let mut derefs = 0u8;
+        while let Some(inner) = self.pkg.types.pointee(cur) {
+            derefs += 1;
+            cur = self.resolve_ty(inner);
+        }
+
+        let TyKind::Tuple(elems) = self.pkg.types.kind(cur).clone() else {
+            let cur_s = self.pkg.ty_name(base_ty);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot tuple-index `.{index}` on non-tuple type `{cur_s}`"
+                ))
+                .with_code("E0231")
+                .with_label(index_span, "expected a tuple"),
+            );
+            return TyId::ERROR;
+        };
+
+        if let Some(&elem_ty) = elems.get(index as usize) {
+            self.pkg.expr_tuple_indices[expr_id.index()] = Some(TupleIndexInfo {
+                index,
+                auto_deref_count: derefs,
+            });
+            elem_ty
+        } else {
+            let cur_s = self.pkg.ty_name(cur);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!(
+                    "tuple index `{index}` out of bounds for `{cur_s}`"
+                ))
+                .with_code("E0232")
+                .with_label(
+                    index_span,
+                    format!("tuple has only {} element(s)", elems.len()),
+                ),
+            );
+            TyId::ERROR
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        call_id: ExprId,
+        receiver: ExprId,
+        method: Symbol,
+        method_span: Span,
+        args: IdxRange<ExprId>,
+    ) -> TyId {
+        let arg_ids: Vec<ExprId> = self.pkg.ast.expr_slice(args).to_vec();
+
+        // Check for static associated call `StructName.Method(...)` first.
+        if let ExprKind::Ident(sym) = self.pkg.ast.expr_kind(receiver)
+            && self.lookup_local(sym).is_none()
+            && let Some(&sid) = self.pkg.struct_by_name.get(&sym)
+        {
+            self.pkg.expr_resolutions[receiver.index()] = Some(Resolution::Struct(sid));
+            let Some(&fid) = self.pkg.methods.get(&(sid, method)) else {
+                let ss = self.pkg.interner.resolve(sym);
+                let ms = self.pkg.interner.resolve(method);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("no associated function `{ms}` on `{ss}`"))
+                        .with_code("E0233")
+                        .with_label(method_span, "not found on this type"),
+                );
+                for a in arg_ids {
+                    self.check_expr(a, None);
+                }
+                return TyId::ERROR;
+            };
+            let target = self.pkg.functions[fid.index()].clone();
+            if !matches!(target.receiver, ReceiverKind::None) {
+                let ms = self.pkg.interner.resolve(method);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "method `{ms}` requires a receiver and cannot be called statically"
+                    ))
+                    .with_code("E0234")
+                    .with_label(method_span, "requires a value or pointer receiver"),
+                );
+            }
+            self.pkg.expr_method_calls[call_id.index()] = Some(MethodCallInfo {
+                func_id: fid,
+                receiver_mode: ReceiverMode::Static,
+            });
+            return self.check_call_args(call_id, &target, arg_ids);
+        }
+
+        let recv_ty = self.check_expr(receiver, None);
+        let recv_ty = self.resolve_ty(recv_ty);
+        if recv_ty == TyId::ERROR {
+            for a in arg_ids {
+                self.check_expr(a, None);
+            }
+            return TyId::ERROR;
+        }
+
+        let (sid, recv_is_ptr) = match *self.pkg.types.kind(recv_ty) {
+            TyKind::Struct(sid) => (sid, false),
+            TyKind::Ptr(inner) => match *self.pkg.types.kind(inner) {
+                TyKind::Struct(sid) => (sid, true),
+                _ => {
+                    let s = self.pkg.ty_name(recv_ty);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!("cannot call method on `{s}`"))
+                            .with_code("E0233")
+                            .with_label(method_span, "receiver is not a struct"),
+                    );
+                    for a in arg_ids {
+                        self.check_expr(a, None);
+                    }
+                    return TyId::ERROR;
+                }
+            },
+            _ => {
+                let s = self.pkg.ty_name(recv_ty);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("cannot call method on `{s}`"))
+                        .with_code("E0233")
+                        .with_label(method_span, "receiver is not a struct"),
+                );
+                for a in arg_ids {
+                    self.check_expr(a, None);
+                }
+                return TyId::ERROR;
+            }
+        };
+
+        let Some(&fid) = self.pkg.methods.get(&(sid, method)) else {
+            let ss = self.pkg.interner.resolve(self.pkg.structs[sid.index()].name);
+            let ms = self.pkg.interner.resolve(method);
+            self.pkg.diagnostics.push(
+                Diagnostic::error(format!("no method named `{ms}` found for struct `{ss}`"))
+                    .with_code("E0233")
+                    .with_label(method_span, "method not found"),
+            );
+            for a in arg_ids {
+                self.check_expr(a, None);
+            }
+            return TyId::ERROR;
+        };
+
+        let target = self.pkg.functions[fid.index()].clone();
+        let receiver_mode = match (target.receiver, recv_is_ptr) {
+            (ReceiverKind::None, _) => {
+                let ms = self.pkg.interner.resolve(method);
+                let ss = self.pkg.interner.resolve(self.pkg.structs[sid.index()].name);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`{ss}.{ms}` is an associated function, not a method"
+                    ))
+                    .with_code("E0234")
+                    .with_label(method_span, "has no `self` receiver")
+                    .with_help(format!("call it as `{ss}.{ms}(...)`")),
+                );
+                ReceiverMode::Static
+            }
+            (ReceiverKind::Value(_), false) | (ReceiverKind::Ptr(_), true) => {
+                ReceiverMode::PassDirect
+            }
+            (ReceiverKind::Value(_), true) => ReceiverMode::AutoDeref,
+            (ReceiverKind::Ptr(_), false) => {
+                if !self.is_addressable(receiver) {
+                    let span = self.pkg.ast.expr_span(receiver);
+                    let ms = self.pkg.interner.resolve(method);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot call pointer-receiver method `{ms}` on non-addressable value"
+                        ))
+                        .with_code("E0235")
+                        .with_label(span, "value is not addressable")
+                        .with_help("bind the value to a local variable first"),
+                    );
+                }
+                ReceiverMode::AutoAddrOf
+            }
+        };
+
+        self.pkg.expr_method_calls[call_id.index()] = Some(MethodCallInfo {
+            func_id: fid,
+            receiver_mode,
+        });
+        self.check_call_args(call_id, &target, arg_ids)
+    }
+
+    fn check_unary(&mut self, op: UnaryOp, operand: ExprId, expected: Option<TyId>) -> TyId {
+        match op {
+            UnaryOp::Neg => {
+                let inner = self.check_expr(operand, expected);
+                let inner = self.resolve_ty(inner);
+                if inner != TyId::ERROR && !self.pkg.types.is_signed_int(inner) {
+                    let span = self.pkg.ast.expr_span(operand);
+                    let s = self.pkg.ty_name(inner);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!("cannot apply unary `-` to type `{s}`"))
+                            .with_code("E0212")
+                            .with_label(span, "expected a signed integer"),
+                    );
+                    TyId::ERROR
+                } else {
+                    inner
+                }
+            }
+            UnaryOp::Not => {
+                let inner = self.check_expr(operand, Some(TyId::BOOL));
+                if let Err((exp, got)) = self.unify(TyId::BOOL, inner) {
+                    let span = self.pkg.ast.expr_span(operand);
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!("cannot apply unary `!` to type `{got_s}`"))
+                            .with_code("E0212")
+                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
+                    );
+                    TyId::ERROR
+                } else {
+                    TyId::BOOL
+                }
+            }
+            UnaryOp::AddrOf => {
+                let expected_inner = expected.and_then(|e| self.pkg.types.pointee(e));
+                let inner = self.check_expr(operand, expected_inner);
+                if inner == TyId::ERROR {
+                    return TyId::ERROR;
+                }
+                if !self.is_addressable(operand) {
+                    let span = self.pkg.ast.expr_span(operand);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("cannot take address of non-addressable expression")
+                            .with_code("E0236")
+                            .with_label(span, "expected a variable, field, or dereference"),
+                    );
+                    return TyId::ERROR;
+                }
+                self.pkg.types.ptr(inner)
+            }
+            UnaryOp::Deref => {
+                let inner = self.check_expr(operand, None);
+                let inner = self.resolve_ty(inner);
+                if inner == TyId::ERROR {
+                    return TyId::ERROR;
+                }
+                if let Some(pointee) = self.pkg.types.pointee(inner) {
+                    pointee
+                } else {
+                    let span = self.pkg.ast.expr_span(operand);
+                    let s = self.pkg.ty_name(inner);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!("cannot dereference non-pointer type `{s}`"))
+                            .with_code("E0237")
+                            .with_label(span, "expected a pointer `*T`"),
+                    );
+                    TyId::ERROR
+                }
+            }
+        }
     }
 
     fn check_binary(
@@ -726,57 +1395,60 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         op: BinaryOp,
         lhs: ExprId,
         rhs: ExprId,
-        expected: Option<Ty>,
-    ) -> Ty {
+        expected: Option<TyId>,
+    ) -> TyId {
         let span = self.pkg.ast.expr_span(expr_id);
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 let lt = self.check_expr(lhs, expected);
-                let rt = self.check_expr(rhs, Some(self.resolve_ty(lt)));
+                let l_res = self.resolve_ty(lt);
+                let rt = self.check_expr(rhs, Some(l_res));
                 match self.unify(lt, rt) {
                     Ok(unified) => {
                         let unified = self.resolve_ty(unified);
-                        if unified != Ty::Error && !unified.is_integer() {
+                        if unified != TyId::ERROR && !self.pkg.types.is_integer(unified) {
+                            let s = self.pkg.ty_name(unified);
                             self.pkg.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot apply `{}` to `{unified}`",
-                                    op.as_str()
-                                ))
-                                .with_code("E0213")
-                                .with_label(span, "expected integer operands"),
+                                Diagnostic::error(format!("cannot apply `{}` to `{s}`", op.as_str()))
+                                    .with_code("E0213")
+                                    .with_label(span, "expected integer operands"),
                             );
-                            Ty::Error
+                            TyId::ERROR
                         } else {
                             unified
                         }
                     }
                     Err((a, b)) => {
+                        let as_s = self.pkg.ty_name(a);
+                        let bs_s = self.pkg.ty_name(b);
                         self.pkg.diagnostics.push(
                             Diagnostic::error(format!(
-                                "cannot apply `{}` to `{a}` and `{b}`",
+                                "cannot apply `{}` to `{as_s}` and `{bs_s}`",
                                 op.as_str()
                             ))
                             .with_code("E0213")
-                            .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{a}`"))
+                            .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{as_s}`"))
                             .with_secondary_label(
                                 self.pkg.ast.expr_span(rhs),
-                                format!("has type `{b}`"),
+                                format!("has type `{bs_s}`"),
                             ),
                         );
-                        Ty::Error
+                        TyId::ERROR
                     }
                 }
             }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 let lt = self.check_expr(lhs, None);
-                let rt = self.check_expr(rhs, Some(self.resolve_ty(lt)));
+                let l_res = self.resolve_ty(lt);
+                let rt = self.check_expr(rhs, Some(l_res));
                 match self.unify(lt, rt) {
                     Ok(unified) => {
                         let unified = self.resolve_ty(unified);
-                        if unified != Ty::Error && !unified.is_integer() {
+                        if unified != TyId::ERROR && !self.pkg.types.is_integer(unified) {
+                            let s = self.pkg.ty_name(unified);
                             self.pkg.diagnostics.push(
                                 Diagnostic::error(format!(
-                                    "cannot compare `{unified}` with `{}`",
+                                    "cannot compare `{s}` with `{}`",
                                     op.as_str()
                                 ))
                                 .with_code("E0213")
@@ -785,81 +1457,85 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         }
                     }
                     Err((a, b)) => {
+                        let as_s = self.pkg.ty_name(a);
+                        let bs_s = self.pkg.ty_name(b);
                         self.pkg.diagnostics.push(
                             Diagnostic::error(format!(
-                                "cannot compare `{a}` and `{b}` with `{}`",
+                                "cannot compare `{as_s}` and `{bs_s}` with `{}`",
                                 op.as_str()
                             ))
                             .with_code("E0213")
-                            .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{a}`"))
+                            .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{as_s}`"))
                             .with_secondary_label(
                                 self.pkg.ast.expr_span(rhs),
-                                format!("has type `{b}`"),
+                                format!("has type `{bs_s}`"),
                             ),
                         );
                     }
                 }
-                Ty::Bool
+                TyId::BOOL
             }
             BinaryOp::Eq | BinaryOp::NotEq => {
                 let lt = self.check_expr(lhs, None);
-                let rt = self.check_expr(rhs, Some(self.resolve_ty(lt)));
+                let l_res = self.resolve_ty(lt);
+                let rt = self.check_expr(rhs, Some(l_res));
                 if let Err((a, b)) = self.unify(lt, rt) {
+                    let as_s = self.pkg.ty_name(a);
+                    let bs_s = self.pkg.ty_name(b);
                     self.pkg.diagnostics.push(
                         Diagnostic::error(format!(
-                            "cannot compare `{a}` and `{b}` with `{}`",
+                            "cannot compare `{as_s}` and `{bs_s}` with `{}`",
                             op.as_str()
                         ))
                         .with_code("E0213")
-                        .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{a}`"))
+                        .with_label(self.pkg.ast.expr_span(lhs), format!("has type `{as_s}`"))
                         .with_secondary_label(
                             self.pkg.ast.expr_span(rhs),
-                            format!("has type `{b}`"),
+                            format!("has type `{bs_s}`"),
                         ),
                     );
                 }
-                Ty::Bool
+                TyId::BOOL
             }
             BinaryOp::And | BinaryOp::Or => {
-                let lt = self.check_expr(lhs, Some(Ty::Bool));
-                if let Err((exp, got)) = self.unify(Ty::Bool, lt) {
+                let lt = self.check_expr(lhs, Some(TyId::BOOL));
+                if let Err((exp, got)) = self.unify(TyId::BOOL, lt) {
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
                         Diagnostic::error(format!(
-                            "logical `{}` requires `bool`, found `{got}`",
+                            "logical `{}` requires `bool`, found `{got_s}`",
                             op.as_str()
                         ))
                         .with_code("E0213")
                         .with_label(
                             self.pkg.ast.expr_span(lhs),
-                            format!("expected `{exp}`, found `{got}`"),
+                            format!("expected `{exp_s}`, found `{got_s}`"),
                         ),
                     );
                 }
-                let rt = self.check_expr(rhs, Some(Ty::Bool));
-                if let Err((exp, got)) = self.unify(Ty::Bool, rt) {
+                let rt = self.check_expr(rhs, Some(TyId::BOOL));
+                if let Err((exp, got)) = self.unify(TyId::BOOL, rt) {
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
                         Diagnostic::error(format!(
-                            "logical `{}` requires `bool`, found `{got}`",
+                            "logical `{}` requires `bool`, found `{got_s}`",
                             op.as_str()
                         ))
                         .with_code("E0213")
                         .with_label(
                             self.pkg.ast.expr_span(rhs),
-                            format!("expected `{exp}`, found `{got}`"),
+                            format!("expected `{exp_s}`, found `{got_s}`"),
                         ),
                     );
                 }
-                Ty::Bool
+                TyId::BOOL
             }
         }
     }
 
-    fn check_call(
-        &mut self,
-        call_id: ExprId,
-        callee: ExprId,
-        args: mink_ast::IdxRange<ExprId>,
-    ) -> Ty {
+    fn check_call(&mut self, call_id: ExprId, callee: ExprId, args: IdxRange<ExprId>) -> TyId {
         let arg_ids: Vec<ExprId> = self.pkg.ast.expr_slice(args).to_vec();
         let callee_span = self.pkg.ast.expr_span(callee);
 
@@ -879,14 +1555,14 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     for arg in arg_ids {
                         self.check_expr(arg, None);
                     }
-                    return Ty::Error;
+                    return TyId::ERROR;
                 }
             },
             ExprKind::Error => {
                 for arg in arg_ids {
                     self.check_expr(arg, None);
                 }
-                return Ty::Error;
+                return TyId::ERROR;
             }
             _ => {
                 self.check_expr(callee, None);
@@ -898,13 +1574,16 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 for arg in arg_ids {
                     self.check_expr(arg, None);
                 }
-                return Ty::Error;
+                return TyId::ERROR;
             }
         };
 
         let target = self.pkg.functions[func_id.index()].clone();
         self.pkg.expr_resolutions[call_id.index()] = Some(Resolution::Func(func_id));
+        self.check_call_args(call_id, &target, arg_ids)
+    }
 
+    fn check_call_args(&mut self, call_id: ExprId, target: &FuncSig, arg_ids: Vec<ExprId>) -> TyId {
         if arg_ids.len() != target.params.len() {
             let fn_name = self.pkg.interner.resolve(target.name);
             let call_span = self.pkg.ast.expr_span(call_id);
@@ -915,7 +1594,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     arg_ids.len()
                 ))
                 .with_code("E0215")
-                .with_label(call_span, format!("expected {} argument(s)", target.params.len()))
+                .with_label(
+                    call_span,
+                    format!("expected {} argument(s)", target.params.len()),
+                )
                 .with_secondary_label(target.name_span, "function defined here"),
             );
         }
@@ -928,13 +1610,15 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             {
                 let arg_span = self.pkg.ast.expr_span(arg_id);
                 let param_span = target.params[i].2;
+                let exp_s = self.pkg.ty_name(exp);
+                let got_s = self.pkg.ty_name(got);
                 self.pkg.diagnostics.push(
                     Diagnostic::error(format!(
-                        "mismatched argument type: expected `{exp}`, found `{got}`"
+                        "mismatched argument type: expected `{exp_s}`, found `{got_s}`"
                     ))
                     .with_code("E0206")
-                    .with_label(arg_span, format!("expected `{exp}`, found `{got}`"))
-                    .with_secondary_label(param_span, format!("parameter expects `{exp}`")),
+                    .with_label(arg_span, format!("expected `{exp_s}`, found `{got_s}`"))
+                    .with_secondary_label(param_span, format!("parameter expects `{exp_s}`")),
                 );
             }
         }

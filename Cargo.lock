@@ -668,6 +668,7 @@ dependencies = [
  "mink-diagnostics",
  "mink-mir",
  "mink-parser",
+ "mink-rt",
  "mink-sema",
  "mink-span",
  "mink-status",

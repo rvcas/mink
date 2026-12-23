@@ -1,0 +1,76 @@
+---
+source: crates/mink-driver/tests/slice2.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+impl Point {
+    fn New(x int, y int) Point {
+        return Point{X: x, Y: y}
+    }
+
+    fn Sum(self) int {
+        return self.X + self.Y
+    }
+
+    fn Scale(*self, k int) {
+        self.X = self.X * k
+        self.Y = self.Y * k
+    }
+}
+
+fn Swap(pair (int, int)) (int, int) {
+    return (pair.1, pair.0)
+}
+
+=== ast ===
+Package main
+  Struct Point
+    X int
+    Y int
+  Impl Point
+    Func New(x int, y int) -> Point
+      Block
+        Return
+          StructLit Point
+            Field X
+              Ident(x)
+            Field Y
+              Ident(y)
+    Func Sum(self) -> int
+      Block
+        Return
+          Binary(+)
+            Field(.X)
+              Self
+            Field(.Y)
+              Self
+    Func Scale(*self, k int)
+      Block
+        Assign
+          Field(.X)
+            Self
+          Binary(*)
+            Field(.X)
+              Self
+            Ident(k)
+        Assign
+          Field(.Y)
+            Self
+          Binary(*)
+            Field(.Y)
+              Self
+            Ident(k)
+  Func Swap(pair (int, int)) -> (int, int)
+    Block
+      Return
+        Tuple
+          TupleIndex(.1)
+            Ident(pair)
+          TupleIndex(.0)
+            Ident(pair)

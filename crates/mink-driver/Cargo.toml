@@ -16,3 +16,4 @@ mink-codegen.workspace = true
 
 [dev-dependencies]
 mink-test-support.workspace = true
+mink-rt.workspace = true

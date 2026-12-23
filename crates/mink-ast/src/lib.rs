@@ -21,6 +21,8 @@ macro_rules! define_id {
 
 define_id!(DeclId);
 define_id!(ParamId);
+define_id!(FieldId);
+define_id!(FieldInitId);
 define_id!(TypeId);
 define_id!(StmtId);
 define_id!(ExprId);
@@ -78,6 +80,8 @@ impl<T> IdxRange<T> {
 pub enum UnaryOp {
     Neg,
     Not,
+    AddrOf,
+    Deref,
 }
 
 impl UnaryOp {
@@ -85,6 +89,8 @@ impl UnaryOp {
         match self {
             Self::Neg => "-",
             Self::Not => "!",
+            Self::AddrOf => "&",
+            Self::Deref => "*",
         }
     }
 }
@@ -126,14 +132,33 @@ impl BinaryOp {
     }
 }
 
+/// Method receiver on an `impl` function (`self` or `*self`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverKind {
+    None,
+    Value(Span),
+    Ptr(Span),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclKind {
     Func {
         name: Symbol,
         name_span: Span,
+        receiver: ReceiverKind,
         params: IdxRange<ParamId>,
         return_type: Option<TypeId>,
         body: StmtId,
+    },
+    Struct {
+        name: Symbol,
+        name_span: Span,
+        fields: IdxRange<FieldId>,
+    },
+    Impl {
+        target_name: Symbol,
+        target_span: Span,
+        methods: IdxRange<DeclId>,
     },
     Error,
 }
@@ -156,9 +181,31 @@ pub struct ParamNode {
     pub context: SyntaxContext,
 }
 
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct FieldNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub ty: TypeId,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct FieldInitNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub value: ExprId,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
     Named(Symbol),
+    Ptr(TypeId),
+    Tuple(IdxRange<TypeId>),
     Error,
 }
 
@@ -178,8 +225,7 @@ pub enum StmtKind {
         init: ExprId,
     },
     Assign {
-        target: Symbol,
-        target_span: Span,
+        target: ExprId,
         value: ExprId,
     },
     Expr(ExprId),
@@ -212,6 +258,29 @@ pub enum ExprKind {
     IntLit(u64),
     BoolLit(bool),
     Ident(Symbol),
+    SelfValue,
+    Tuple(IdxRange<ExprId>),
+    StructLit {
+        name: Symbol,
+        name_span: Span,
+        fields: IdxRange<FieldInitId>,
+    },
+    Field {
+        base: ExprId,
+        field: Symbol,
+        field_span: Span,
+    },
+    TupleIndex {
+        base: ExprId,
+        index: u32,
+        index_span: Span,
+    },
+    MethodCall {
+        receiver: ExprId,
+        method: Symbol,
+        method_span: Span,
+        args: IdxRange<ExprId>,
+    },
     Unary {
         op: UnaryOp,
         operand: ExprId,
@@ -245,12 +314,18 @@ pub struct Ast {
 
     pub decls: Soa<DeclNode>,
     pub params: Soa<ParamNode>,
+    pub fields: Soa<FieldNode>,
+    pub field_inits: Soa<FieldInitNode>,
     pub types: Soa<TypeNode>,
     pub stmts: Soa<StmtNode>,
     pub exprs: Soa<ExprNode>,
 
     pub top_level: Vec<DeclId>,
+    pub decl_lists: Vec<DeclId>,
     pub param_lists: Vec<ParamId>,
+    pub field_lists: Vec<FieldId>,
+    pub field_init_lists: Vec<FieldInitId>,
+    pub type_lists: Vec<TypeId>,
     pub stmt_lists: Vec<StmtId>,
     pub expr_lists: Vec<ExprId>,
 }
@@ -289,6 +364,44 @@ impl Ast {
         id
     }
 
+    pub fn push_field(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        ty: TypeId,
+        span: Span,
+        context: SyntaxContext,
+    ) -> FieldId {
+        let id = FieldId(self.fields.len() as u32);
+        self.fields.push(FieldNode {
+            name,
+            name_span,
+            ty,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_field_init(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        value: ExprId,
+        span: Span,
+        context: SyntaxContext,
+    ) -> FieldInitId {
+        let id = FieldInitId(self.field_inits.len() as u32);
+        self.field_inits.push(FieldInitNode {
+            name,
+            name_span,
+            value,
+            span,
+            context,
+        });
+        id
+    }
+
     pub fn push_type(&mut self, kind: TypeKind, span: Span, context: SyntaxContext) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         self.types.push(TypeNode {
@@ -319,9 +432,33 @@ impl Ast {
         id
     }
 
+    pub fn push_decl_list(&mut self, items: &[DeclId]) -> IdxRange<DeclId> {
+        let start = self.decl_lists.len() as u32;
+        self.decl_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
     pub fn push_param_list(&mut self, items: &[ParamId]) -> IdxRange<ParamId> {
         let start = self.param_lists.len() as u32;
         self.param_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_field_list(&mut self, items: &[FieldId]) -> IdxRange<FieldId> {
+        let start = self.field_lists.len() as u32;
+        self.field_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_field_init_list(&mut self, items: &[FieldInitId]) -> IdxRange<FieldInitId> {
+        let start = self.field_init_lists.len() as u32;
+        self.field_init_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_type_list(&mut self, items: &[TypeId]) -> IdxRange<TypeId> {
+        let start = self.type_lists.len() as u32;
+        self.type_lists.extend_from_slice(items);
         IdxRange::new(start, items.len() as u32)
     }
 
@@ -378,8 +515,28 @@ impl Ast {
     }
 
     #[inline]
+    pub fn decl_slice(&self, range: IdxRange<DeclId>) -> &[DeclId] {
+        &self.decl_lists[range.as_range()]
+    }
+
+    #[inline]
     pub fn param_slice(&self, range: IdxRange<ParamId>) -> &[ParamId] {
         &self.param_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn field_slice(&self, range: IdxRange<FieldId>) -> &[FieldId] {
+        &self.field_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn field_init_slice(&self, range: IdxRange<FieldInitId>) -> &[FieldInitId] {
+        &self.field_init_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn type_slice(&self, range: IdxRange<TypeId>) -> &[TypeId] {
+        &self.type_lists[range.as_range()]
     }
 
     #[inline]
@@ -414,16 +571,30 @@ impl Ast {
         match self.decl_kind(id) {
             DeclKind::Func {
                 name,
+                receiver,
                 params,
                 return_type,
                 body,
                 ..
             } => {
                 let _ = write!(out, "{pad}Func {}(", interner.resolve(name));
-                for (i, &pid) in self.param_slice(params).iter().enumerate() {
-                    if i > 0 {
+                let mut wrote_any = false;
+                match receiver {
+                    ReceiverKind::None => {}
+                    ReceiverKind::Value(_) => {
+                        let _ = write!(out, "self");
+                        wrote_any = true;
+                    }
+                    ReceiverKind::Ptr(_) => {
+                        let _ = write!(out, "*self");
+                        wrote_any = true;
+                    }
+                }
+                for &pid in self.param_slice(params) {
+                    if wrote_any {
                         let _ = write!(out, ", ");
                     }
+                    wrote_any = true;
                     let pname = interner.resolve(self.params.name()[pid.index()]);
                     let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
                     let _ = write!(out, "{pname} {pty}");
@@ -435,6 +606,25 @@ impl Ast {
                 let _ = writeln!(out);
                 self.fmt_stmt(body, interner, indent + 1, out);
             }
+            DeclKind::Struct { name, fields, .. } => {
+                let _ = writeln!(out, "{pad}Struct {}", interner.resolve(name));
+                let field_pad = "  ".repeat(indent + 1);
+                for &fid in self.field_slice(fields) {
+                    let fname = interner.resolve(self.fields.name()[fid.index()]);
+                    let fty = self.fmt_type_inline(self.fields.ty()[fid.index()], interner);
+                    let _ = writeln!(out, "{field_pad}{fname} {fty}");
+                }
+            }
+            DeclKind::Impl {
+                target_name,
+                methods,
+                ..
+            } => {
+                let _ = writeln!(out, "{pad}Impl {}", interner.resolve(target_name));
+                for &mid in self.decl_slice(methods) {
+                    self.fmt_decl(mid, interner, indent + 1, out);
+                }
+            }
             DeclKind::Error => {
                 let _ = writeln!(out, "{pad}DeclError");
             }
@@ -444,6 +634,15 @@ impl Ast {
     fn fmt_type_inline(&self, id: TypeId, interner: &Interner) -> String {
         match self.type_kind(id) {
             TypeKind::Named(sym) => interner.resolve(sym).to_owned(),
+            TypeKind::Ptr(inner) => format!("*{}", self.fmt_type_inline(inner, interner)),
+            TypeKind::Tuple(elems) => {
+                let parts: Vec<String> = self
+                    .type_slice(elems)
+                    .iter()
+                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
             TypeKind::Error => "<error>".to_owned(),
         }
     }
@@ -461,9 +660,15 @@ impl Ast {
                 let _ = writeln!(out, "{pad}ShortVarDecl {}", interner.resolve(name));
                 self.fmt_expr(init, interner, indent + 1, out);
             }
-            StmtKind::Assign { target, value, .. } => {
-                let _ = writeln!(out, "{pad}Assign {}", interner.resolve(target));
-                self.fmt_expr(value, interner, indent + 1, out);
+            StmtKind::Assign { target, value } => {
+                if let ExprKind::Ident(sym) = self.expr_kind(target) {
+                    let _ = writeln!(out, "{pad}Assign {}", interner.resolve(sym));
+                    self.fmt_expr(value, interner, indent + 1, out);
+                } else {
+                    let _ = writeln!(out, "{pad}Assign");
+                    self.fmt_expr(target, interner, indent + 1, out);
+                    self.fmt_expr(value, interner, indent + 1, out);
+                }
             }
             StmtKind::Expr(expr) => {
                 let _ = writeln!(out, "{pad}ExprStmt");
@@ -518,6 +723,45 @@ impl Ast {
             }
             ExprKind::Ident(sym) => {
                 let _ = writeln!(out, "{pad}Ident({})", interner.resolve(sym));
+            }
+            ExprKind::SelfValue => {
+                let _ = writeln!(out, "{pad}Self");
+            }
+            ExprKind::Tuple(elems) => {
+                let _ = writeln!(out, "{pad}Tuple");
+                for &elem in self.expr_slice(elems) {
+                    self.fmt_expr(elem, interner, indent + 1, out);
+                }
+            }
+            ExprKind::StructLit { name, fields, .. } => {
+                let _ = writeln!(out, "{pad}StructLit {}", interner.resolve(name));
+                let field_pad = "  ".repeat(indent + 1);
+                for &fid in self.field_init_slice(fields) {
+                    let fname = interner.resolve(self.field_inits.name()[fid.index()]);
+                    let _ = writeln!(out, "{field_pad}Field {fname}");
+                    let val = self.field_inits.value()[fid.index()];
+                    self.fmt_expr(val, interner, indent + 2, out);
+                }
+            }
+            ExprKind::Field { base, field, .. } => {
+                let _ = writeln!(out, "{pad}Field(.{})", interner.resolve(field));
+                self.fmt_expr(base, interner, indent + 1, out);
+            }
+            ExprKind::TupleIndex { base, index, .. } => {
+                let _ = writeln!(out, "{pad}TupleIndex(.{index})");
+                self.fmt_expr(base, interner, indent + 1, out);
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let _ = writeln!(out, "{pad}MethodCall(.{})", interner.resolve(method));
+                self.fmt_expr(receiver, interner, indent + 1, out);
+                for &arg in self.expr_slice(args) {
+                    self.fmt_expr(arg, interner, indent + 1, out);
+                }
             }
             ExprKind::Unary { op, operand } => {
                 let _ = writeln!(out, "{pad}Unary({})", op.as_str());

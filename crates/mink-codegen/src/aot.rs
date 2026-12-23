@@ -9,9 +9,9 @@ use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
-use mink_sema::Ty;
+use mink_sema::{TyId, TyKind, TypeArena};
 
-use crate::lower::{declare_all_functions, lower_function};
+use crate::lower::{declare_all_functions, declare_runtime_helpers, lower_function};
 
 fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
     let mut flag_builder = settings::builder();
@@ -21,8 +21,10 @@ fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
         Ok(b) => b,
         Err(msg) => {
             diagnostics.push(
-                Diagnostic::error(format!("host architecture is not supported by Cranelift: {msg}"))
-                    .with_code("E0301"),
+                Diagnostic::error(format!(
+                    "host architecture is not supported by Cranelift: {msg}"
+                ))
+                .with_code("E0301"),
             );
             return None;
         }
@@ -59,6 +61,7 @@ fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
 pub fn emit_clif_text(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Option<String> {
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+    let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -69,7 +72,7 @@ pub fn emit_clif_text(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Opti
             out.push('\n');
         }
         ctx.clear();
-        lower_function(func, pkg, &mut module, &func_ids, &mut ctx, &mut fb_ctx);
+        lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
         let _ = writeln!(out, "; fn {}", func.name);
         let _ = write!(out, "{}", ctx.func.display());
     }
@@ -81,13 +84,14 @@ pub fn emit_clif_text(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Opti
 pub fn compile_to_object(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Vec<u8>> {
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+    let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
 
     for (i, func) in pkg.functions.iter().enumerate() {
         ctx.clear();
-        lower_function(func, pkg, &mut module, &func_ids, &mut ctx, &mut fb_ctx);
+        lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
         if let Err(err) = module.define_function(func_ids[i], &mut ctx) {
             diagnostics.push(
                 Diagnostic::error(format!("Cranelift AOT failed on `{}`: {err}", func.name))
@@ -97,19 +101,19 @@ pub fn compile_to_object(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> O
         }
     }
 
-    // If the package defines a `main` function, emit the C entry wrapper `main()`
-    // that initializes `mink-rt` before invoking `mink_fn_main`.
     if let Some((idx, main_fn)) = pkg
         .functions
         .iter()
         .enumerate()
         .find(|(_, f)| f.name == "main")
         && main_fn.params.is_empty()
+        && !pkg.types.is_aggregate(main_fn.return_ty)
     {
         emit_c_main_wrapper(
             &mut module,
             func_ids[idx],
             main_fn.return_ty,
+            &pkg.types,
             &mut ctx,
             &mut fb_ctx,
             diagnostics,
@@ -132,7 +136,8 @@ pub fn compile_to_object(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> O
 fn emit_c_main_wrapper(
     module: &mut ObjectModule,
     user_main_id: cranelift_module::FuncId,
-    user_ret_ty: Ty,
+    user_ret_ty: TyId,
+    types_arena: &TypeArena,
     ctx: &mut cranelift_codegen::Context,
     fb_ctx: &mut FunctionBuilderContext,
     diagnostics: &mut DiagnosticBag,
@@ -177,10 +182,10 @@ fn emit_c_main_wrapper(
     let user_main_ref = module.declare_func_in_func(user_main_id, builder.func);
     let call = builder.ins().call(user_main_ref, &[]);
 
-    let exit_code = match user_ret_ty {
-        Ty::Unit => builder.ins().iconst(types::I32, 0),
-        Ty::I32 | Ty::U32 => builder.inst_results(call)[0],
-        Ty::Int | Ty::Uint | Ty::I64 | Ty::U64 => {
+    let exit_code = match types_arena.kind(user_ret_ty) {
+        TyKind::Unit => builder.ins().iconst(types::I32, 0),
+        TyKind::I32 | TyKind::U32 => builder.inst_results(call)[0],
+        TyKind::Int | TyKind::Uint | TyKind::I64 | TyKind::U64 => {
             let v = builder.inst_results(call)[0];
             builder.ins().ireduce(types::I32, v)
         }

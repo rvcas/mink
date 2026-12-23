@@ -1,14 +1,17 @@
 //! Mink runtime library.
 //!
 //! Linked statically into AOT binaries and registered by symbol into the
-//! in-process Cranelift JIT runner. Slice 1 establishes the ABI surface
-//! (`mink_rt_init`, `mink_rt_panic`); later slices populate the Go-style
-//! concurrent tri-color mark-sweep GC and M:N G/M/P goroutine scheduler.
+//! in-process Cranelift JIT runner. Houses the Go-style segregated size-class
+//! span heap allocator foundation (`mink_rt_alloc`) and runtime entry/panic ABI.
+
+pub mod heap;
 
 use std::io::Write;
 use std::process;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use heap::{AllocStats, MinkTypeDesc, mink_rt_alloc, thread_alloc_stats};
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -41,5 +44,6 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("mink_rt_init", mink_rt_init as *const u8),
         ("mink_rt_panic", mink_rt_panic as *const u8),
+        ("mink_rt_alloc", mink_rt_alloc as *const u8),
     ]
 }
