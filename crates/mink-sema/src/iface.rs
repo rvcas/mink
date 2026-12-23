@@ -1,11 +1,13 @@
 //! Interface resolution, object-safety analysis, `impl Interface for Type` verification,
-//! orphan rule checking, default method registration, and bound satisfaction queries.
+//! cross-package orphan rule checking, default method registration, and bound satisfaction queries.
 
 use std::collections::{HashMap, HashSet};
 
-use mink_ast::{AssocTypeBindId, DeclId, DeclKind, IdxRange, ReceiverKind, TypeId, TypeKind, TypeParamId};
+use mink_ast::{
+    AssocTypeBindId, DeclId, DeclKind, IdxRange, ReceiverKind, TypeId, TypeKind, TypeParamId,
+};
 use mink_diagnostics::Diagnostic;
-use mink_span::{Span, Symbol};
+use mink_span::{PkgId, Span, Symbol};
 use mink_types::{
     AssocTypeDef, FuncId, ImplId, InterfaceDef, InterfaceId, InterfaceImpl, InterfaceMethodDef,
     TyId, TyKind, TypeParamDef,
@@ -26,11 +28,11 @@ pub(crate) enum ImplMatch {
 }
 
 impl<'a> PackageChecker<'a> {
-    pub(crate) fn resolve_interface_ref(&mut self, ty_id: TypeId) -> Option<InterfaceId> {
+    pub(crate) fn resolve_interface_ref(&mut self, pkg: PkgId, ty_id: TypeId) -> Option<InterfaceId> {
         let span = self.ast.type_span(ty_id);
         match self.ast.type_kind(ty_id) {
             TypeKind::Named(sym) => {
-                if let Some(&iid) = self.interface_by_name.get(&sym) {
+                if let Some(&iid) = self.interface_by_name.get(&(pkg, sym)) {
                     Some(iid)
                 } else {
                     let s = self.interner.resolve(sym);
@@ -41,6 +43,30 @@ impl<'a> PackageChecker<'a> {
                     );
                     None
                 }
+            }
+            TypeKind::Assoc { base, name, .. } => {
+                if let TypeKind::Named(pkg_alias) = self.ast.type_kind(base)
+                    && let Some(&target_pkg) = self.pkg_imports[pkg.index()].get(&pkg_alias)
+                {
+                    if let Some(&iid) = self.interface_by_name.get(&(target_pkg, name)) {
+                        self.check_exported(pkg, target_pkg, name, span, "interface");
+                        return Some(iid);
+                    }
+                    let s = self.interner.resolve(name);
+                    let ps = self.pkg_name_str(target_pkg).to_owned();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`{s}` is not an interface in package `{ps}`"))
+                            .with_code("E0255")
+                            .with_label(span, "expected an interface"),
+                    );
+                    return None;
+                }
+                self.diagnostics.push(
+                    Diagnostic::error("expected an interface name")
+                        .with_code("E0255")
+                        .with_label(span, "expected an interface"),
+                );
+                None
             }
             TypeKind::Error => None,
             _ => {
@@ -58,6 +84,7 @@ impl<'a> PackageChecker<'a> {
         let count = self.interfaces.len();
         for idx in 0..count {
             let iid = InterfaceId(idx as u32);
+            let pkg = self.interfaces[idx].pkg;
             let decl_id = self.interfaces[idx].decl;
             let iface_name = self.interfaces[idx].name;
             let iface_name_span = self.interfaces[idx].name_span;
@@ -100,6 +127,7 @@ impl<'a> PackageChecker<'a> {
             self.interfaces[idx].assoc_types = assoc_defs;
 
             let iface_scope = TypeScope {
+                pkg,
                 params: vec![TypeParamDef {
                     index: 0,
                     name: self.self_sym,
@@ -130,9 +158,11 @@ impl<'a> PackageChecker<'a> {
 
                 if !type_params.is_empty() {
                     self.diagnostics.push(
-                        Diagnostic::error("interface methods cannot declare their own type parameters")
-                            .with_code("E0252")
-                            .with_label(name_span, "generic interface methods are not supported"),
+                        Diagnostic::error(
+                            "interface methods cannot declare their own type parameters",
+                        )
+                        .with_code("E0252")
+                        .with_label(name_span, "generic interface methods are not supported"),
                     );
                 }
 
@@ -166,18 +196,21 @@ impl<'a> PackageChecker<'a> {
                     None => (TyId::UNIT, name_span),
                 };
 
-                // If the method carries a default body, register it as a single generic template
-                // function parameterized by `[Self: Interface]` so its AST body is typechecked
-                // once and monomorphized per concrete implementor.
                 let default_func = body.map(|body_stmt| {
                     let fid = FuncId(self.functions.len() as u32);
-                    let link_name = format!(
+                    let base_name = format!(
                         "{}__{}",
                         self.interner.resolve(iface_name),
                         self.interner.resolve(name)
                     );
+                    let link_name = if pkg == PkgId::ROOT {
+                        base_name
+                    } else {
+                        format!("{}__{base_name}", self.pkg_name_str(pkg))
+                    };
                     self.functions.push(FuncSig {
                         id: fid,
+                        pkg,
                         decl: mid,
                         link_name,
                         name,
@@ -226,6 +259,7 @@ impl<'a> PackageChecker<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_interface_impl(
         &mut self,
+        pkg: PkgId,
         decl_id: DeclId,
         type_params: IdxRange<TypeParamId>,
         iface_ty_id: TypeId,
@@ -233,12 +267,13 @@ impl<'a> PackageChecker<'a> {
         assoc_bindings: IdxRange<AssocTypeBindId>,
         methods: IdxRange<DeclId>,
     ) {
-        let Some(iid) = self.resolve_interface_ref(iface_ty_id) else {
+        let Some(iid) = self.resolve_interface_ref(pkg, iface_ty_id) else {
             return;
         };
 
-        let impl_tparams = self.resolve_type_params(type_params, 0);
+        let impl_tparams = self.resolve_type_params(pkg, type_params, 0);
         let base_scope = TypeScope {
+            pkg,
             params: impl_tparams.clone(),
             self_ty: None,
             assoc_map: HashMap::new(),
@@ -249,8 +284,8 @@ impl<'a> PackageChecker<'a> {
             return;
         }
 
-        // Orphan rule check: either the interface or the target type must be local.
-        if !self.check_orphan_rule(iid, target_ty) {
+        // Cross-package orphan rule: either the interface or the target type must belong to `pkg`.
+        if !self.check_orphan_rule(pkg, iid, target_ty) {
             let iface_s = self.interner.resolve(self.interfaces[iid.index()].name);
             let target_s = self.ty_name(target_ty);
             self.diagnostics.push(
@@ -266,7 +301,6 @@ impl<'a> PackageChecker<'a> {
             return;
         }
 
-        // Duplicate impl check.
         if let Some(prev) = self.find_overlapping_impl(iid, target_ty, impl_tparams.len()) {
             let iface_s = self.interner.resolve(self.interfaces[iid.index()].name);
             let target_s = self.ty_name(target_ty);
@@ -281,11 +315,11 @@ impl<'a> PackageChecker<'a> {
             return;
         }
 
-        // Resolve associated type bindings.
         let iface_def: InterfaceDef = self.interfaces[iid.index()].clone();
         let mut assoc_map: HashMap<Symbol, TyId> = HashMap::new();
         let mut seen_assocs: HashMap<Symbol, Span> = HashMap::new();
         let bind_scope = TypeScope {
+            pkg,
             params: impl_tparams.clone(),
             self_ty: Some(target_ty),
             assoc_map: HashMap::new(),
@@ -343,6 +377,7 @@ impl<'a> PackageChecker<'a> {
 
         let impl_id = ImplId(self.impls.len() as u32);
         let method_scope = TypeScope {
+            pkg,
             params: impl_tparams.clone(),
             self_ty: Some(target_ty),
             assoc_map: assoc_map.clone(),
@@ -373,21 +408,22 @@ impl<'a> PackageChecker<'a> {
                 let ms = self.interner.resolve(name);
                 let is_s = self.interner.resolve(iface_def.name);
                 self.diagnostics.push(
-                    Diagnostic::error(format!("method `{ms}` is not a member of interface `{is_s}`"))
-                        .with_code("E0252")
-                        .with_label(name_span, "not declared in interface")
-                        .with_secondary_label(iface_def.name_span, "interface defined here"),
+                    Diagnostic::error(format!(
+                        "method `{ms}` is not a member of interface `{is_s}`"
+                    ))
+                    .with_code("E0252")
+                    .with_label(name_span, "not declared in interface")
+                    .with_secondary_label(iface_def.name_span, "interface defined here"),
                 );
                 continue;
             };
 
             let Some(fid) =
-                self.register_func(mid, None, Some(target_ty), Some(impl_id), &method_scope)
+                self.register_func(pkg, mid, None, Some(target_ty), Some(impl_id), &method_scope)
             else {
                 continue;
             };
 
-            // Verify receiver, parameter count/types, and return type against the interface method.
             let sig = self.functions[fid.index()].clone();
             let recv_matches = matches!(
                 (iface_method.receiver, sig.receiver),
@@ -483,7 +519,6 @@ impl<'a> PackageChecker<'a> {
             provided.insert(name, fid);
         }
 
-        // Assemble the ordered vtable/dispatch method table, inheriting default methods where omitted.
         let mut method_funcs = Vec::with_capacity(iface_def.methods.len());
         let mut method_is_default = Vec::with_capacity(iface_def.methods.len());
         for im in &iface_def.methods {
@@ -505,7 +540,6 @@ impl<'a> PackageChecker<'a> {
                     .with_label(target_span, format!("missing `{ms}`"))
                     .with_secondary_label(im.name_span, "required by interface here"),
                 );
-                // Push a sentinel only if needed; diagnostics already recorded an error.
                 method_funcs.push(FuncId(0));
                 method_is_default.push(false);
             }
@@ -513,6 +547,7 @@ impl<'a> PackageChecker<'a> {
 
         self.impls.push(InterfaceImpl {
             id: impl_id,
+            pkg,
             decl: decl_id,
             interface: iid,
             type_params: impl_tparams,
@@ -524,13 +559,13 @@ impl<'a> PackageChecker<'a> {
         });
     }
 
-    fn check_orphan_rule(&self, iid: InterfaceId, target_ty: TyId) -> bool {
-        // Every user-declared interface in this package is local.
-        let iface_is_local = (iid.index()) < self.interfaces.len();
-        let target_is_local = matches!(
-            self.types.kind(target_ty),
-            TyKind::Struct(_, _) | TyKind::Enum(_, _)
-        );
+    fn check_orphan_rule(&self, pkg: PkgId, iid: InterfaceId, target_ty: TyId) -> bool {
+        let iface_is_local = self.interfaces[iid.index()].pkg == pkg;
+        let target_is_local = match *self.types.kind(target_ty) {
+            TyKind::Struct(sid, _) => self.structs[sid.index()].pkg == pkg,
+            TyKind::Enum(eid, _) => self.enums[eid.index()].pkg == pkg,
+            _ => false,
+        };
         iface_is_local || target_is_local
     }
 
@@ -555,8 +590,6 @@ impl<'a> PackageChecker<'a> {
         })
     }
 
-    /// Checks whether `ty` satisfies interface `iid` (either via an active generic bound or a
-    /// registered `InterfaceImpl`, recursively checking bounds on generic impl type parameters).
     pub(crate) fn find_interface_impl(
         &self,
         ty: TyId,
@@ -583,9 +616,10 @@ impl<'a> PackageChecker<'a> {
                 match_impl_target(&self.types, imp.target_ty, ty, imp.type_params.len())
             {
                 let bounds_ok = imp.type_params.iter().enumerate().all(|(i, tp)| {
-                    tp.bounds
-                        .iter()
-                        .all(|&req_iid| self.find_interface_impl(matched[i], req_iid, active_params).is_some())
+                    tp.bounds.iter().all(|&req_iid| {
+                        self.find_interface_impl(matched[i], req_iid, active_params)
+                            .is_some()
+                    })
                 });
                 if bounds_ok {
                     return Some(ImplMatch::Impl {
@@ -638,11 +672,13 @@ fn find_non_object_safe_ty(
             "method `{method_name}` uses associated type `{}`",
             interner.resolve(*name)
         )),
-        TyKind::Ptr(inner) | TyKind::Option(inner) => {
+        TyKind::Ptr(inner) | TyKind::Slice(inner) | TyKind::Option(inner) => {
             find_non_object_safe_ty(*inner, method_name, types, interner)
         }
-        TyKind::Result(ok, err) => find_non_object_safe_ty(*ok, method_name, types, interner)
-            .or_else(|| find_non_object_safe_ty(*err, method_name, types, interner)),
+        TyKind::Map(k, v) | TyKind::Result(k, v) => {
+            find_non_object_safe_ty(*k, method_name, types, interner)
+                .or_else(|| find_non_object_safe_ty(*v, method_name, types, interner))
+        }
         TyKind::Struct(_, args) | TyKind::Enum(_, args) | TyKind::Tuple(args) => args
             .iter()
             .find_map(|&a| find_non_object_safe_ty(a, method_name, types, interner)),

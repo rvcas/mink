@@ -1,0 +1,30 @@
+---
+source: crates/mink-driver/tests/slice5.rs
+---
+=== source ===
+// --- a/a.mink ---
+package a
+import "b"
+fn A() int { return 1 }
+
+// --- b/b.mink ---
+package b
+import "a"
+fn B() int { return 2 }
+
+// --- main.mink ---
+package main
+import "a"
+fn Main() int { return a.A() }
+
+=== diagnostics ===
+E0265
+
+  × import cycle detected: a -> b -> a
+   ╭─[b/b.mink:2:8]
+ 1 │ package b
+ 2 │ import "a"
+   ·        ─┬─
+   ·         ╰── this import creates a dependency cycle
+ 3 │ fn B() int { return 2 }
+   ╰────

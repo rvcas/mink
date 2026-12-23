@@ -1,0 +1,104 @@
+---
+source: crates/mink-driver/tests/slice5.rs
+---
+=== source ===
+package main
+
+fn Check(a string, b string) int {
+    joined := a + b
+    m := map[string]int{"ab": 42}
+    match m[joined] {
+        Some(v) => { return v }
+        None => { return 0 }
+    }
+}
+
+=== clif ===
+; fn Check
+function u0:0(i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+    ss1 = explicit_slot 16, align = 8
+    ss2 = explicit_slot 16, align = 8
+    ss3 = explicit_slot 16, align = 8
+    ss4 = explicit_slot 16, align = 8
+    ss5 = explicit_slot 8, align = 8
+    gv0 = symbol colocated userextname2
+    sig0 = (i64, i64, i64) system_v
+    sig1 = (i64, i64, i64) -> i64 system_v
+    sig2 = (i64, i64, i64) system_v
+    sig3 = (i64, i64, i64) -> i8 system_v
+    fn0 = u0:3 sig0
+    fn1 = u0:8 sig1
+    fn2 = u0:10 sig2
+    fn3 = u0:11 sig3
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss1
+    call fn0(v0, v1, v2)
+    v3 = stack_addr.i64 ss0
+    v4 = stack_addr.i64 ss1
+    v5 = load.i64 v4
+    store v5, v3
+    v6 = load.i64 v4+8
+    store v6, v3+8
+    v7 = iconst.i64 16
+    v8 = iconst.i64 8
+    v9 = iconst.i64 1
+    v10 = call fn1(v7, v8, v9)  ; v7 = 16, v8 = 8, v9 = 1
+    v11 = stack_addr.i64 ss2
+    v12 = symbol_value.i64 gv0
+    v13 = iconst.i64 2
+    store v12, v11
+    store v13, v11+8  ; v13 = 2
+    v14 = stack_addr.i64 ss2
+    v15 = stack_addr.i64 ss5
+    v16 = iconst.i64 42
+    store v16, v15  ; v16 = 42
+    call fn2(v10, v14, v15)
+    v17 = stack_addr.i64 ss4
+    v18 = iconst.i64 8
+    v19 = iadd v17, v18  ; v18 = 8
+    v20 = stack_addr.i64 ss0
+    v21 = call fn3(v10, v20, v19)
+    v22 = uextend.i32 v21
+    store v22, v17
+    v23 = stack_addr.i64 ss3
+    v24 = stack_addr.i64 ss4
+    v25 = load.i64 v24
+    store v25, v23
+    v26 = load.i64 v24+8
+    store v26, v23+8
+    v27 = stack_addr.i64 ss3
+    v28 = load.i32 v27
+    v29 = iconst.i32 1
+    v30 = icmp eq v28, v29  ; v29 = 1
+    brif v30, block4, block3
+
+block1:
+    trap user1
+
+block2:
+    return v31
+
+block3:
+    v32 = stack_addr.i64 ss3
+    v33 = load.i32 v32
+    v34 = iconst.i32 0
+    v35 = icmp eq v33, v34  ; v34 = 0
+    brif v35, block5, block6
+
+block4:
+    v36 = stack_addr.i64 ss3
+    v37 = iconst.i64 8
+    v38 = iadd v36, v37  ; v37 = 8
+    v39 = load.i64 v38
+    v31 -> v39
+    jump block2
+
+block5:
+    v40 = iconst.i64 0
+    return v40  ; v40 = 0
+
+block6:
+    trap user1
+}

@@ -1,0 +1,103 @@
+---
+source: crates/mink-driver/tests/slice5.rs
+---
+=== source ===
+// --- secret/secret.mink ---
+package secret
+
+type hidden struct {
+    Val int
+}
+
+type Box struct {
+    Public int
+    priv int
+}
+
+impl Box {
+    fn internal(*self) int {
+        return self.priv
+    }
+}
+
+type Flag enum {
+    On
+    off
+}
+
+fn helper() int {
+    return 1
+}
+
+// --- main.mink ---
+package main
+
+import "secret"
+
+fn Bad(b secret.Box, f secret.Flag) int {
+    h := secret.hidden{Val: 1}
+    x := secret.helper()
+    y := b.priv
+    z := b.internal()
+    match f {
+        secret.Flag.On => { return x + y + z }
+        secret.Flag.off => { return 0 }
+    }
+}
+
+=== diagnostics ===
+E0261
+
+  × struct `hidden` is private to package `secret`
+   ╭─[main.mink:6:17]
+ 5 │ fn Bad(b secret.Box, f secret.Flag) int {
+ 6 │     h := secret.hidden{Val: 1}
+   ·                 ───┬──
+   ·                    ╰── unexported item cannot be accessed from another package
+ 7 │     x := secret.helper()
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter
+E0261
+
+  × function `helper` is private to package `secret`
+   ╭─[main.mink:7:17]
+ 6 │     h := secret.hidden{Val: 1}
+ 7 │     x := secret.helper()
+   ·                 ───┬──
+   ·                    ╰── unexported item cannot be accessed from another package
+ 8 │     y := b.priv
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter
+E0261
+
+  × field `priv` is private to package `secret`
+   ╭─[main.mink:8:12]
+ 7 │     x := secret.helper()
+ 8 │     y := b.priv
+   ·            ──┬─
+   ·              ╰── unexported item cannot be accessed from another package
+ 9 │     z := b.internal()
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter
+E0261
+
+  × method `internal` is private to package `secret`
+    ╭─[main.mink:9:12]
+  8 │     y := b.priv
+  9 │     z := b.internal()
+    ·            ────┬───
+    ·                ╰── unexported item cannot be accessed from another package
+ 10 │     match f {
+    ╰────
+  help: in Mink, exported symbols begin with an uppercase letter
+E0261
+
+  × enum variant `off` is private to package `secret`
+    ╭─[main.mink:12:21]
+ 11 │         secret.Flag.On => { return x + y + z }
+ 12 │         secret.Flag.off => { return 0 }
+    ·                     ─┬─
+    ·                      ╰── unexported item cannot be accessed from another package
+ 13 │     }
+    ╰────
+  help: in Mink, exported symbols begin with an uppercase letter

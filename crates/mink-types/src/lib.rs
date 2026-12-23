@@ -4,10 +4,17 @@ pub mod subst;
 use std::collections::HashMap;
 
 use mink_ast::{DeclId, ReceiverKind, StmtId};
-use mink_span::{Interner, Span, Symbol};
+use mink_span::{Interner, PkgId, Span, Symbol};
 
 pub use layout::{EnumLayout, TypeLayout, check_type_cycles, enum_layout_of, layout_of};
 pub use subst::substitute_ty;
+
+/// Go-style casing visibility rule: uppercase initial ASCII letter = exported/public,
+/// lowercase or `_` = package-private.
+#[inline]
+pub fn is_exported(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+}
 
 macro_rules! define_ty_id {
     ($name:ident) => {
@@ -47,6 +54,7 @@ impl TyId {
     pub const F32: Self = Self(12);
     pub const F64: Self = Self(13);
     pub const ERROR: Self = Self(14);
+    pub const STRING: Self = Self(15);
 }
 
 /// Storage class assigned to a local variable by escape analysis.
@@ -79,6 +87,12 @@ pub enum TyKind {
     U64,
     F32,
     F64,
+    /// Immutable UTF-8 string fat value (`{ ptr: *u8, len: int }`).
+    String,
+    /// Dynamic slice fat header (`{ ptr: *T, len: int, cap: int }`).
+    Slice(TyId),
+    /// Reference-counted / GC-managed hash map handle (`*MinkMap`).
+    Map(TyId, TyId),
     Ptr(TyId),
     /// Struct instantiation: `Point` (`args = []`) or `Box[int]` (`args = [INT]`).
     Struct(StructId, Vec<TyId>),
@@ -122,6 +136,7 @@ pub struct FieldDef {
 #[derive(Debug, Clone)]
 pub struct StructDef {
     pub id: StructId,
+    pub pkg: PkgId,
     pub decl: DeclId,
     pub name: Symbol,
     pub name_span: Span,
@@ -139,6 +154,7 @@ pub struct VariantDef {
 #[derive(Debug, Clone)]
 pub struct EnumDef {
     pub id: EnumId,
+    pub pkg: PkgId,
     pub decl: DeclId,
     pub name: Symbol,
     pub name_span: Span,
@@ -171,6 +187,7 @@ pub struct InterfaceMethodDef {
 #[derive(Debug, Clone)]
 pub struct InterfaceDef {
     pub id: InterfaceId,
+    pub pkg: PkgId,
     pub decl: DeclId,
     pub name: Symbol,
     pub name_span: Span,
@@ -184,6 +201,7 @@ pub struct InterfaceDef {
 #[derive(Debug, Clone)]
 pub struct InterfaceImpl {
     pub id: ImplId,
+    pub pkg: PkgId,
     pub decl: DeclId,
     pub interface: InterfaceId,
     pub type_params: Vec<TypeParamDef>,
@@ -233,6 +251,7 @@ impl TypeArena {
             (TyId::F32, TyKind::F32),
             (TyId::F64, TyKind::F64),
             (TyId::ERROR, TyKind::Error),
+            (TyId::STRING, TyKind::String),
         ];
         for (expected_id, kind) in builtins {
             let id = arena.intern(kind);
@@ -268,6 +287,14 @@ impl TypeArena {
 
     pub fn ptr(&mut self, inner: TyId) -> TyId {
         self.intern(TyKind::Ptr(inner))
+    }
+
+    pub fn slice_ty(&mut self, elem: TyId) -> TyId {
+        self.intern(TyKind::Slice(elem))
+    }
+
+    pub fn map_ty(&mut self, key: TyId, val: TyId) -> TyId {
+        self.intern(TyKind::Map(key, val))
     }
 
     pub fn struct_ty(&mut self, sid: StructId, args: Vec<TyId>) -> TyId {
@@ -353,10 +380,16 @@ impl TypeArena {
         )
     }
 
+    pub fn is_map_key(&self, id: TyId) -> bool {
+        self.is_integer(id) || matches!(self.kind(id), TyKind::Bool | TyKind::String | TyKind::Error)
+    }
+
     pub fn is_aggregate(&self, id: TyId) -> bool {
         matches!(
             self.kind(id),
-            TyKind::Struct(_, _)
+            TyKind::String
+                | TyKind::Slice(_)
+                | TyKind::Struct(_, _)
                 | TyKind::Tuple(_)
                 | TyKind::Enum(_, _)
                 | TyKind::Interface(_)
@@ -391,8 +424,12 @@ impl TypeArena {
     pub fn contains_param(&self, id: TyId) -> bool {
         match self.kind(id) {
             TyKind::Param(_, _) | TyKind::Assoc { .. } => true,
-            TyKind::Ptr(inner) | TyKind::Option(inner) => self.contains_param(*inner),
-            TyKind::Result(ok, err) => self.contains_param(*ok) || self.contains_param(*err),
+            TyKind::Ptr(inner) | TyKind::Slice(inner) | TyKind::Option(inner) => {
+                self.contains_param(*inner)
+            }
+            TyKind::Map(k, v) | TyKind::Result(k, v) => {
+                self.contains_param(*k) || self.contains_param(*v)
+            }
             TyKind::Struct(_, args) | TyKind::Enum(_, args) | TyKind::Tuple(args) => {
                 args.iter().any(|&a| self.contains_param(a))
             }
@@ -472,6 +509,16 @@ impl TypeArena {
             TyKind::U64 => "u64".to_owned(),
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
+            TyKind::String => "string".to_owned(),
+            TyKind::Slice(elem) => format!(
+                "[]{}",
+                self.display(*elem, structs, enums, interfaces, interner)
+            ),
+            TyKind::Map(k, v) => format!(
+                "map[{}]{}",
+                self.display(*k, structs, enums, interfaces, interner),
+                self.display(*v, structs, enums, interfaces, interner)
+            ),
             TyKind::Ptr(inner) => format!(
                 "*{}",
                 self.display(*inner, structs, enums, interfaces, interner)
@@ -553,6 +600,16 @@ impl TypeArena {
             TyKind::U64 => "u64".to_owned(),
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
+            TyKind::String => "string".to_owned(),
+            TyKind::Slice(elem) => format!(
+                "slice_{}",
+                self.mangle(*elem, structs, enums, interfaces, interner)
+            ),
+            TyKind::Map(k, v) => format!(
+                "map_{}_{}",
+                self.mangle(*k, structs, enums, interfaces, interner),
+                self.mangle(*v, structs, enums, interfaces, interner)
+            ),
             TyKind::Ptr(inner) => format!(
                 "ptr_{}",
                 self.mangle(*inner, structs, enums, interfaces, interner)

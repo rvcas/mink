@@ -210,3 +210,91 @@ macro_rules! compile_aot_object {
         $crate::compile_object_from_source(source)
     }};
 }
+
+pub fn format_package_sources(files: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (path, src)) in files.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("// --- {path} ---\n{}", src.trim_end()));
+    }
+    out
+}
+
+pub fn render_diagnostics_packages(files: &[(&str, &str)]) -> String {
+    let out = mink_driver::check_packages(files);
+    assert!(
+        out.has_errors(),
+        "expected compiler diagnostics, but packages compiled cleanly"
+    );
+    out.render_diagnostics_plain()
+}
+
+pub fn compile_jit_from_packages(files: &[(&str, &str)]) -> JitProgram {
+    let mut out = mink_driver::check_packages(files);
+    assert!(
+        !out.has_errors(),
+        "unexpected compile errors:\n{}",
+        out.render_diagnostics_plain()
+    );
+    out.compile_jit().unwrap_or_else(|| {
+        panic!("JIT compilation failed:\n{}", out.render_diagnostics_plain())
+    })
+}
+
+pub fn compile_object_from_packages(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = mink_driver::check_packages(files);
+    assert!(
+        !out.has_errors(),
+        "unexpected compile errors:\n{}",
+        out.render_diagnostics_plain()
+    );
+    out.compile_to_object().unwrap_or_else(|| {
+        panic!("AOT compilation failed:\n{}", out.render_diagnostics_plain())
+    })
+}
+
+/// Snapshots miette-rendered diagnostics across multiple Mink files/packages,
+/// embedding every dedented source file directly in the snapshot.
+#[macro_export]
+macro_rules! snapshot_diag_packages {
+    ($name:expr, [ $( $path:literal => $source:literal ),+ $(,)? ]) => {{
+        let files: &[(&str, &str)] = &[
+            $( ($path, $crate::indoc::indoc!($source)) ),+
+        ];
+        let sources_text = $crate::format_package_sources(files);
+        let rendered = $crate::format_snapshot(
+            "diagnostics",
+            &sources_text,
+            &$crate::render_diagnostics_packages(files),
+        );
+        $crate::insta::with_settings!({
+            omit_expression => true,
+        }, {
+            $crate::insta::assert_snapshot!($name, rendered);
+        });
+    }};
+}
+
+/// Compiles a multi-file / multi-package Mink project via the in-process Cranelift JIT runner.
+#[macro_export]
+macro_rules! jit_packages {
+    ([ $( $path:literal => $source:literal ),+ $(,)? ]) => {{
+        let files: &[(&str, &str)] = &[
+            $( ($path, $crate::indoc::indoc!($source)) ),+
+        ];
+        $crate::compile_jit_from_packages(files)
+    }};
+}
+
+/// Compiles a multi-file / multi-package Mink project to native ELF object bytes via Cranelift AOT.
+#[macro_export]
+macro_rules! compile_aot_object_packages {
+    ([ $( $path:literal => $source:literal ),+ $(,)? ]) => {{
+        let files: &[(&str, &str)] = &[
+            $( ($path, $crate::indoc::indoc!($source)) ),+
+        ];
+        $crate::compile_object_from_packages(files)
+    }};
+}

@@ -1,0 +1,57 @@
+---
+source: crates/mink-driver/tests/slice5.rs
+---
+=== source ===
+// --- api/api.mink ---
+package api
+
+type Show interface {
+    fn Score(*self) int
+}
+
+// --- model/model.mink ---
+package model
+
+type Item struct {
+    Id int
+}
+
+// --- main.mink ---
+package main
+
+import "api"
+import "model"
+
+impl api.Show for model.Item {
+    fn Score(*self) int {
+        return self.Id
+    }
+}
+
+impl api.Show for int {
+    fn Score(*self) int {
+        return *self
+    }
+}
+
+=== diagnostics ===
+E0254
+
+  × cannot implement foreign interface `Show` for foreign type `Item`
+   ╭─[main.mink:6:19]
+ 5 │ 
+ 6 │ impl api.Show for model.Item {
+   ·                   ─────┬────
+   ·                        ╰── orphan rule: either the interface or target type must be defined in this package
+ 7 │     fn Score(*self) int {
+   ╰────
+E0254
+
+  × cannot implement foreign interface `Show` for foreign type `int`
+    ╭─[main.mink:12:19]
+ 11 │ 
+ 12 │ impl api.Show for int {
+    ·                   ─┬─
+    ·                    ╰── orphan rule: either the interface or target type must be defined in this package
+ 13 │     fn Score(*self) int {
+    ╰────

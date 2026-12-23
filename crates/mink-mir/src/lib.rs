@@ -3,7 +3,9 @@ use std::fmt::Write;
 
 use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
 use mink_mono::{MonoFuncId, MonoPlan, VtableId};
-use mink_sema::{MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage};
+use mink_sema::{
+    BuiltinCall, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
+};
 use mink_span::Interner;
 use mink_types::{
     EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, Storage, StructDef, TyId, TyKind,
@@ -64,7 +66,10 @@ impl MirPackage {
             TyKind::U64 => "u64".to_owned(),
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
+            TyKind::String => "string".to_owned(),
             TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
+            TyKind::Slice(elem) => format!("[]{}", self.format_ty(*elem)),
+            TyKind::Map(k, v) => format!("map[{}]{}", self.format_ty(*k), self.format_ty(*v)),
             TyKind::Struct(sid, args) => {
                 if args.is_empty() {
                     format!("struct#{}", sid.0)
@@ -122,6 +127,8 @@ pub enum Projection {
     Deref,
     Field(u32),
     VariantField { variant_idx: u32, field_idx: u32 },
+    /// Bounds-checked slice element indexing `slice[index_local]`.
+    Index(LocalId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,8 +154,26 @@ pub struct BasicBlock {
 
 #[derive(Debug, Clone)]
 pub enum MirStmt {
-    HeapAlloc { dst: LocalId, layout: TypeLayout },
-    Assign { dst: Place, rvalue: Rvalue },
+    HeapAlloc {
+        dst: LocalId,
+        layout: TypeLayout,
+    },
+    Assign {
+        dst: Place,
+        rvalue: Rvalue,
+    },
+    MapSet {
+        map: Operand,
+        key: Operand,
+        key_ty: TyId,
+        val: Operand,
+        val_ty: TyId,
+    },
+    MapDelete {
+        map: Operand,
+        key: Operand,
+        key_ty: TyId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +202,52 @@ pub enum Rvalue {
         value: Operand,
         value_ty: TyId,
         via_ptr: bool,
+    },
+    StrLit(String),
+    StrConcat {
+        lhs: Operand,
+        rhs: Operand,
+    },
+    StrEq {
+        lhs: Operand,
+        rhs: Operand,
+        invert: bool,
+    },
+    StrIndex {
+        base: Operand,
+        index: Operand,
+    },
+    SliceAlloc {
+        elem_ty: TyId,
+        cap: Operand,
+    },
+    SliceAppend {
+        slice: Operand,
+        elem: Operand,
+        elem_ty: TyId,
+    },
+    SliceSub {
+        base: Operand,
+        base_ty: TyId,
+        low: Option<Operand>,
+        high: Option<Operand>,
+    },
+    Len {
+        target: Operand,
+        target_ty: TyId,
+    },
+    Cap {
+        target: Operand,
+    },
+    MapNew {
+        key_ty: TyId,
+        val_ty: TyId,
+    },
+    MapGet {
+        map: Operand,
+        key: Operand,
+        key_ty: TyId,
+        val_ty: TyId,
     },
 }
 
@@ -295,6 +366,7 @@ pub fn lower_package(
             ast,
             typed,
             plan,
+            interner,
             mono_id: mono.id,
             type_args: &mono.type_args,
             types: &mut types,
@@ -367,7 +439,7 @@ fn collect_defer_stmts(ast: &Ast, stmt: StmtId, out: &mut Vec<StmtId>) {
                 collect_defer_stmts(ast, body, out);
             }
         }
-        StmtKind::For { body, .. } => {
+        StmtKind::For { body, .. } | StmtKind::ForRange { body, .. } => {
             collect_defer_stmts(ast, body, out);
         }
         _ => {}
@@ -383,6 +455,7 @@ struct FnBuilder<'a> {
     ast: &'a Ast,
     typed: &'a TypedPackage,
     plan: &'a MonoPlan,
+    interner: &'a Interner,
     mono_id: MonoFuncId,
     type_args: &'a [TyId],
     types: &'a mut TypeArena,
@@ -627,6 +700,22 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             StmtKind::Assign { target, value } => {
+                if let ExprKind::Index { base, index } = self.ast.expr_kind(target) {
+                    let base_ty = self.expr_ty(base);
+                    if let TyKind::Map(key_ty, val_ty) = *self.types.kind(base_ty) {
+                        let map_op = self.lower_expr(base);
+                        let key_op = self.lower_expr(index);
+                        let val_op = self.lower_expr(value);
+                        self.push_stmt(MirStmt::MapSet {
+                            map: map_op,
+                            key: key_op,
+                            key_ty,
+                            val: val_op,
+                            val_ty,
+                        });
+                        return;
+                    }
+                }
                 let dst = self.lower_place(target);
                 self.lower_expr_into(value, dst);
             }
@@ -752,6 +841,121 @@ impl<'a> FnBuilder<'a> {
                     self.terminate(Terminator::Goto(head_bb));
                 }
                 self.loop_stack.pop();
+
+                self.current = exit_bb;
+            }
+            StmtKind::ForRange { iter, body, .. } => {
+                let (index_local, value_local) = self.typed.stmt_for_range_locals[id.index()]
+                    .unwrap_or((None, None));
+                let iter_ty = self.expr_ty(iter);
+                let iter_tmp = self.new_temp(iter_ty);
+                self.lower_expr_into(iter, Place::local(iter_tmp));
+
+                let len_tmp = self.new_temp(TyId::INT);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(len_tmp),
+                    rvalue: Rvalue::Len {
+                        target: Operand::Place(Place::local(iter_tmp)),
+                        target_ty: iter_ty,
+                    },
+                });
+
+                let idx_tmp = self.new_temp(TyId::INT);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(idx_tmp),
+                    rvalue: Rvalue::Use(Operand::ConstInt(0, TyId::INT)),
+                });
+
+                let head_bb = self.new_block();
+                let body_bb = self.new_block();
+                let step_bb = self.new_block();
+                let exit_bb = self.new_block();
+
+                self.terminate(Terminator::Goto(head_bb));
+
+                self.current = head_bb;
+                let cond_tmp = self.new_temp(TyId::BOOL);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(cond_tmp),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: Operand::Place(Place::local(idx_tmp)),
+                        rhs: Operand::Place(Place::local(len_tmp)),
+                    },
+                });
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Place(Place::local(cond_tmp)),
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.current = body_bb;
+                if let Some(idx_lid) = index_local {
+                    if self.locals[idx_lid.index()].storage == Storage::Heap {
+                        let ty = self.locals[idx_lid.index()].ty;
+                        let layout =
+                            layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
+                        self.push_stmt(MirStmt::HeapAlloc {
+                            dst: idx_lid,
+                            layout,
+                        });
+                    }
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(idx_lid),
+                        rvalue: Rvalue::Use(Operand::Place(Place::local(idx_tmp))),
+                    });
+                }
+                if let Some(val_lid) = value_local {
+                    if self.locals[val_lid.index()].storage == Storage::Heap {
+                        let ty = self.locals[val_lid.index()].ty;
+                        let layout =
+                            layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
+                        self.push_stmt(MirStmt::HeapAlloc {
+                            dst: val_lid,
+                            layout,
+                        });
+                    }
+                    let elem_rvalue = if iter_ty == TyId::STRING {
+                        Rvalue::StrIndex {
+                            base: Operand::Place(Place::local(iter_tmp)),
+                            index: Operand::Place(Place::local(idx_tmp)),
+                        }
+                    } else {
+                        let mut p = Place::local(iter_tmp);
+                        p.projections.push(Projection::Index(idx_tmp));
+                        Rvalue::Use(Operand::Place(p))
+                    };
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(val_lid),
+                        rvalue: elem_rvalue,
+                    });
+                }
+
+                self.loop_stack.push(LoopTargets {
+                    continue_bb: step_bb,
+                    break_bb: exit_bb,
+                });
+                self.lower_stmt(body);
+                if !self.is_terminated(self.current) {
+                    self.terminate(Terminator::Goto(step_bb));
+                }
+                self.loop_stack.pop();
+
+                self.current = step_bb;
+                let next_idx = self.new_temp(TyId::INT);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(next_idx),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Operand::Place(Place::local(idx_tmp)),
+                        rhs: Operand::ConstInt(1, TyId::INT),
+                    },
+                });
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(idx_tmp),
+                    rvalue: Rvalue::Use(Operand::Place(Place::local(next_idx))),
+                });
+                self.terminate(Terminator::Goto(head_bb));
 
                 self.current = exit_bb;
             }
@@ -1059,6 +1263,29 @@ impl<'a> FnBuilder<'a> {
                 place.projections.push(Projection::Field(info.index));
                 place
             }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.expr_ty(base);
+                if matches!(self.types.kind(base_ty), TyKind::Slice(_)) {
+                    let mut place = self.lower_place_or_temp(base);
+                    let idx_op = self.lower_expr(index);
+                    let idx_tmp = self.new_temp(TyId::INT);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(idx_tmp),
+                        rvalue: Rvalue::Use(idx_op),
+                    });
+                    place.projections.push(Projection::Index(idx_tmp));
+                    place
+                } else {
+                    let ty = self.expr_ty(id);
+                    let op = self.lower_expr(id);
+                    let tmp = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(tmp),
+                        rvalue: Rvalue::Use(op),
+                    });
+                    Place::local(tmp)
+                }
+            }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
@@ -1089,6 +1316,21 @@ impl<'a> FnBuilder<'a> {
             | ExprKind::Unary {
                 op: UnaryOp::Deref, ..
             } => self.lower_place(id),
+            ExprKind::Index { base, .. } => {
+                let base_ty = self.expr_ty(base);
+                if matches!(self.types.kind(base_ty), TyKind::Slice(_)) {
+                    self.lower_place(id)
+                } else {
+                    let ty = self.expr_ty(id);
+                    let op = self.lower_expr(id);
+                    let tmp = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(tmp),
+                        rvalue: Rvalue::Use(op),
+                    });
+                    Place::local(tmp)
+                }
+            }
             _ => {
                 let ty = self.expr_ty(id);
                 let op = self.lower_expr(id);
@@ -1187,6 +1429,15 @@ impl<'a> FnBuilder<'a> {
         match self.ast.expr_kind(id) {
             ExprKind::IntLit(v) => Operand::ConstInt(v as i64, ty),
             ExprKind::BoolLit(v) => Operand::ConstBool(v),
+            ExprKind::StrLit(sym) => {
+                let text = self.interner.resolve(sym).to_owned();
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StrLit(text),
+                });
+                Operand::Place(Place::local(dst))
+            }
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 match self.typed.expr_resolutions[id.index()] {
                     Some(Resolution::Local(lid)) => Operand::Place(Place::local(lid)),
@@ -1214,6 +1465,140 @@ impl<'a> FnBuilder<'a> {
                 self.push_stmt(MirStmt::Assign {
                     dst: Place::local(dst),
                     rvalue: Rvalue::Aggregate(ops),
+                });
+                Operand::Place(Place::local(dst))
+            }
+            ExprKind::SliceLit { elems, .. } => {
+                let elem_ty = match self.types.kind(ty) {
+                    TyKind::Slice(e) => *e,
+                    _ => TyId::ERROR,
+                };
+                let elem_ops: Vec<Operand> = self
+                    .ast
+                    .expr_slice(elems)
+                    .iter()
+                    .map(|&e| self.lower_expr(e))
+                    .collect();
+                let mut cur = self.new_temp(ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(cur),
+                    rvalue: Rvalue::SliceAlloc {
+                        elem_ty,
+                        cap: Operand::ConstInt(elem_ops.len() as i64, TyId::INT),
+                    },
+                });
+                for op in elem_ops {
+                    let next = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(next),
+                        rvalue: Rvalue::SliceAppend {
+                            slice: Operand::Place(Place::local(cur)),
+                            elem: op,
+                            elem_ty,
+                        },
+                    });
+                    cur = next;
+                }
+                Operand::Place(Place::local(cur))
+            }
+            ExprKind::MapLit { entries, .. } => {
+                let (key_ty, val_ty) = match self.types.kind(ty) {
+                    TyKind::Map(k, v) => (*k, *v),
+                    _ => (TyId::ERROR, TyId::ERROR),
+                };
+                let dst = self.new_temp(ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::MapNew { key_ty, val_ty },
+                });
+                let entry_ids: Vec<_> = self.ast.map_entry_slice(entries).to_vec();
+                for eid in entry_ids {
+                    let k = self.lower_expr(self.ast.map_entries.key()[eid.index()]);
+                    let v = self.lower_expr(self.ast.map_entries.value()[eid.index()]);
+                    self.push_stmt(MirStmt::MapSet {
+                        map: Operand::Place(Place::local(dst)),
+                        key: k,
+                        key_ty,
+                        val: v,
+                        val_ty,
+                    });
+                }
+                Operand::Place(Place::local(dst))
+            }
+            ExprKind::Make { cap, .. } => match *self.types.kind(ty) {
+                TyKind::Slice(elem_ty) => {
+                    let cap_op = cap
+                        .map(|c| self.lower_expr(c))
+                        .unwrap_or(Operand::ConstInt(0, TyId::INT));
+                    let dst = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::SliceAlloc {
+                            elem_ty,
+                            cap: cap_op,
+                        },
+                    });
+                    Operand::Place(Place::local(dst))
+                }
+                TyKind::Map(key_ty, val_ty) => {
+                    let dst = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::MapNew { key_ty, val_ty },
+                    });
+                    Operand::Place(Place::local(dst))
+                }
+                _ => Operand::ConstInt(0, TyId::ERROR),
+            },
+            ExprKind::Index { base, index } => {
+                let base_ty = self.expr_ty(base);
+                match *self.types.kind(base_ty) {
+                    TyKind::Slice(_) => Operand::Place(self.lower_place(id)),
+                    TyKind::String => {
+                        let base_op = self.lower_expr(base);
+                        let idx_op = self.lower_expr(index);
+                        let dst = self.new_temp(TyId::U8);
+                        self.push_stmt(MirStmt::Assign {
+                            dst: Place::local(dst),
+                            rvalue: Rvalue::StrIndex {
+                                base: base_op,
+                                index: idx_op,
+                            },
+                        });
+                        Operand::Place(Place::local(dst))
+                    }
+                    TyKind::Map(key_ty, val_ty) => {
+                        let map_op = self.lower_expr(base);
+                        let key_op = self.lower_expr(index);
+                        let dst = self.new_temp(ty);
+                        self.push_stmt(MirStmt::Assign {
+                            dst: Place::local(dst),
+                            rvalue: Rvalue::MapGet {
+                                map: map_op,
+                                key: key_op,
+                                key_ty,
+                                val_ty,
+                            },
+                        });
+                        Operand::Place(Place::local(dst))
+                    }
+                    _ => Operand::ConstInt(0, TyId::ERROR),
+                }
+            }
+            ExprKind::Slice { base, low, high } => {
+                let base_ty = self.expr_ty(base);
+                let base_op = self.lower_expr(base);
+                let low_op = low.map(|e| self.lower_expr(e));
+                let high_op = high.map(|e| self.lower_expr(e));
+                let dst = self.new_temp(ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::SliceSub {
+                        base: base_op,
+                        base_ty,
+                        low: low_op,
+                        high: high_op,
+                    },
                 });
                 Operand::Place(Place::local(dst))
             }
@@ -1387,20 +1772,106 @@ impl<'a> FnBuilder<'a> {
                 Operand::Place(Place::local(dst))
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                let lhs_ty = self.expr_ty(lhs);
                 let lval = self.lower_expr(lhs);
                 let rval = self.lower_expr(rhs);
                 let dst = self.new_temp(ty);
-                self.push_stmt(MirStmt::Assign {
-                    dst: Place::local(dst),
-                    rvalue: Rvalue::Binary {
+                let rvalue = if lhs_ty == TyId::STRING {
+                    match op {
+                        BinaryOp::Add => Rvalue::StrConcat {
+                            lhs: lval,
+                            rhs: rval,
+                        },
+                        BinaryOp::Eq => Rvalue::StrEq {
+                            lhs: lval,
+                            rhs: rval,
+                            invert: false,
+                        },
+                        BinaryOp::NotEq => Rvalue::StrEq {
+                            lhs: lval,
+                            rhs: rval,
+                            invert: true,
+                        },
+                        _ => Rvalue::Binary {
+                            op,
+                            lhs: lval,
+                            rhs: rval,
+                        },
+                    }
+                } else {
+                    Rvalue::Binary {
                         op,
                         lhs: lval,
                         rhs: rval,
-                    },
+                    }
+                };
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue,
                 });
                 Operand::Place(Place::local(dst))
             }
             ExprKind::Call { args, .. } => {
+                if let Some(builtin) = self.typed.expr_builtins[id.index()] {
+                    let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
+                    return match builtin {
+                        BuiltinCall::Len => {
+                            let target_ty = self.expr_ty(arg_ids[0]);
+                            let target = self.lower_expr(arg_ids[0]);
+                            let dst = self.new_temp(TyId::INT);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(dst),
+                                rvalue: Rvalue::Len { target, target_ty },
+                            });
+                            Operand::Place(Place::local(dst))
+                        }
+                        BuiltinCall::Cap => {
+                            let target = self.lower_expr(arg_ids[0]);
+                            let dst = self.new_temp(TyId::INT);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(dst),
+                                rvalue: Rvalue::Cap { target },
+                            });
+                            Operand::Place(Place::local(dst))
+                        }
+                        BuiltinCall::Append => {
+                            let elem_ty = match self.types.kind(ty) {
+                                TyKind::Slice(e) => *e,
+                                _ => TyId::ERROR,
+                            };
+                            let mut cur = self.lower_expr(arg_ids[0]);
+                            for &elem_id in &arg_ids[1..] {
+                                let elem_op = self.lower_expr(elem_id);
+                                let dst = self.new_temp(ty);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(dst),
+                                    rvalue: Rvalue::SliceAppend {
+                                        slice: cur,
+                                        elem: elem_op,
+                                        elem_ty,
+                                    },
+                                });
+                                cur = Operand::Place(Place::local(dst));
+                            }
+                            cur
+                        }
+                        BuiltinCall::Delete => {
+                            let map_ty = self.expr_ty(arg_ids[0]);
+                            let key_ty = match self.types.kind(map_ty) {
+                                TyKind::Map(k, _) => *k,
+                                _ => TyId::ERROR,
+                            };
+                            let map_op = self.lower_expr(arg_ids[0]);
+                            let key_op = self.lower_expr(arg_ids[1]);
+                            self.push_stmt(MirStmt::MapDelete {
+                                map: map_op,
+                                key: key_op,
+                                key_ty,
+                            });
+                            Operand::ConstInt(0, TyId::UNIT)
+                        }
+                    };
+                }
                 let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, id)) else {
                     return Operand::ConstInt(0, TyId::INT);
                 };
@@ -1543,6 +2014,22 @@ pub fn format_package(pkg: &MirPackage) -> String {
                         fmt_rvalue(rvalue, pkg, &mut out);
                         out.push('\n');
                     }
+                    MirStmt::MapSet { map, key, val, .. } => {
+                        out.push_str("    map_set(");
+                        fmt_operand(map, pkg, &mut out);
+                        out.push_str(", ");
+                        fmt_operand(key, pkg, &mut out);
+                        out.push_str(", ");
+                        fmt_operand(val, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
+                    MirStmt::MapDelete { map, key, .. } => {
+                        out.push_str("    map_delete(");
+                        fmt_operand(map, pkg, &mut out);
+                        out.push_str(", ");
+                        fmt_operand(key, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
                 }
             }
             out.push_str("    ");
@@ -1573,6 +2060,7 @@ fn fmt_place(place: &Place, out: &mut String) {
                 variant_idx,
                 field_idx,
             } => s = format!("({s} as v{variant_idx}).{field_idx}"),
+            Projection::Index(idx_local) => s = format!("{s}[%{}]", idx_local.0),
         }
     }
     out.push_str(&s);
@@ -1646,6 +2134,82 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             };
             let _ = write!(out, "{kind}({}, ", pkg.vtables[vtable.index()].name);
             fmt_operand(value, pkg, out);
+            out.push(')');
+        }
+        Rvalue::StrLit(s) => {
+            let _ = write!(out, "str({s:?})");
+        }
+        Rvalue::StrConcat { lhs, rhs } => {
+            out.push_str("str_concat(");
+            fmt_operand(lhs, pkg, out);
+            out.push_str(", ");
+            fmt_operand(rhs, pkg, out);
+            out.push(')');
+        }
+        Rvalue::StrEq { lhs, rhs, invert } => {
+            out.push_str(if *invert { "str_ne(" } else { "str_eq(" });
+            fmt_operand(lhs, pkg, out);
+            out.push_str(", ");
+            fmt_operand(rhs, pkg, out);
+            out.push(')');
+        }
+        Rvalue::StrIndex { base, index } => {
+            out.push_str("str_index(");
+            fmt_operand(base, pkg, out);
+            out.push_str(", ");
+            fmt_operand(index, pkg, out);
+            out.push(')');
+        }
+        Rvalue::SliceAlloc { elem_ty, cap } => {
+            let _ = write!(out, "slice_alloc({}, cap=", pkg.format_ty(*elem_ty));
+            fmt_operand(cap, pkg, out);
+            out.push(')');
+        }
+        Rvalue::SliceAppend { slice, elem, .. } => {
+            out.push_str("slice_append(");
+            fmt_operand(slice, pkg, out);
+            out.push_str(", ");
+            fmt_operand(elem, pkg, out);
+            out.push(')');
+        }
+        Rvalue::SliceSub {
+            base, low, high, ..
+        } => {
+            out.push_str("slice_sub(");
+            fmt_operand(base, pkg, out);
+            out.push('[');
+            if let Some(lo) = low {
+                fmt_operand(lo, pkg, out);
+            }
+            out.push(':');
+            if let Some(hi) = high {
+                fmt_operand(hi, pkg, out);
+            }
+            out.push_str("])");
+        }
+        Rvalue::Len { target, .. } => {
+            out.push_str("len(");
+            fmt_operand(target, pkg, out);
+            out.push(')');
+        }
+        Rvalue::Cap { target } => {
+            out.push_str("cap(");
+            fmt_operand(target, pkg, out);
+            out.push(')');
+        }
+        Rvalue::MapNew { key_ty, val_ty } => {
+            let _ = write!(
+                out,
+                "map_new({}, {})",
+                pkg.format_ty(*key_ty),
+                pkg.format_ty(*val_ty)
+            );
+        }
+        Rvalue::MapGet { map, key, .. } => {
+            out.push_str("map_get(");
+            fmt_operand(map, pkg, out);
+            out.push_str(", ");
+            fmt_operand(key, pkg, out);
             out.push(')');
         }
     }

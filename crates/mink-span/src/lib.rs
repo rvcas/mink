@@ -13,6 +13,19 @@ impl FileId {
     }
 }
 
+/// Identifier for a Mink package in a multi-package compilation unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PkgId(pub u32);
+
+impl PkgId {
+    pub const ROOT: Self = Self(0);
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Byte-offset span within a specific source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {

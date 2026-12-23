@@ -1,0 +1,45 @@
+---
+source: crates/mink-driver/tests/slice5.rs
+---
+=== source ===
+package main
+
+fn Bad() int {
+    m := map[[]int]int{}
+    xs := make([]int)
+    bad := make(int)
+    return 0
+}
+
+=== diagnostics ===
+E0262
+
+  × type `[]int` cannot be used as a map key
+   ╭─[test.mink:4:14]
+ 3 │ fn Bad() int {
+ 4 │     m := map[[]int]int{}
+   ·              ──┬──
+   ·                ╰── map keys must be integer, `bool`, or `string`
+ 5 │     xs := make([]int)
+   ╰────
+E0263
+
+  × `make` for a slice requires a capacity argument
+   ╭─[test.mink:5:11]
+ 4 │     m := map[[]int]int{}
+ 5 │     xs := make([]int)
+   ·           ─────┬─────
+   ·                ╰── expected `make([]T, cap)`
+ 6 │     bad := make(int)
+   ╰────
+  help: Mink does not zero-initialize elements; `make([]T, cap)` creates a slice with length 0 and capacity `cap`
+E0263
+
+  × cannot `make` type `int`
+   ╭─[test.mink:6:17]
+ 5 │     xs := make([]int)
+ 6 │     bad := make(int)
+   ·                 ─┬─
+   ·                  ╰── expected a slice `[]T` or map `map[K]V`
+ 7 │     return 0
+   ╰────

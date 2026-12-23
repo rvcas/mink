@@ -27,6 +27,7 @@ pub enum TokenKind {
     Select,
     Chan,
     Map,
+    Range,
     Var,
     True,
     False,
@@ -36,6 +37,7 @@ pub enum TokenKind {
     // Identifiers and literals
     Ident(Symbol),
     Int(u64),
+    Str(Symbol),
 
     // Operators and punctuation
     ColonEq,
@@ -81,6 +83,7 @@ impl TokenKind {
             self,
             Self::Ident(_)
                 | Self::Int(_)
+                | Self::Str(_)
                 | Self::True
                 | Self::False
                 | Self::SelfLower
@@ -118,6 +121,7 @@ impl TokenKind {
             Self::Select => "`select`",
             Self::Chan => "`chan`",
             Self::Map => "`map`",
+            Self::Range => "`range`",
             Self::Var => "`var`",
             Self::True => "`true`",
             Self::False => "`false`",
@@ -125,6 +129,7 @@ impl TokenKind {
             Self::SelfUpper => "`Self`",
             Self::Ident(_) => "identifier",
             Self::Int(_) => "integer literal",
+            Self::Str(_) => "string literal",
             Self::ColonEq => "`:=`",
             Self::Eq => "`=`",
             Self::EqEq => "`==`",
@@ -231,6 +236,11 @@ impl<'a> Lexer<'a> {
 
             if b.is_ascii_digit() {
                 self.lex_int(start);
+                continue;
+            }
+
+            if b == b'"' {
+                self.lex_string(start);
                 continue;
             }
 
@@ -415,6 +425,7 @@ impl<'a> Lexer<'a> {
             "select" => TokenKind::Select,
             "chan" => TokenKind::Chan,
             "map" => TokenKind::Map,
+            "range" => TokenKind::Range,
             "var" => TokenKind::Var,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
@@ -446,6 +457,66 @@ impl<'a> Lexer<'a> {
                 self.emit(TokenKind::Int(0), span);
             }
         }
+    }
+
+    fn lex_string(&mut self, start: usize) {
+        // Consume opening `"`.
+        self.pos += 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                closed = true;
+                break;
+            }
+            if b == b'\n' {
+                break;
+            }
+            if b == b'\\' {
+                let esc_start = self.pos;
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    break;
+                }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'\\' => out.push('\\'),
+                    b'"' => out.push('"'),
+                    b'0' => out.push('\0'),
+                    other => {
+                        let span = self.span_from(esc_start);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "unknown escape sequence `\\{}`",
+                                other as char
+                            ))
+                            .with_code("E0005")
+                            .with_label(span, "invalid escape in string literal"),
+                        );
+                    }
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        let span = self.span_from(start);
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::error("unterminated string literal")
+                    .with_code("E0004")
+                    .with_label(span, "string starts here and is never closed"),
+            );
+        }
+        let sym = self.interner.intern(&out);
+        self.emit(TokenKind::Str(sym), span);
     }
 
     #[inline]

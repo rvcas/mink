@@ -10,7 +10,7 @@ use mink_ast::{
     TypeParamId,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
-use mink_span::{Interner, Span, Symbol};
+use mink_span::{Interner, PkgId, Span, Symbol};
 
 pub use mink_types::*;
 
@@ -21,6 +21,15 @@ pub enum Resolution {
     Struct(StructId),
     Enum(EnumId),
     Interface(InterfaceId),
+    Package(PkgId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinCall {
+    Len,
+    Cap,
+    Append,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +110,7 @@ pub enum ResolvedPattern {
 #[derive(Debug, Clone)]
 pub struct FuncSig {
     pub id: FuncId,
+    pub pkg: PkgId,
     pub decl: DeclId,
     pub link_name: String,
     pub name: Symbol,
@@ -155,6 +165,7 @@ pub struct TypedPackage {
     pub func_locals: Vec<Vec<LocalInfo>>,
     pub expr_types: Vec<TyId>,
     pub expr_resolutions: Vec<Option<Resolution>>,
+    pub expr_builtins: Vec<Option<BuiltinCall>>,
     pub expr_fields: Vec<Option<FieldAccessInfo>>,
     pub expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
     pub expr_method_calls: Vec<Option<MethodCallInfo>>,
@@ -164,21 +175,73 @@ pub struct TypedPackage {
     pub expr_try: Vec<Option<TryInfo>>,
     pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
+    pub stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
 }
 
-/// Runs name resolution, local HM/bidirectional type checking, interface/impl verification,
-/// cycle checks, match exhaustiveness checks, and escape analysis over a parsed [`Ast`].
+/// Runs name resolution, cross-package import & casing visibility checks, local
+/// HM/bidirectional type checking, interface/impl verification, cycle checks,
+/// match exhaustiveness checks, and escape analysis over a parsed [`Ast`].
 pub fn check_package(
     ast: &Ast,
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> TypedPackage {
     let self_sym = interner.intern("Self");
+    let pkg_count = ast.packages.len().max(1);
+    let mut pkg_names = Vec::with_capacity(pkg_count);
+    for p in &ast.packages {
+        let sym = p
+            .name
+            .unwrap_or_else(|| interner.intern(p.import_path.rsplit('/').next().unwrap_or("main")));
+        pkg_names.push(sym);
+    }
+    if pkg_names.is_empty() {
+        pkg_names.push(ast.package_name.unwrap_or_else(|| interner.intern("main")));
+    }
+
+    // Resolve each package's import alias -> target `PkgId`.
+    let mut path_to_pkg: HashMap<&str, PkgId> = HashMap::new();
+    for p in &ast.packages {
+        if !p.import_path.is_empty() {
+            path_to_pkg.insert(p.import_path.as_str(), p.id);
+        }
+    }
+    let mut pkg_imports: Vec<HashMap<Symbol, PkgId>> = vec![HashMap::new(); pkg_count];
+    for p in &ast.packages {
+        for &imp_id in &p.imports {
+            let path_sym = ast.imports.path()[imp_id.index()];
+            let path_span = ast.imports.path_span()[imp_id.index()];
+            let path_str = interner.resolve(path_sym);
+            let Some(&target_pkg) = path_to_pkg.get(path_str) else {
+                diagnostics.push(
+                    Diagnostic::error(format!("cannot find imported package `{path_str}`"))
+                        .with_code("E0260")
+                        .with_label(path_span, "package not found"),
+                );
+                continue;
+            };
+            let alias = match ast.imports.alias()[imp_id.index()] {
+                Some(a) => a,
+                None => pkg_names[target_pkg.index()],
+            };
+            if pkg_imports[p.id.index()].insert(alias, target_pkg).is_some() {
+                let alias_s = interner.resolve(alias);
+                diagnostics.push(
+                    Diagnostic::error(format!("duplicate import name `{alias_s}`"))
+                        .with_code("E0260")
+                        .with_label(path_span, format!("`{alias_s}` already imported in this package")),
+                );
+            }
+        }
+    }
+
     let mut checker = PackageChecker {
         ast,
         interner,
         diagnostics,
         self_sym,
+        pkg_names,
+        pkg_imports,
         types: TypeArena::new(),
         structs: Vec::new(),
         enums: Vec::new(),
@@ -193,6 +256,7 @@ pub fn check_package(
         func_locals: Vec::new(),
         expr_types: vec![TyId::ERROR; ast.exprs.len()],
         expr_resolutions: vec![None; ast.exprs.len()],
+        expr_builtins: vec![None; ast.exprs.len()],
         expr_fields: vec![None; ast.exprs.len()],
         expr_tuple_indices: vec![None; ast.exprs.len()],
         expr_method_calls: vec![None; ast.exprs.len()],
@@ -202,6 +266,7 @@ pub fn check_package(
         expr_try: vec![None; ast.exprs.len()],
         pattern_resolutions: vec![None; ast.patterns.len()],
         stmt_locals: vec![None; ast.stmts.len()],
+        stmt_for_range_locals: vec![None; ast.stmts.len()],
     };
     checker.collect_types();
     checker.resolve_interfaces();
@@ -228,6 +293,7 @@ pub fn check_package(
         func_locals: checker.func_locals,
         expr_types: checker.expr_types,
         expr_resolutions: checker.expr_resolutions,
+        expr_builtins: checker.expr_builtins,
         expr_fields: checker.expr_fields,
         expr_tuple_indices: checker.expr_tuple_indices,
         expr_method_calls: checker.expr_method_calls,
@@ -237,6 +303,7 @@ pub fn check_package(
         expr_try: checker.expr_try,
         pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
+        stmt_for_range_locals: checker.stmt_for_range_locals,
     };
 
     if !checker.diagnostics.has_errors() {
@@ -246,11 +313,23 @@ pub fn check_package(
     pkg
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct TypeScope {
+    pub(crate) pkg: PkgId,
     pub(crate) params: Vec<TypeParamDef>,
     pub(crate) self_ty: Option<TyId>,
     pub(crate) assoc_map: HashMap<Symbol, TyId>,
+}
+
+impl TypeScope {
+    pub(crate) fn empty(pkg: PkgId) -> Self {
+        Self {
+            pkg,
+            params: Vec::new(),
+            self_ty: None,
+            assoc_map: HashMap::new(),
+        }
+    }
 }
 
 pub(crate) struct PackageChecker<'a> {
@@ -258,20 +337,23 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) interner: &'a Interner,
     pub(crate) diagnostics: &'a mut DiagnosticBag,
     pub(crate) self_sym: Symbol,
+    pub(crate) pkg_names: Vec<Symbol>,
+    pub(crate) pkg_imports: Vec<HashMap<Symbol, PkgId>>,
     pub(crate) types: TypeArena,
     pub(crate) structs: Vec<StructDef>,
     pub(crate) enums: Vec<EnumDef>,
     pub(crate) interfaces: Vec<InterfaceDef>,
     pub(crate) impls: Vec<InterfaceImpl>,
-    pub(crate) type_by_name: HashMap<Symbol, OwnerType>,
-    pub(crate) interface_by_name: HashMap<Symbol, InterfaceId>,
+    pub(crate) type_by_name: HashMap<(PkgId, Symbol), OwnerType>,
+    pub(crate) interface_by_name: HashMap<(PkgId, Symbol), InterfaceId>,
     pub(crate) inherent_methods: HashMap<(OwnerType, Symbol), FuncId>,
     pub(crate) functions: Vec<FuncSig>,
-    pub(crate) func_by_name: HashMap<Symbol, FuncId>,
+    pub(crate) func_by_name: HashMap<(PkgId, Symbol), FuncId>,
     pub(crate) decl_to_func: Vec<Option<FuncId>>,
     pub(crate) func_locals: Vec<Vec<LocalInfo>>,
     pub(crate) expr_types: Vec<TyId>,
     pub(crate) expr_resolutions: Vec<Option<Resolution>>,
+    pub(crate) expr_builtins: Vec<Option<BuiltinCall>>,
     pub(crate) expr_fields: Vec<Option<FieldAccessInfo>>,
     pub(crate) expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
     pub(crate) expr_method_calls: Vec<Option<MethodCallInfo>>,
@@ -281,6 +363,7 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) expr_try: Vec<Option<TryInfo>>,
     pub(crate) pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub(crate) stmt_locals: Vec<Option<LocalId>>,
+    pub(crate) stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
 }
 
 impl<'a> PackageChecker<'a> {
@@ -291,104 +374,159 @@ impl<'a> PackageChecker<'a> {
         }
     }
 
-    fn type_name_span(&self, name: Symbol) -> Option<Span> {
-        if let Some(&ow) = self.type_by_name.get(&name) {
+    pub(crate) fn owner_pkg(&self, owner: OwnerType) -> PkgId {
+        match owner {
+            OwnerType::Struct(sid) => self.structs[sid.index()].pkg,
+            OwnerType::Enum(eid) => self.enums[eid.index()].pkg,
+        }
+    }
+
+    pub(crate) fn pkg_name_str(&self, pkg: PkgId) -> &str {
+        self.interner.resolve(self.pkg_names[pkg.index()])
+    }
+
+    pub(crate) fn check_exported(
+        &mut self,
+        from_pkg: PkgId,
+        target_pkg: PkgId,
+        name: Symbol,
+        span: Span,
+        kind: &str,
+    ) -> bool {
+        if from_pkg == target_pkg {
+            return true;
+        }
+        let name_str = self.interner.resolve(name);
+        if is_exported(name_str) {
+            return true;
+        }
+        let pkg_s = self.pkg_name_str(target_pkg).to_owned();
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "{kind} `{name_str}` is private to package `{pkg_s}`"
+            ))
+            .with_code("E0261")
+            .with_label(span, "unexported item cannot be accessed from another package")
+            .with_help("in Mink, exported symbols begin with an uppercase letter"),
+        );
+        false
+    }
+
+    fn type_name_span(&self, pkg: PkgId, name: Symbol) -> Option<Span> {
+        if let Some(&ow) = self.type_by_name.get(&(pkg, name)) {
             return Some(match ow {
                 OwnerType::Struct(sid) => self.structs[sid.index()].name_span,
                 OwnerType::Enum(eid) => self.enums[eid.index()].name_span,
             });
         }
-        if let Some(&iid) = self.interface_by_name.get(&name) {
+        if let Some(&iid) = self.interface_by_name.get(&(pkg, name)) {
             return Some(self.interfaces[iid.index()].name_span);
         }
         None
     }
 
+    fn package_decls(&self) -> Vec<(PkgId, Vec<DeclId>)> {
+        if self.ast.packages.is_empty() {
+            vec![(PkgId::ROOT, self.ast.top_level.clone())]
+        } else {
+            self.ast
+                .packages
+                .iter()
+                .map(|p| (p.id, p.decls.clone()))
+                .collect()
+        }
+    }
+
     fn collect_types(&mut self) {
-        let top_level = self.ast.top_level.clone();
-        for decl_id in top_level {
-            match self.ast.decl_kind(decl_id) {
-                DeclKind::Struct {
-                    name, name_span, ..
-                } => {
-                    if let Some(prev_span) = self.type_name_span(name) {
-                        let s = self.interner.resolve(name);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("duplicate type `{s}`"))
-                                .with_code("E0221")
-                                .with_label(name_span, format!("`{s}` redefined here"))
-                                .with_secondary_label(prev_span, "previous definition here"),
-                        );
-                        continue;
+        for (pkg, decls) in self.package_decls() {
+            for decl_id in decls {
+                match self.ast.decl_kind(decl_id) {
+                    DeclKind::Struct {
+                        name, name_span, ..
+                    } => {
+                        if let Some(prev_span) = self.type_name_span(pkg, name) {
+                            let s = self.interner.resolve(name);
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("duplicate type `{s}`"))
+                                    .with_code("E0221")
+                                    .with_label(name_span, format!("`{s}` redefined here"))
+                                    .with_secondary_label(prev_span, "previous definition here"),
+                            );
+                            continue;
+                        }
+                        let id = StructId(self.structs.len() as u32);
+                        self.structs.push(StructDef {
+                            id,
+                            pkg,
+                            decl: decl_id,
+                            name,
+                            name_span,
+                            type_params: Vec::new(),
+                            fields: Vec::new(),
+                        });
+                        self.type_by_name.insert((pkg, name), OwnerType::Struct(id));
                     }
-                    let id = StructId(self.structs.len() as u32);
-                    self.structs.push(StructDef {
-                        id,
-                        decl: decl_id,
-                        name,
-                        name_span,
-                        type_params: Vec::new(),
-                        fields: Vec::new(),
-                    });
-                    self.type_by_name.insert(name, OwnerType::Struct(id));
-                }
-                DeclKind::Enum {
-                    name, name_span, ..
-                } => {
-                    if let Some(prev_span) = self.type_name_span(name) {
-                        let s = self.interner.resolve(name);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("duplicate type `{s}`"))
-                                .with_code("E0221")
-                                .with_label(name_span, format!("`{s}` redefined here"))
-                                .with_secondary_label(prev_span, "previous definition here"),
-                        );
-                        continue;
+                    DeclKind::Enum {
+                        name, name_span, ..
+                    } => {
+                        if let Some(prev_span) = self.type_name_span(pkg, name) {
+                            let s = self.interner.resolve(name);
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("duplicate type `{s}`"))
+                                    .with_code("E0221")
+                                    .with_label(name_span, format!("`{s}` redefined here"))
+                                    .with_secondary_label(prev_span, "previous definition here"),
+                            );
+                            continue;
+                        }
+                        let id = EnumId(self.enums.len() as u32);
+                        self.enums.push(EnumDef {
+                            id,
+                            pkg,
+                            decl: decl_id,
+                            name,
+                            name_span,
+                            type_params: Vec::new(),
+                            variants: Vec::new(),
+                        });
+                        self.type_by_name.insert((pkg, name), OwnerType::Enum(id));
                     }
-                    let id = EnumId(self.enums.len() as u32);
-                    self.enums.push(EnumDef {
-                        id,
-                        decl: decl_id,
-                        name,
-                        name_span,
-                        type_params: Vec::new(),
-                        variants: Vec::new(),
-                    });
-                    self.type_by_name.insert(name, OwnerType::Enum(id));
-                }
-                DeclKind::Interface {
-                    name, name_span, ..
-                } => {
-                    if let Some(prev_span) = self.type_name_span(name) {
-                        let s = self.interner.resolve(name);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("duplicate type `{s}`"))
-                                .with_code("E0221")
-                                .with_label(name_span, format!("`{s}` redefined here"))
-                                .with_secondary_label(prev_span, "previous definition here"),
-                        );
-                        continue;
+                    DeclKind::Interface {
+                        name, name_span, ..
+                    } => {
+                        if let Some(prev_span) = self.type_name_span(pkg, name) {
+                            let s = self.interner.resolve(name);
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("duplicate type `{s}`"))
+                                    .with_code("E0221")
+                                    .with_label(name_span, format!("`{s}` redefined here"))
+                                    .with_secondary_label(prev_span, "previous definition here"),
+                            );
+                            continue;
+                        }
+                        let id = InterfaceId(self.interfaces.len() as u32);
+                        self.interfaces.push(InterfaceDef {
+                            id,
+                            pkg,
+                            decl: decl_id,
+                            name,
+                            name_span,
+                            assoc_types: Vec::new(),
+                            methods: Vec::new(),
+                            object_safe: true,
+                            object_safety_reason: None,
+                        });
+                        self.interface_by_name.insert((pkg, name), id);
                     }
-                    let id = InterfaceId(self.interfaces.len() as u32);
-                    self.interfaces.push(InterfaceDef {
-                        id,
-                        decl: decl_id,
-                        name,
-                        name_span,
-                        assoc_types: Vec::new(),
-                        methods: Vec::new(),
-                        object_safe: true,
-                        object_safety_reason: None,
-                    });
-                    self.interface_by_name.insert(name, id);
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
 
     pub(crate) fn resolve_type_params(
         &mut self,
+        pkg: PkgId,
         range: IdxRange<TypeParamId>,
         start_index: u32,
     ) -> Vec<TypeParamDef> {
@@ -415,7 +553,7 @@ impl<'a> PackageChecker<'a> {
 
             let mut bounds = Vec::new();
             for bty_id in bound_type_ids {
-                if let Some(iid) = self.resolve_interface_ref(bty_id) {
+                if let Some(iid) = self.resolve_interface_ref(pkg, bty_id) {
                     bounds.push(iid);
                 }
             }
@@ -432,6 +570,7 @@ impl<'a> PackageChecker<'a> {
     fn resolve_struct_fields(&mut self) {
         let count = self.structs.len();
         for idx in 0..count {
+            let pkg = self.structs[idx].pkg;
             let decl_id = self.structs[idx].decl;
             let DeclKind::Struct {
                 type_params,
@@ -441,9 +580,10 @@ impl<'a> PackageChecker<'a> {
             else {
                 continue;
             };
-            let tparams = self.resolve_type_params(type_params, 0);
+            let tparams = self.resolve_type_params(pkg, type_params, 0);
             self.structs[idx].type_params = tparams.clone();
             let scope = TypeScope {
+                pkg,
                 params: tparams,
                 self_ty: None,
                 assoc_map: HashMap::new(),
@@ -484,6 +624,7 @@ impl<'a> PackageChecker<'a> {
     fn resolve_enum_variants(&mut self) {
         let count = self.enums.len();
         for idx in 0..count {
+            let pkg = self.enums[idx].pkg;
             let decl_id = self.enums[idx].decl;
             let DeclKind::Enum {
                 type_params,
@@ -493,9 +634,10 @@ impl<'a> PackageChecker<'a> {
             else {
                 continue;
             };
-            let tparams = self.resolve_type_params(type_params, 0);
+            let tparams = self.resolve_type_params(pkg, type_params, 0);
             self.enums[idx].type_params = tparams.clone();
             let scope = TypeScope {
+                pkg,
                 params: tparams,
                 self_ty: None,
                 assoc_map: HashMap::new(),
@@ -538,93 +680,120 @@ impl<'a> PackageChecker<'a> {
     }
 
     fn collect_functions_and_impls(&mut self) {
-        let top_level = self.ast.top_level.clone();
-        for decl_id in top_level {
-            match self.ast.decl_kind(decl_id) {
-                DeclKind::Func { .. } => {
-                    let empty_scope = TypeScope::default();
-                    self.register_func(decl_id, None, None, None, &empty_scope);
-                }
-                DeclKind::Impl {
-                    type_params,
-                    interface: None,
-                    target_type,
-                    assoc_bindings,
-                    methods,
-                } => {
-                    if !assoc_bindings.is_empty() {
-                        let first = self.ast.assoc_type_bind_slice(assoc_bindings)[0];
-                        let span = self.ast.assoc_type_binds.span()[first.index()];
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "associated type bindings are only allowed in `impl Interface for Type`",
-                            )
-                            .with_code("E0251")
-                            .with_label(span, "unexpected associated type in inherent `impl`"),
-                        );
+        for (pkg, decls) in self.package_decls() {
+            for decl_id in decls {
+                match self.ast.decl_kind(decl_id) {
+                    DeclKind::Func { .. } => {
+                        let empty_scope = TypeScope::empty(pkg);
+                        self.register_func(pkg, decl_id, None, None, None, &empty_scope);
                     }
-                    let impl_tparams = self.resolve_type_params(type_params, 0);
-                    let scope = TypeScope {
-                        params: impl_tparams,
-                        self_ty: None,
-                        assoc_map: HashMap::new(),
-                    };
-                    let target_ty = self.resolve_type(target_type, &scope);
-                    if target_ty == TyId::ERROR {
-                        continue;
-                    }
-                    let owner = match *self.types.kind(target_ty) {
-                        TyKind::Struct(sid, _) => OwnerType::Struct(sid),
-                        TyKind::Enum(eid, _) => OwnerType::Enum(eid),
-                        _ => {
+                    DeclKind::Impl {
+                        type_params,
+                        interface: None,
+                        target_type,
+                        assoc_bindings,
+                        methods,
+                    } => {
+                        if !assoc_bindings.is_empty() {
+                            let first = self.ast.assoc_type_bind_slice(assoc_bindings)[0];
+                            let span = self.ast.assoc_type_binds.span()[first.index()];
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "associated type bindings are only allowed in `impl Interface for Type`",
+                                )
+                                .with_code("E0251")
+                                .with_label(span, "unexpected associated type in inherent `impl`"),
+                            );
+                        }
+                        let impl_tparams = self.resolve_type_params(pkg, type_params, 0);
+                        let scope = TypeScope {
+                            pkg,
+                            params: impl_tparams,
+                            self_ty: None,
+                            assoc_map: HashMap::new(),
+                        };
+                        let target_ty = self.resolve_type(target_type, &scope);
+                        if target_ty == TyId::ERROR {
+                            continue;
+                        }
+                        let owner = match *self.types.kind(target_ty) {
+                            TyKind::Struct(sid, _) => OwnerType::Struct(sid),
+                            TyKind::Enum(eid, _) => OwnerType::Enum(eid),
+                            _ => {
+                                let target_span = self.ast.type_span(target_type);
+                                let ts = self.ty_name(target_ty);
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "cannot define inherent `impl` on non-nominal type `{ts}`"
+                                    ))
+                                    .with_code("E0223")
+                                    .with_label(target_span, "expected a struct or enum type"),
+                                );
+                                continue;
+                            }
+                        };
+                        if self.owner_pkg(owner) != pkg {
                             let target_span = self.ast.type_span(target_type);
                             let ts = self.ty_name(target_ty);
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
-                                    "cannot define inherent `impl` on non-nominal type `{ts}`"
+                                    "cannot define inherent `impl` for foreign type `{ts}`"
                                 ))
-                                .with_code("E0223")
-                                .with_label(target_span, "expected a struct or enum type"),
+                                .with_code("E0254")
+                                .with_label(
+                                    target_span,
+                                    "inherent methods must be declared in the same package as the type",
+                                ),
                             );
                             continue;
                         }
-                    };
-                    let method_scope = TypeScope {
-                        params: scope.params,
-                        self_ty: Some(target_ty),
-                        assoc_map: HashMap::new(),
-                    };
-                    let method_ids: Vec<DeclId> = self.ast.decl_slice(methods).to_vec();
-                    for mid in method_ids {
-                        self.register_func(mid, Some(owner), Some(target_ty), None, &method_scope);
+                        let method_scope = TypeScope {
+                            pkg,
+                            params: scope.params,
+                            self_ty: Some(target_ty),
+                            assoc_map: HashMap::new(),
+                        };
+                        let method_ids: Vec<DeclId> = self.ast.decl_slice(methods).to_vec();
+                        for mid in method_ids {
+                            self.register_func(
+                                pkg,
+                                mid,
+                                Some(owner),
+                                Some(target_ty),
+                                None,
+                                &method_scope,
+                            );
+                        }
                     }
-                }
-                DeclKind::Impl {
-                    type_params,
-                    interface: Some(iface_ty),
-                    target_type,
-                    assoc_bindings,
-                    methods,
-                } => {
-                    self.register_interface_impl(
-                        decl_id,
+                    DeclKind::Impl {
                         type_params,
-                        iface_ty,
+                        interface: Some(iface_ty),
                         target_type,
                         assoc_bindings,
                         methods,
-                    );
+                    } => {
+                        self.register_interface_impl(
+                            pkg,
+                            decl_id,
+                            type_params,
+                            iface_ty,
+                            target_type,
+                            assoc_bindings,
+                            methods,
+                        );
+                    }
+                    DeclKind::Struct { .. }
+                    | DeclKind::Enum { .. }
+                    | DeclKind::Interface { .. }
+                    | DeclKind::Error => {}
                 }
-                DeclKind::Struct { .. }
-                | DeclKind::Enum { .. }
-                | DeclKind::Interface { .. }
-                | DeclKind::Error => {}
             }
         }
     }
 
     pub(crate) fn register_func(
         &mut self,
+        pkg: PkgId,
         decl_id: DeclId,
         inherent_owner: Option<OwnerType>,
         owner_ty: Option<TyId>,
@@ -667,7 +836,7 @@ impl<'a> PackageChecker<'a> {
                 return None;
             }
         } else if impl_id.is_none()
-            && let Some(&prev_id) = self.func_by_name.get(&name)
+            && let Some(&prev_id) = self.func_by_name.get(&(pkg, name))
         {
             let prev = &self.functions[prev_id.index()];
             let fn_name = self.interner.resolve(name);
@@ -681,11 +850,12 @@ impl<'a> PackageChecker<'a> {
         }
 
         let impl_type_param_count = enclosing_scope.params.len();
-        let fn_tparams = self.resolve_type_params(type_params, impl_type_param_count as u32);
+        let fn_tparams = self.resolve_type_params(pkg, type_params, impl_type_param_count as u32);
         let mut all_tparams = enclosing_scope.params.clone();
         all_tparams.extend(fn_tparams);
 
         let fn_scope = TypeScope {
+            pkg,
             params: all_tparams.clone(),
             self_ty: enclosing_scope.self_ty,
             assoc_map: enclosing_scope.assoc_map.clone(),
@@ -719,7 +889,7 @@ impl<'a> PackageChecker<'a> {
             None => (TyId::UNIT, name_span),
         };
 
-        let link_name = if let Some(ow) = inherent_owner {
+        let base_link = if let Some(ow) = inherent_owner {
             format!(
                 "{}__{}",
                 self.interner.resolve(self.owner_name(ow)),
@@ -736,10 +906,16 @@ impl<'a> PackageChecker<'a> {
         } else {
             self.interner.resolve(name).to_owned()
         };
+        let link_name = if pkg == PkgId::ROOT {
+            base_link
+        } else {
+            format!("{}__{base_link}", self.pkg_name_str(pkg))
+        };
 
         let id = FuncId(self.functions.len() as u32);
         self.functions.push(FuncSig {
             id,
+            pkg,
             decl: decl_id,
             link_name,
             name,
@@ -757,11 +933,112 @@ impl<'a> PackageChecker<'a> {
         if let Some(ow) = inherent_owner {
             self.inherent_methods.insert((ow, name), id);
         } else if impl_id.is_none() {
-            self.func_by_name.insert(name, id);
+            self.func_by_name.insert((pkg, name), id);
         }
         self.decl_to_func[decl_id.index()] = Some(id);
         self.func_locals.push(Vec::new());
         Some(id)
+    }
+
+    pub(crate) fn resolve_type_in_pkg(
+        &mut self,
+        from_pkg: PkgId,
+        target_pkg: PkgId,
+        name: Symbol,
+        args: Vec<TyId>,
+        span: Span,
+    ) -> TyId {
+        if let Some(&iid) = self.interface_by_name.get(&(target_pkg, name)) {
+            self.check_exported(from_pkg, target_pkg, name, span, "interface");
+            if !args.is_empty() {
+                let s = self.interner.resolve(name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("interface `{s}` does not take type arguments"))
+                        .with_code("E0242")
+                        .with_label(span, "unexpected type arguments"),
+                );
+                return TyId::ERROR;
+            }
+            let iface = &self.interfaces[iid.index()];
+            if !iface.object_safe {
+                let other = self.interner.resolve(name);
+                let reason = iface
+                    .object_safety_reason
+                    .as_deref()
+                    .unwrap_or("interface is not object-safe");
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "interface `{other}` cannot be used as a dynamic value type"
+                    ))
+                    .with_code("E0255")
+                    .with_label(span, reason)
+                    .with_help(format!(
+                        "use a generic type parameter `[T {other}]` for static dispatch instead"
+                    )),
+                );
+                return TyId::ERROR;
+            }
+            return self.types.interface_ty(iid);
+        }
+
+        let other = self.interner.resolve(name);
+        match self.type_by_name.get(&(target_pkg, name)).copied() {
+            Some(OwnerType::Struct(sid)) => {
+                self.check_exported(from_pkg, target_pkg, name, span, "type");
+                let expected_n = self.structs[sid.index()].type_params.len();
+                if args.len() != expected_n {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "struct `{other}` expects {expected_n} type argument(s), found {}",
+                            args.len()
+                        ))
+                        .with_code("E0242")
+                        .with_label(span, format!("expected {expected_n} type argument(s)")),
+                    );
+                    return TyId::ERROR;
+                }
+                if args.contains(&TyId::ERROR) {
+                    return TyId::ERROR;
+                }
+                self.types.struct_ty(sid, args)
+            }
+            Some(OwnerType::Enum(eid)) => {
+                self.check_exported(from_pkg, target_pkg, name, span, "type");
+                let expected_n = self.enums[eid.index()].type_params.len();
+                if args.len() != expected_n {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "enum `{other}` expects {expected_n} type argument(s), found {}",
+                            args.len()
+                        ))
+                        .with_code("E0242")
+                        .with_label(span, format!("expected {expected_n} type argument(s)")),
+                    );
+                    return TyId::ERROR;
+                }
+                if args.contains(&TyId::ERROR) {
+                    return TyId::ERROR;
+                }
+                self.types.enum_ty(eid, args)
+            }
+            None => {
+                if from_pkg == target_pkg {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("unknown type `{other}`"))
+                            .with_code("E0202")
+                            .with_label(span, "not found in this scope"),
+                    );
+                } else {
+                    let pkg_s = self.pkg_name_str(target_pkg).to_owned();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("type `{other}` not found in package `{pkg_s}`"))
+                            .with_code("E0202")
+                            .with_label(span, format!("not found in package `{pkg_s}`")),
+                    );
+                }
+                TyId::ERROR
+            }
+        }
     }
 
     pub(crate) fn resolve_type(&mut self, id: TypeId, scope: &TypeScope) -> TyId {
@@ -771,18 +1048,57 @@ impl<'a> PackageChecker<'a> {
                 Some(t) => t,
                 None => {
                     self.diagnostics.push(
-                        Diagnostic::error("`Self` is only valid inside `interface` or `impl` blocks")
-                            .with_code("E0202")
-                            .with_label(span, "`Self` not in scope here"),
+                        Diagnostic::error(
+                            "`Self` is only valid inside `interface` or `impl` blocks",
+                        )
+                        .with_code("E0202")
+                        .with_label(span, "`Self` not in scope here"),
                     );
                     TyId::ERROR
                 }
             },
+            TypeKind::Qualified {
+                pkg,
+                pkg_span,
+                name,
+                args,
+                ..
+            } => {
+                let arg_ids: Vec<TypeId> = self.ast.type_slice(args).to_vec();
+                let resolved_args: Vec<TyId> = arg_ids
+                    .into_iter()
+                    .map(|t| self.resolve_type(t, scope))
+                    .collect();
+                let Some(&target_pkg) = self.pkg_imports[scope.pkg.index()].get(&pkg) else {
+                    let p_s = self.interner.resolve(pkg);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("unknown imported package `{p_s}`"))
+                            .with_code("E0260")
+                            .with_label(pkg_span, "package not imported"),
+                    );
+                    return TyId::ERROR;
+                };
+                self.resolve_type_in_pkg(scope.pkg, target_pkg, name, resolved_args, span)
+            }
             TypeKind::Assoc {
                 base,
                 name,
                 name_span,
             } => {
+                // First check if `base` is an imported package alias (`math.Point`).
+                if let TypeKind::Named(pkg_alias) = self.ast.type_kind(base)
+                    && !scope.params.iter().any(|p| p.name == pkg_alias)
+                    && let Some(&target_pkg) = self.pkg_imports[scope.pkg.index()].get(&pkg_alias)
+                {
+                    return self.resolve_type_in_pkg(
+                        scope.pkg,
+                        target_pkg,
+                        name,
+                        Vec::new(),
+                        span,
+                    );
+                }
+
                 let base_ty = self.resolve_type(base, scope);
                 if base_ty == TyId::ERROR {
                     return TyId::ERROR;
@@ -832,7 +1148,6 @@ impl<'a> PackageChecker<'a> {
                     }
                     return TyId::ERROR;
                 }
-                // Try resolving directly against registered impls for concrete base types.
                 for imp in &self.impls {
                     if let Some(matched) = mink_types::subst::match_impl_target(
                         &self.types,
@@ -873,6 +1188,7 @@ impl<'a> PackageChecker<'a> {
                     "u64" => TyId::U64,
                     "f32" => TyId::F32,
                     "f64" => TyId::F64,
+                    "string" => TyId::STRING,
                     "Option" => {
                         self.diagnostics.push(
                             Diagnostic::error("`Option` requires 1 type argument")
@@ -889,67 +1205,7 @@ impl<'a> PackageChecker<'a> {
                         );
                         TyId::ERROR
                     }
-                    other => {
-                        if let Some(&iid) = self.interface_by_name.get(&sym) {
-                            let iface = &self.interfaces[iid.index()];
-                            if !iface.object_safe {
-                                let reason = iface
-                                    .object_safety_reason
-                                    .as_deref()
-                                    .unwrap_or("interface is not object-safe");
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "interface `{other}` cannot be used as a dynamic value type"
-                                    ))
-                                    .with_code("E0255")
-                                    .with_label(span, reason)
-                                    .with_help(format!(
-                                        "use a generic type parameter `[T {other}]` for static dispatch instead"
-                                    )),
-                                );
-                                return TyId::ERROR;
-                            }
-                            return self.types.interface_ty(iid);
-                        }
-                        match self.type_by_name.get(&sym).copied() {
-                            Some(OwnerType::Struct(sid)) => {
-                                let expected_n = self.structs[sid.index()].type_params.len();
-                                if expected_n > 0 {
-                                    self.diagnostics.push(
-                                        Diagnostic::error(format!(
-                                            "generic struct `{other}` requires {expected_n} type argument(s)"
-                                        ))
-                                        .with_code("E0242")
-                                        .with_label(span, format!("expected `{other}[...]`")),
-                                    );
-                                    return TyId::ERROR;
-                                }
-                                self.types.struct_ty(sid, Vec::new())
-                            }
-                            Some(OwnerType::Enum(eid)) => {
-                                let expected_n = self.enums[eid.index()].type_params.len();
-                                if expected_n > 0 {
-                                    self.diagnostics.push(
-                                        Diagnostic::error(format!(
-                                            "generic enum `{other}` requires {expected_n} type argument(s)"
-                                        ))
-                                        .with_code("E0242")
-                                        .with_label(span, format!("expected `{other}[...]`")),
-                                    );
-                                    return TyId::ERROR;
-                                }
-                                self.types.enum_ty(eid, Vec::new())
-                            }
-                            None => {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!("unknown type `{other}`"))
-                                        .with_code("E0202")
-                                        .with_label(span, "not found in this scope"),
-                                );
-                                TyId::ERROR
-                            }
-                        }
-                    }
+                    _ => self.resolve_type_in_pkg(scope.pkg, scope.pkg, sym, Vec::new(), span),
                 }
             }
             TypeKind::Generic { name, args } => {
@@ -993,52 +1249,33 @@ impl<'a> PackageChecker<'a> {
                             self.types.result_ty(resolved_args[0], resolved_args[1])
                         }
                     }
-                    other => match self.type_by_name.get(&name).copied() {
-                        Some(OwnerType::Struct(sid)) => {
-                            let expected_n = self.structs[sid.index()].type_params.len();
-                            if resolved_args.len() != expected_n {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "struct `{other}` expects {expected_n} type argument(s), found {}",
-                                        resolved_args.len()
-                                    ))
-                                    .with_code("E0242")
-                                    .with_label(span, format!("expected {expected_n} type argument(s)")),
-                                );
-                                TyId::ERROR
-                            } else if resolved_args.contains(&TyId::ERROR) {
-                                TyId::ERROR
-                            } else {
-                                self.types.struct_ty(sid, resolved_args)
-                            }
-                        }
-                        Some(OwnerType::Enum(eid)) => {
-                            let expected_n = self.enums[eid.index()].type_params.len();
-                            if resolved_args.len() != expected_n {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "enum `{other}` expects {expected_n} type argument(s), found {}",
-                                        resolved_args.len()
-                                    ))
-                                    .with_code("E0242")
-                                    .with_label(span, format!("expected {expected_n} type argument(s)")),
-                                );
-                                TyId::ERROR
-                            } else if resolved_args.contains(&TyId::ERROR) {
-                                TyId::ERROR
-                            } else {
-                                self.types.enum_ty(eid, resolved_args)
-                            }
-                        }
-                        None => {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!("unknown generic type `{other}`"))
-                                    .with_code("E0202")
-                                    .with_label(span, "not a known generic type"),
-                            );
-                            TyId::ERROR
-                        }
-                    },
+                    _ => self.resolve_type_in_pkg(scope.pkg, scope.pkg, name, resolved_args, span),
+                }
+            }
+            TypeKind::Slice(elem) => {
+                let elem_ty = self.resolve_type(elem, scope);
+                if elem_ty == TyId::ERROR {
+                    TyId::ERROR
+                } else {
+                    self.types.slice_ty(elem_ty)
+                }
+            }
+            TypeKind::Map { key, val } => {
+                let key_ty = self.resolve_type(key, scope);
+                let val_ty = self.resolve_type(val, scope);
+                if key_ty == TyId::ERROR || val_ty == TyId::ERROR {
+                    TyId::ERROR
+                } else {
+                    if !self.types.is_map_key(key_ty) {
+                        let ks = self.ty_name(key_ty);
+                        let kspan = self.ast.type_span(key);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("type `{ks}` cannot be used as a map key"))
+                                .with_code("E0262")
+                                .with_label(kspan, "map keys must be integer, `bool`, or `string`"),
+                        );
+                    }
+                    self.types.map_ty(key_ty, val_ty)
                 }
             }
             TypeKind::Ptr(inner) => {

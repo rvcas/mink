@@ -167,6 +167,13 @@ impl<'a> FnEscapeCtx<'a> {
                 }
                 self.walk_stmt(body);
             }
+            StmtKind::ForRange { iter, body, .. } => {
+                let srcs = self.walk_expr(iter);
+                if let Some((_, Some(val_lid))) = self.typed.stmt_for_range_locals[id.index()] {
+                    self.points_to[val_lid.index()].extend(srcs);
+                }
+                self.walk_stmt(body);
+            }
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
                     let srcs = self.walk_expr(e);
@@ -202,7 +209,9 @@ impl<'a> FnEscapeCtx<'a> {
         let can_hold_ptr = has_iface_coercion || self.ty_can_hold_ptr(ty);
 
         let srcs = match self.ast.expr_kind(id) {
-            ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Error => Vec::new(),
+            ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::StrLit(_) | ExprKind::Error => {
+                Vec::new()
+            }
             ExprKind::GenericInst { base, .. } => self.walk_expr(base),
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 if let Some(Resolution::Local(lid)) = self.typed.expr_resolutions[id.index()] {
@@ -240,6 +249,49 @@ impl<'a> FnEscapeCtx<'a> {
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.walk_expr(base)
             }
+            ExprKind::SliceLit { elems, .. } => {
+                // Elements placed into a heap-backed slice escape.
+                for &e in self.ast.expr_slice(elems) {
+                    for s in self.walk_expr(e) {
+                        self.escaped[s] = true;
+                    }
+                }
+                Vec::new()
+            }
+            ExprKind::MapLit { entries, .. } => {
+                for &eid in self.ast.map_entry_slice(entries) {
+                    let k = self.ast.map_entries.key()[eid.index()];
+                    let v = self.ast.map_entries.value()[eid.index()];
+                    for s in self.walk_expr(k) {
+                        self.escaped[s] = true;
+                    }
+                    for s in self.walk_expr(v) {
+                        self.escaped[s] = true;
+                    }
+                }
+                Vec::new()
+            }
+            ExprKind::Make { cap, .. } => {
+                if let Some(c) = cap {
+                    let _ = self.walk_expr(c);
+                }
+                Vec::new()
+            }
+            ExprKind::Index { base, index } => {
+                let srcs = self.walk_expr(base);
+                let _ = self.walk_expr(index);
+                srcs
+            }
+            ExprKind::Slice { base, low, high } => {
+                let srcs = self.walk_expr(base);
+                if let Some(lo) = low {
+                    let _ = self.walk_expr(lo);
+                }
+                if let Some(hi) = high {
+                    let _ = self.walk_expr(hi);
+                }
+                srcs
+            }
             ExprKind::Tuple(elems) => {
                 let mut out = Vec::new();
                 for &e in self.ast.expr_slice(elems) {
@@ -262,6 +314,13 @@ impl<'a> FnEscapeCtx<'a> {
                         out.extend(self.walk_expr(arg));
                     }
                     out
+                } else if self.typed.expr_builtins[id.index()].is_some() {
+                    for &arg in self.ast.expr_slice(args) {
+                        for s in self.walk_expr(arg) {
+                            self.escaped[s] = true;
+                        }
+                    }
+                    Vec::new()
                 } else {
                     let callee_id = match self.typed.expr_resolutions[id.index()] {
                         Some(Resolution::Func(fid)) => Some(fid),
@@ -366,6 +425,8 @@ impl<'a> FnEscapeCtx<'a> {
     fn ty_can_hold_ptr(&self, ty: TyId) -> bool {
         match self.typed.types.kind(ty) {
             TyKind::Ptr(_)
+            | TyKind::Slice(_)
+            | TyKind::Map(_, _)
             | TyKind::Interface(_)
             | TyKind::Param(_, _)
             | TyKind::Assoc { .. } => true,
@@ -439,7 +500,8 @@ impl<'a> FnEscapeCtx<'a> {
             match self.ast.expr_kind(id) {
                 ExprKind::Unary {
                     op: UnaryOp::Deref, ..
-                } => return true,
+                }
+                | ExprKind::Index { .. } => return true,
                 ExprKind::Field { base, .. } => {
                     if self.typed.expr_fields[id.index()]
                         .is_some_and(|f| f.auto_deref_count > 0)

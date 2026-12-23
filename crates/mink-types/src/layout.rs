@@ -337,10 +337,24 @@ pub fn layout_of(
                 ptr_bitmap: 0,
             }
         }
-        TyKind::Ptr(_) => TypeLayout {
+        TyKind::Ptr(_) | TyKind::Map(_, _) => TypeLayout {
             size: 8,
             align: 8,
             field_offsets: Vec::new(),
+            ptr_bitmap: 1,
+        },
+        // Immutable string fat value: (ptr: *u8 @ 0, len: int @ 8).
+        TyKind::String => TypeLayout {
+            size: 16,
+            align: 8,
+            field_offsets: vec![0, 8],
+            ptr_bitmap: 1,
+        },
+        // Dynamic slice header: (ptr: *T @ 0, len: int @ 8, cap: int @ 16).
+        TyKind::Slice(_) => TypeLayout {
+            size: 24,
+            align: 8,
+            field_offsets: vec![0, 8, 16],
             ptr_bitmap: 1,
         },
         // Fat pointer: (data_ptr: *u8 @ 0, vtable_ptr: *Vtable @ 8). Word 0 is a GC pointer.

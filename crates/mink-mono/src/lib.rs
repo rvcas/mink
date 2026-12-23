@@ -268,6 +268,10 @@ impl<'a> Collector<'a> {
                 }
                 self.walk_stmt(mono_id, type_args, body);
             }
+            StmtKind::ForRange { iter, body, .. } => {
+                self.walk_expr(mono_id, type_args, iter);
+                self.walk_stmt(mono_id, type_args, body);
+            }
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
                     self.walk_expr(mono_id, type_args, e);
@@ -292,6 +296,7 @@ impl<'a> Collector<'a> {
         match self.ast.expr_kind(id) {
             ExprKind::IntLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
             | ExprKind::Ident(_)
             | ExprKind::SelfValue
             | ExprKind::Error => {}
@@ -307,6 +312,47 @@ impl<'a> Collector<'a> {
             }
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.walk_expr(mono_id, type_args, base);
+            }
+            ExprKind::SliceLit { elems, .. } => {
+                let ids: Vec<ExprId> = self.ast.expr_slice(elems).to_vec();
+                for e in ids {
+                    self.walk_expr(mono_id, type_args, e);
+                }
+            }
+            ExprKind::MapLit { entries, .. } => {
+                let pairs: Vec<(ExprId, ExprId)> = self
+                    .ast
+                    .map_entry_slice(entries)
+                    .iter()
+                    .map(|eid| {
+                        (
+                            self.ast.map_entries.key()[eid.index()],
+                            self.ast.map_entries.value()[eid.index()],
+                        )
+                    })
+                    .collect();
+                for (k, v) in pairs {
+                    self.walk_expr(mono_id, type_args, k);
+                    self.walk_expr(mono_id, type_args, v);
+                }
+            }
+            ExprKind::Make { cap, .. } => {
+                if let Some(c) = cap {
+                    self.walk_expr(mono_id, type_args, c);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                self.walk_expr(mono_id, type_args, base);
+                self.walk_expr(mono_id, type_args, index);
+            }
+            ExprKind::Slice { base, low, high } => {
+                self.walk_expr(mono_id, type_args, base);
+                if let Some(lo) = low {
+                    self.walk_expr(mono_id, type_args, lo);
+                }
+                if let Some(hi) = high {
+                    self.walk_expr(mono_id, type_args, hi);
+                }
             }
             ExprKind::Tuple(elems) => {
                 let ids: Vec<ExprId> = self.ast.expr_slice(elems).to_vec();
@@ -331,7 +377,9 @@ impl<'a> Collector<'a> {
                     self.walk_expr(mono_id, type_args, a);
                 }
                 if self.typed.expr_enum_inits[id.index()].is_none()
-                    && let Some(Resolution::Func(callee_fid)) = self.typed.expr_resolutions[id.index()]
+                    && self.typed.expr_builtins[id.index()].is_none()
+                    && let Some(Resolution::Func(callee_fid)) =
+                        self.typed.expr_resolutions[id.index()]
                 {
                     let raw_call_args = self.typed.expr_call_type_args[id.index()].clone();
                     let sub_call_args: Vec<TyId> = raw_call_args

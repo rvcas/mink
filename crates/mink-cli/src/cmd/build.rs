@@ -4,33 +4,32 @@ use std::process::ExitCode;
 
 use crate::Context;
 
-/// Compile and link a Mink source file into a native executable.
+/// Compile and link a Mink source file or package directory into a native executable.
 #[derive(clap::Args, Debug)]
 pub struct Args {
-    /// Input `.mink` source file.
+    /// Input `.mink` source file or package directory.
     pub file: PathBuf,
 
-    /// Output binary path (defaults to the input filename without extension).
+    /// Output binary path (defaults to the input filename or package name).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 }
 
 impl Args {
     pub fn exec(self, ctx: &mut Context) -> ExitCode {
-        let Some(source) = ctx.read_source(&self.file) else {
-            return ExitCode::FAILURE;
-        };
-        let output_path = self.output.unwrap_or_else(|| self.file.with_extension(""));
-
-        let mut out = mink_driver::check_source_with_status(
-            &self.file.display().to_string(),
-            &source,
-            &mut ctx.reporter,
-        );
+        let mut out = mink_driver::check_path_with_status(&self.file, &mut ctx.reporter);
         if out.has_errors() {
             ctx.print_diagnostics(&out);
             return ExitCode::FAILURE;
         }
+
+        let output_path = self.output.unwrap_or_else(|| {
+            if self.file.is_dir() {
+                self.file.join(out.package_name())
+            } else {
+                self.file.with_extension("")
+            }
+        });
 
         let Some(obj_bytes) = out.compile_to_object_with_status(&mut ctx.reporter) else {
             ctx.reporter.failed(

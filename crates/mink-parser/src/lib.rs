@@ -1,10 +1,10 @@
 use mink_ast::{
-    Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, ParamId, PatternId, PatternKind,
-    ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, TypeParamId, UnaryOp,
+    Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, PackageUnit, ParamId, PatternId,
+    PatternKind, ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, TypeParamId, UnaryOp,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_lexer::{Token, TokenKind};
-use mink_span::{FileId, Interner, Span, Symbol, SyntaxContext};
+use mink_span::{FileId, Interner, PkgId, Span, Symbol, SyntaxContext};
 use soa_rs::Soa;
 
 /// Lexes and parses a single Mink source file into a Data-Oriented [`Ast`].
@@ -14,28 +14,85 @@ pub fn parse_file(
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> Ast {
-    let tokens = mink_lexer::lex(file, source, interner, diagnostics);
-    let underscore = interner.intern("_");
-    parse_tokens(&tokens, underscore, diagnostics)
+    let mut ast = Ast::new();
+    let pkg_id = PkgId::ROOT;
+    ast.packages.push(PackageUnit {
+        id: pkg_id,
+        name: None,
+        name_span: Span::DUMMY,
+        import_path: String::new(),
+        imports: Vec::new(),
+        decls: Vec::new(),
+    });
+    parse_file_into_package(file, source, pkg_id, &mut ast, interner, diagnostics);
+    if let Some(root) = ast.packages.first() {
+        ast.package_name = root.name;
+        ast.package_span = root.name_span;
+        ast.top_level = root.decls.clone();
+    }
+    ast
 }
 
-/// Parses a pre-lexed SoA token buffer into a Data-Oriented [`Ast`].
+/// Lexes and parses `source` and appends its imports and top-level declarations
+/// into `ast.packages[pkg_id]`.
+pub fn parse_file_into_package(
+    file: FileId,
+    source: &str,
+    pkg_id: PkgId,
+    ast: &mut Ast,
+    interner: &mut Interner,
+    diagnostics: &mut DiagnosticBag,
+) {
+    let tokens = mink_lexer::lex(file, source, interner, diagnostics);
+    let underscore = interner.intern("_");
+    parse_tokens_into_package(&tokens, pkg_id, underscore, interner, ast, diagnostics);
+}
+
+/// Parses a pre-lexed SoA token buffer into a fresh single-package [`Ast`].
 pub fn parse_tokens(
     tokens: &Soa<Token>,
     underscore: Symbol,
+    interner: &Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> Ast {
+    let mut ast = Ast::new();
+    ast.packages.push(PackageUnit {
+        id: PkgId::ROOT,
+        name: None,
+        name_span: Span::DUMMY,
+        import_path: String::new(),
+        imports: Vec::new(),
+        decls: Vec::new(),
+    });
+    parse_tokens_into_package(tokens, PkgId::ROOT, underscore, interner, &mut ast, diagnostics);
+    if let Some(root) = ast.packages.first() {
+        ast.package_name = root.name;
+        ast.package_span = root.name_span;
+        ast.top_level = root.decls.clone();
+    }
+    ast
+}
+
+pub fn parse_tokens_into_package(
+    tokens: &Soa<Token>,
+    pkg_id: PkgId,
+    underscore: Symbol,
+    interner: &Interner,
+    ast: &mut Ast,
+    diagnostics: &mut DiagnosticBag,
+) {
     let mut parser = Parser {
         kinds: tokens.kind(),
         spans: tokens.span(),
         pos: 0,
         allow_struct_lit: true,
         underscore,
-        ast: Ast::new(),
+        interner,
+        pkg_id,
+        ast,
         diagnostics,
     };
     parser.parse_source_file();
-    parser.ast
 }
 
 struct Parser<'a> {
@@ -44,7 +101,9 @@ struct Parser<'a> {
     pos: usize,
     allow_struct_lit: bool,
     underscore: Symbol,
-    ast: Ast,
+    interner: &'a Interner,
+    pkg_id: PkgId,
+    ast: &'a mut Ast,
     diagnostics: &'a mut DiagnosticBag,
 }
 
@@ -57,8 +116,31 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 TokenKind::Ident(name) => {
                     let end = self.bump_span();
-                    self.ast.package_name = Some(name);
-                    self.ast.package_span = start.merge(end);
+                    let span = start.merge(end);
+                    let pkg = &mut self.ast.packages[self.pkg_id.index()];
+                    match pkg.name {
+                        None => {
+                            pkg.name = Some(name);
+                            pkg.name_span = span;
+                        }
+                        Some(existing) if existing != name => {
+                            let existing_s = self.interner.resolve(existing);
+                            let got_s = self.interner.resolve(name);
+                            let prev_span = pkg.name_span;
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "mismatched package name `{got_s}` in directory (expected `{existing_s}`)"
+                                ))
+                                .with_code("E0115")
+                                .with_label(end, format!("found package `{got_s}`"))
+                                .with_secondary_label(
+                                    prev_span,
+                                    format!("package `{existing_s}` declared here"),
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                    }
                 }
                 other => {
                     let span = self.current_span();
@@ -82,13 +164,82 @@ impl<'a> Parser<'a> {
             );
         }
 
+        // Optional `import` declarations (`import "math"`, `import m "math"`, `import ( ... )`).
+        loop {
+            self.skip_semis();
+            if self.at(TokenKind::Import) {
+                self.parse_import_decl();
+            } else {
+                break;
+            }
+        }
+
         loop {
             self.skip_semis();
             if self.at(TokenKind::Eof) {
                 break;
             }
             let decl = self.parse_decl();
-            self.ast.top_level.push(decl);
+            self.ast.packages[self.pkg_id.index()].decls.push(decl);
+        }
+    }
+
+    fn parse_import_decl(&mut self) {
+        let start = self.bump_span(); // `import`
+        if self.eat(TokenKind::LParen) {
+            loop {
+                self.skip_semis();
+                if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
+                    break;
+                }
+                self.parse_import_spec(start);
+                self.expect_semi();
+            }
+            self.expect(TokenKind::RParen, "expected `)` to close import group");
+            self.expect_semi();
+        } else {
+            self.parse_import_spec(start);
+            self.expect_semi();
+        }
+    }
+
+    fn parse_import_spec(&mut self, fallback_start: Span) {
+        let (alias, alias_span) = if let TokenKind::Ident(sym) = self.peek() {
+            let sp = self.bump_span();
+            (Some(sym), sp)
+        } else {
+            (None, Span::DUMMY)
+        };
+        match self.peek() {
+            TokenKind::Str(path) => {
+                let path_span = self.bump_span();
+                let full_span = if alias.is_some() {
+                    alias_span.merge(path_span)
+                } else {
+                    fallback_start.merge(path_span)
+                };
+                let id = self.ast.push_import(
+                    alias,
+                    alias_span,
+                    path,
+                    path_span,
+                    full_span,
+                    SyntaxContext::ROOT,
+                );
+                self.ast.packages[self.pkg_id.index()].imports.push(id);
+            }
+            other => {
+                let span = self.current_span();
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "expected string import path, found {}",
+                        other.description()
+                    ))
+                    .with_code("E0116")
+                    .with_label(span, "expected import path string literal, e.g. `\"math\"`"),
+                );
+                self.recover_until(&[TokenKind::Semi, TokenKind::RParen]);
+            }
         }
     }
 
@@ -787,6 +938,28 @@ impl<'a> Parser<'a> {
                     .ast
                     .push_type(TypeKind::Ptr(inner), start.merge(end), SyntaxContext::ROOT);
             }
+            TokenKind::LBracket => {
+                let start = self.bump_span();
+                self.expect(TokenKind::RBracket, "expected `]` in slice type `[]T`");
+                let elem = self.parse_type();
+                let end = self.ast.type_span(elem);
+                return self
+                    .ast
+                    .push_type(TypeKind::Slice(elem), start.merge(end), SyntaxContext::ROOT);
+            }
+            TokenKind::Map => {
+                let start = self.bump_span();
+                self.expect(TokenKind::LBracket, "expected `[` after `map`");
+                let key = self.parse_type();
+                self.expect(TokenKind::RBracket, "expected `]` after map key type");
+                let val = self.parse_type();
+                let end = self.ast.type_span(val);
+                return self.ast.push_type(
+                    TypeKind::Map { key, val },
+                    start.merge(end),
+                    SyntaxContext::ROOT,
+                );
+            }
             TokenKind::LParen => {
                 let start = self.bump_span();
                 let mut elems = Vec::new();
@@ -871,27 +1044,44 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Associated type projection: `Self.Scalar`, `T.Item`
+        // Associated type projection (`Self.Scalar`, `T.Item`) OR package-qualified type (`math.Point`, `math.Box[int]`).
         while self.eat(TokenKind::Dot) {
             let base_span = self.ast.type_span(ty);
             match self.peek() {
                 TokenKind::Ident(assoc_name) => {
                     let nspan = self.bump_span();
-                    ty = self.ast.push_type(
-                        TypeKind::Assoc {
-                            base: ty,
-                            name: assoc_name,
-                            name_span: nspan,
-                        },
-                        base_span.merge(nspan),
-                        SyntaxContext::ROOT,
-                    );
+                    if self.at(TokenKind::LBracket)
+                        && let TypeKind::Named(pkg_sym) = self.ast.type_kind(ty)
+                    {
+                        let (args, end) = self.parse_type_arg_list();
+                        ty = self.ast.push_type(
+                            TypeKind::Qualified {
+                                pkg: pkg_sym,
+                                pkg_span: base_span,
+                                name: assoc_name,
+                                name_span: nspan,
+                                args,
+                            },
+                            base_span.merge(end),
+                            SyntaxContext::ROOT,
+                        );
+                    } else {
+                        ty = self.ast.push_type(
+                            TypeKind::Assoc {
+                                base: ty,
+                                name: assoc_name,
+                                name_span: nspan,
+                            },
+                            base_span.merge(nspan),
+                            SyntaxContext::ROOT,
+                        );
+                    }
                 }
                 other => {
                     let span = self.current_span();
                     self.diagnostics.push(
                         Diagnostic::error(format!(
-                            "expected associated type name after `.`, found {}",
+                            "expected type name after `.`, found {}",
                             other.description()
                         ))
                         .with_code("E0123")
@@ -1152,7 +1342,7 @@ impl<'a> Parser<'a> {
                 }
 
                 if self.eat(TokenKind::Dot) {
-                    let (vname, vspan) = match self.peek() {
+                    let (second_name, second_span) = match self.peek() {
                         TokenKind::Ident(vsym) => {
                             let sp = self.bump_span();
                             (vsym, sp)
@@ -1174,16 +1364,44 @@ impl<'a> Parser<'a> {
                             );
                         }
                     };
+                    let (pkg_name, enum_name, variant_name, variant_span) =
+                        if self.eat(TokenKind::Dot) {
+                            match self.peek() {
+                                TokenKind::Ident(vsym) => {
+                                    let sp = self.bump_span();
+                                    (Some(sym), Some(second_name), vsym, sp)
+                                }
+                                other => {
+                                    let span = self.current_span();
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "expected variant name after `.`, found {}",
+                                            other.description()
+                                        ))
+                                        .with_code("E0121")
+                                        .with_label(span, "expected variant name"),
+                                    );
+                                    return self.ast.push_pattern(
+                                        PatternKind::Error,
+                                        start.merge(span),
+                                        SyntaxContext::ROOT,
+                                    );
+                                }
+                            }
+                        } else {
+                            (None, Some(sym), second_name, second_span)
+                        };
                     let (args, end) = if self.at(TokenKind::LParen) {
                         self.parse_pattern_args()
                     } else {
-                        (IdxRange::EMPTY, vspan)
+                        (IdxRange::EMPTY, variant_span)
                     };
                     return self.ast.push_pattern(
                         PatternKind::Variant {
-                            enum_name: Some(sym),
-                            variant_name: vname,
-                            variant_span: vspan,
+                            pkg_name,
+                            enum_name,
+                            variant_name,
+                            variant_span,
                             args,
                         },
                         start.merge(end),
@@ -1195,6 +1413,7 @@ impl<'a> Parser<'a> {
                     let (args, end) = self.parse_pattern_args();
                     return self.ast.push_pattern(
                         PatternKind::Variant {
+                            pkg_name: None,
                             enum_name: None,
                             variant_name: sym,
                             variant_span: start,
@@ -1252,6 +1471,58 @@ impl<'a> Parser<'a> {
 
     fn parse_for_stmt(&mut self) -> StmtId {
         let start = self.bump_span(); // `for`
+
+        // Check for Go-style `for i, v := range xs { ... }` or `for i := range xs { ... }`.
+        if let TokenKind::Ident(first_sym) = self.peek() {
+            let is_two_var = self.peek_nth(1) == TokenKind::Comma
+                && matches!(self.peek_nth(2), TokenKind::Ident(_))
+                && self.peek_nth(3) == TokenKind::ColonEq
+                && self.peek_nth(4) == TokenKind::Range;
+            let is_one_var = self.peek_nth(1) == TokenKind::ColonEq
+                && self.peek_nth(2) == TokenKind::Range;
+            if is_two_var || is_one_var {
+                let first_span = self.bump_span();
+                let index_name = if first_sym == self.underscore {
+                    None
+                } else {
+                    Some((first_sym, first_span))
+                };
+                let value_name = if is_two_var {
+                    self.bump_span(); // `,`
+                    let TokenKind::Ident(second_sym) = self.peek() else {
+                        unreachable!()
+                    };
+                    let second_span = self.bump_span();
+                    if second_sym == self.underscore {
+                        None
+                    } else {
+                        Some((second_sym, second_span))
+                    }
+                } else {
+                    None
+                };
+                self.bump_span(); // `:=`
+                self.bump_span(); // `range`
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = false;
+                let iter = self.parse_expr(0);
+                self.allow_struct_lit = prev;
+                let body = self.parse_block();
+                let end = self.ast.stmt_span(body);
+                self.skip_semis();
+                return self.ast.push_stmt(
+                    StmtKind::ForRange {
+                        index_name,
+                        value_name,
+                        iter,
+                        body,
+                    },
+                    start.merge(end),
+                    SyntaxContext::ROOT,
+                );
+            }
+        }
+
         let cond = if self.at(TokenKind::LBrace) {
             None
         } else {
@@ -1312,17 +1583,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 TokenKind::LBracket => {
-                    // Explicit generic type arguments on an expression: `Id[int](x)` or `Either[int, bool].Left(1)`
-                    let start = self.ast.expr_span(lhs);
-                    let (type_args, end) = self.parse_type_arg_list();
-                    lhs = self.ast.push_expr(
-                        ExprKind::GenericInst {
-                            base: lhs,
-                            args: type_args,
-                        },
-                        start.merge(end),
-                        SyntaxContext::ROOT,
-                    );
+                    lhs = self.parse_bracket_postfix(lhs);
                     continue;
                 }
                 TokenKind::Question => {
@@ -1356,6 +1617,171 @@ impl<'a> Parser<'a> {
         lhs
     }
 
+    fn classify_bracket_postfix(&self, lhs_can_be_generic: bool) -> BracketKind {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        let mut has_colon = false;
+        let mut has_comma = false;
+        let mut elem_count = 0usize;
+        while i < self.kinds.len() {
+            match self.kinds[i] {
+                TokenKind::LBracket | TokenKind::LParen => {
+                    depth += 1;
+                }
+                TokenKind::RBracket | TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let after = self.kinds.get(i + 1).copied().unwrap_or(TokenKind::Eof);
+                        if has_colon {
+                            return BracketKind::Slice;
+                        }
+                        if lhs_can_be_generic {
+                            if self.allow_struct_lit && after == TokenKind::LBrace {
+                                return BracketKind::GenericStructLit;
+                            }
+                            if has_comma || after == TokenKind::LParen {
+                                return BracketKind::GenericInst;
+                            }
+                            let first = self.kinds.get(self.pos + 1).copied().unwrap_or(TokenKind::Eof);
+                            let starts_with_type = matches!(
+                                first,
+                                TokenKind::LBracket | TokenKind::Map | TokenKind::SelfUpper
+                            ) || matches!(first, TokenKind::Ident(s) if is_builtin_type_name(self.interner.resolve(s)));
+                            if starts_with_type {
+                                return BracketKind::GenericInst;
+                            }
+                            if after == TokenKind::Dot
+                                && elem_count == 1
+                                && let TokenKind::Ident(s) = first
+                                && self.interner.resolve(s).starts_with(|c: char| c.is_ascii_uppercase())
+                            {
+                                return BracketKind::GenericInst;
+                            }
+                        }
+                        return BracketKind::Index;
+                    }
+                }
+                TokenKind::Colon if depth == 1 => {
+                    has_colon = true;
+                }
+                TokenKind::Comma if depth == 1 => {
+                    has_comma = true;
+                }
+                _ if depth == 1 => {
+                    elem_count += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        BracketKind::Index
+    }
+
+    fn parse_bracket_postfix(&mut self, lhs: ExprId) -> ExprId {
+        let start = self.ast.expr_span(lhs);
+        let lhs_can_be_generic = matches!(
+            self.ast.expr_kind(lhs),
+            ExprKind::Ident(_) | ExprKind::Field { .. }
+        );
+        match self.classify_bracket_postfix(lhs_can_be_generic) {
+            BracketKind::GenericStructLit => {
+                let (type_args, _end) = self.parse_type_arg_list();
+                match self.ast.expr_kind(lhs) {
+                    ExprKind::Ident(sym) => self.parse_struct_lit(None, sym, start, type_args),
+                    ExprKind::Field {
+                        base,
+                        field,
+                        field_span,
+                    } => {
+                        if let ExprKind::Ident(pkg_sym) = self.ast.expr_kind(base) {
+                            let pkg_span = self.ast.expr_span(base);
+                            self.parse_struct_lit(
+                                Some((pkg_sym, pkg_span)),
+                                field,
+                                field_span,
+                                type_args,
+                            )
+                        } else {
+                            self.parse_struct_lit(None, field, field_span, type_args)
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            BracketKind::GenericInst => {
+                let (type_args, end) = self.parse_type_arg_list();
+                self.ast.push_expr(
+                    ExprKind::GenericInst {
+                        base: lhs,
+                        args: type_args,
+                    },
+                    start.merge(end),
+                    SyntaxContext::ROOT,
+                )
+            }
+            BracketKind::Slice => {
+                self.bump_span(); // `[`
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let low = if self.at(TokenKind::Colon) {
+                    None
+                } else {
+                    Some(self.parse_expr(0))
+                };
+                self.expect(TokenKind::Colon, "expected `:` in slice expression");
+                let high = if self.at(TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr(0))
+                };
+                self.allow_struct_lit = prev;
+                let end = if self.at(TokenKind::RBracket) {
+                    self.bump_span()
+                } else {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error("expected `]` after slice bounds")
+                            .with_code("E0111")
+                            .with_label(span, "expected `]`"),
+                    );
+                    span
+                };
+                self.ast.push_expr(
+                    ExprKind::Slice {
+                        base: lhs,
+                        low,
+                        high,
+                    },
+                    start.merge(end),
+                    SyntaxContext::ROOT,
+                )
+            }
+            BracketKind::Index => {
+                self.bump_span(); // `[`
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let index = self.parse_expr(0);
+                self.allow_struct_lit = prev;
+                let end = if self.at(TokenKind::RBracket) {
+                    self.bump_span()
+                } else {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error("expected `]` after index expression")
+                            .with_code("E0111")
+                            .with_label(span, "expected `]`"),
+                    );
+                    span
+                };
+                self.ast.push_expr(
+                    ExprKind::Index { base: lhs, index },
+                    start.merge(end),
+                    SyntaxContext::ROOT,
+                )
+            }
+        }
+    }
+
     fn parse_type_arg_list(&mut self) -> (IdxRange<TypeId>, Span) {
         self.bump_span(); // `[`
         let mut args = Vec::new();
@@ -1386,6 +1812,11 @@ impl<'a> Parser<'a> {
                 self.ast
                     .push_expr(ExprKind::IntLit(val), span, SyntaxContext::ROOT)
             }
+            TokenKind::Str(sym) => {
+                let span = self.bump_span();
+                self.ast
+                    .push_expr(ExprKind::StrLit(sym), span, SyntaxContext::ROOT)
+            }
             TokenKind::True => {
                 let span = self.bump_span();
                 self.ast
@@ -1401,30 +1832,19 @@ impl<'a> Parser<'a> {
                 self.ast
                     .push_expr(ExprKind::SelfValue, span, SyntaxContext::ROOT)
             }
+            TokenKind::LBracket if self.peek_nth(1) == TokenKind::RBracket => {
+                self.parse_slice_lit()
+            }
+            TokenKind::Map => self.parse_map_lit(),
+            TokenKind::Ident(sym)
+                if self.interner.resolve(sym) == "make" && self.peek_nth(1) == TokenKind::LParen =>
+            {
+                self.parse_make_expr()
+            }
             TokenKind::Ident(sym) => {
                 let name_span = self.bump_span();
                 if self.allow_struct_lit && self.at(TokenKind::LBrace) {
-                    self.parse_struct_lit(sym, name_span, IdxRange::EMPTY)
-                } else if self.at(TokenKind::LBracket) {
-                    // Could be `Box[int]{Val: 1}`, `Id[int](1)`, or `Either[int, bool].Left(1)`.
-                    let (type_args, end) = self.parse_type_arg_list();
-                    if self.allow_struct_lit && self.at(TokenKind::LBrace) {
-                        self.parse_struct_lit(sym, name_span, type_args)
-                    } else {
-                        let base = self.ast.push_expr(
-                            ExprKind::Ident(sym),
-                            name_span,
-                            SyntaxContext::ROOT,
-                        );
-                        self.ast.push_expr(
-                            ExprKind::GenericInst {
-                                base,
-                                args: type_args,
-                            },
-                            name_span.merge(end),
-                            SyntaxContext::ROOT,
-                        )
-                    }
+                    self.parse_struct_lit(None, sym, name_span, IdxRange::EMPTY)
                 } else {
                     self.ast
                         .push_expr(ExprKind::Ident(sym), name_span, SyntaxContext::ROOT)
@@ -1455,6 +1875,143 @@ impl<'a> Parser<'a> {
                     .push_expr(ExprKind::Error, span, SyntaxContext::ROOT)
             }
         }
+    }
+
+    fn parse_slice_lit(&mut self) -> ExprId {
+        let start = self.bump_span(); // `[`
+        self.bump_span(); // `]`
+        let elem_ty = self.parse_type();
+        let lbrace = self.current_span();
+        if !self.expect(TokenKind::LBrace, "expected `{` to start slice literal") {
+            return self
+                .ast
+                .push_expr(ExprKind::Error, start.merge(lbrace), SyntaxContext::ROOT);
+        }
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let mut elems = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            self.skip_semis();
+            if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                break;
+            }
+            elems.push(self.parse_expr(0));
+            if !self.eat(TokenKind::Comma) {
+                self.skip_semis();
+                break;
+            }
+        }
+        self.allow_struct_lit = prev;
+        let end = if self.at(TokenKind::RBrace) {
+            self.bump_span()
+        } else {
+            let eof = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("unclosed slice literal")
+                    .with_code("E0107")
+                    .with_label(eof, "expected `}` to close slice literal")
+                    .with_secondary_label(lbrace, "slice literal opened here"),
+            );
+            eof
+        };
+        let range = self.ast.push_expr_list(&elems);
+        self.ast.push_expr(
+            ExprKind::SliceLit {
+                elem_ty,
+                elems: range,
+            },
+            start.merge(end),
+            SyntaxContext::ROOT,
+        )
+    }
+
+    fn parse_map_lit(&mut self) -> ExprId {
+        let start = self.bump_span(); // `map`
+        self.expect(TokenKind::LBracket, "expected `[` after `map`");
+        let key_ty = self.parse_type();
+        self.expect(TokenKind::RBracket, "expected `]` after map key type");
+        let val_ty = self.parse_type();
+        let lbrace = self.current_span();
+        if !self.expect(TokenKind::LBrace, "expected `{` to start map literal") {
+            return self
+                .ast
+                .push_expr(ExprKind::Error, start.merge(lbrace), SyntaxContext::ROOT);
+        }
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let mut entries = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            self.skip_semis();
+            if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                break;
+            }
+            let key = self.parse_expr(0);
+            let kspan = self.ast.expr_span(key);
+            self.expect(TokenKind::Colon, "expected `:` after map key");
+            let value = self.parse_expr(0);
+            let vspan = self.ast.expr_span(value);
+            entries.push(
+                self.ast
+                    .push_map_entry(key, value, kspan.merge(vspan), SyntaxContext::ROOT),
+            );
+            if !self.eat(TokenKind::Comma) {
+                self.skip_semis();
+                break;
+            }
+        }
+        self.allow_struct_lit = prev;
+        let end = if self.at(TokenKind::RBrace) {
+            self.bump_span()
+        } else {
+            let eof = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("unclosed map literal")
+                    .with_code("E0107")
+                    .with_label(eof, "expected `}` to close map literal")
+                    .with_secondary_label(lbrace, "map literal opened here"),
+            );
+            eof
+        };
+        let range = self.ast.push_map_entry_list(&entries);
+        self.ast.push_expr(
+            ExprKind::MapLit {
+                key_ty,
+                val_ty,
+                entries: range,
+            },
+            start.merge(end),
+            SyntaxContext::ROOT,
+        )
+    }
+
+    fn parse_make_expr(&mut self) -> ExprId {
+        let start = self.bump_span(); // `make`
+        self.bump_span(); // `(`
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let ty = self.parse_type();
+        let cap = if self.eat(TokenKind::Comma) {
+            Some(self.parse_expr(0))
+        } else {
+            None
+        };
+        self.allow_struct_lit = prev;
+        let end = if self.at(TokenKind::RParen) {
+            self.bump_span()
+        } else {
+            let span = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("expected `)` after `make` arguments")
+                    .with_code("E0109")
+                    .with_label(span, "expected `)`"),
+            );
+            span
+        };
+        self.ast.push_expr(
+            ExprKind::Make { ty, cap },
+            start.merge(end),
+            SyntaxContext::ROOT,
+        )
     }
 
     fn parse_unary(&mut self, op: UnaryOp) -> ExprId {
@@ -1515,6 +2072,7 @@ impl<'a> Parser<'a> {
 
     fn parse_struct_lit(
         &mut self,
+        pkg: Option<(Symbol, Span)>,
         name: Symbol,
         name_span: Span,
         type_args: IdxRange<TypeId>,
@@ -1582,15 +2140,17 @@ impl<'a> Parser<'a> {
             eof
         };
 
+        let start = pkg.map(|(_, s)| s).unwrap_or(name_span);
         let range = self.ast.push_field_init_list(&inits);
         self.ast.push_expr(
             ExprKind::StructLit {
+                pkg,
                 name,
                 name_span,
                 type_args,
                 fields: range,
             },
-            name_span.merge(end),
+            start.merge(end),
             SyntaxContext::ROOT,
         )
     }
@@ -1602,6 +2162,17 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::Ident(sym) => {
                 let member_span = self.bump_span();
+                if self.allow_struct_lit
+                    && self.at(TokenKind::LBrace)
+                    && let ExprKind::Ident(pkg_sym) = self.ast.expr_kind(base)
+                {
+                    return self.parse_struct_lit(
+                        Some((pkg_sym, base_span)),
+                        sym,
+                        member_span,
+                        IdxRange::EMPTY,
+                    );
+                }
                 if self.at(TokenKind::LParen) {
                     let (args, rparen) = self.parse_arg_list();
                     self.ast.push_expr(
@@ -1802,6 +2373,37 @@ impl<'a> Parser<'a> {
         }
         span
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BracketKind {
+    Index,
+    Slice,
+    GenericInst,
+    GenericStructLit,
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "int"
+            | "uint"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "byte"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "string"
+            | "Option"
+            | "Result"
+    )
 }
 
 fn infix_binding_power(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
