@@ -1,7 +1,7 @@
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
-use mink_span::Interner;
+use mink_span::{Interner, Span};
 
-use crate::ty::{StructDef, StructId, TyId, TyKind, TypeArena};
+use crate::ty::{EnumDef, EnumId, OwnerType, StructDef, StructId, TyId, TyKind, TypeArena};
 
 /// Concrete memory layout and GC pointer bitmap for a Mink type.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -14,6 +14,18 @@ pub struct TypeLayout {
     pub ptr_bitmap: u64,
 }
 
+/// Memory layout for a tagged union (`enum`, `Option[T]`, `Result[T, E]`).
+/// Tag (`u32`) is stored at byte offset `0`; variant payloads begin at `payload_offset`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnumLayout {
+    pub size: u32,
+    pub align: u32,
+    pub payload_offset: u32,
+    /// Absolute byte offsets (from enum base) for each variant's payload fields.
+    pub variant_field_offsets: Vec<Vec<u32>>,
+    pub ptr_bitmap: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VisitState {
     Unvisited,
@@ -21,109 +33,257 @@ enum VisitState {
     Done,
 }
 
-/// Verifies that no struct contains itself directly by value (infinite size).
-pub fn check_struct_cycles(
+/// Verifies that no struct or enum contains itself directly by value (infinite size).
+pub fn check_type_cycles(
     types: &TypeArena,
     structs: &[StructDef],
+    enums: &[EnumDef],
     interner: &Interner,
     diagnostics: &mut DiagnosticBag,
 ) {
-    let mut state = vec![VisitState::Unvisited; structs.len()];
+    let mut struct_state = vec![VisitState::Unvisited; structs.len()];
+    let mut enum_state = vec![VisitState::Unvisited; enums.len()];
+
     for idx in 0..structs.len() {
-        if state[idx] == VisitState::Unvisited {
-            let mut stack = Vec::new();
-            visit_struct(
-                StructId(idx as u32),
+        if struct_state[idx] == VisitState::Unvisited {
+            visit_owner(
+                OwnerType::Struct(StructId(idx as u32)),
                 types,
                 structs,
+                enums,
                 interner,
-                &mut state,
-                &mut stack,
+                &mut struct_state,
+                &mut enum_state,
+                diagnostics,
+            );
+        }
+    }
+    for idx in 0..enums.len() {
+        if enum_state[idx] == VisitState::Unvisited {
+            visit_owner(
+                OwnerType::Enum(EnumId(idx as u32)),
+                types,
+                structs,
+                enums,
+                interner,
+                &mut struct_state,
+                &mut enum_state,
                 diagnostics,
             );
         }
     }
 }
 
-fn visit_struct(
-    sid: StructId,
+#[allow(clippy::too_many_arguments)]
+fn visit_owner(
+    owner: OwnerType,
     types: &TypeArena,
     structs: &[StructDef],
+    enums: &[EnumDef],
     interner: &Interner,
-    state: &mut [VisitState],
-    stack: &mut Vec<StructId>,
+    struct_state: &mut [VisitState],
+    enum_state: &mut [VisitState],
     diagnostics: &mut DiagnosticBag,
 ) {
-    state[sid.index()] = VisitState::Visiting;
-    stack.push(sid);
-
-    let def = &structs[sid.index()];
-    for field in &def.fields {
-        visit_value_ty(
-            field.ty,
-            def,
-            field.name_span,
-            types,
-            structs,
-            interner,
-            state,
-            stack,
-            diagnostics,
-        );
+    match owner {
+        OwnerType::Struct(sid) => {
+            struct_state[sid.index()] = VisitState::Visiting;
+            let def = &structs[sid.index()];
+            for field in &def.fields {
+                visit_value_ty(
+                    field.ty,
+                    owner,
+                    field.name_span,
+                    types,
+                    structs,
+                    enums,
+                    interner,
+                    struct_state,
+                    enum_state,
+                    diagnostics,
+                );
+            }
+            struct_state[sid.index()] = VisitState::Done;
+        }
+        OwnerType::Enum(eid) => {
+            enum_state[eid.index()] = VisitState::Visiting;
+            let def = &enums[eid.index()];
+            for variant in &def.variants {
+                for &fty in &variant.fields {
+                    visit_value_ty(
+                        fty,
+                        owner,
+                        variant.name_span,
+                        types,
+                        structs,
+                        enums,
+                        interner,
+                        struct_state,
+                        enum_state,
+                        diagnostics,
+                    );
+                }
+            }
+            enum_state[eid.index()] = VisitState::Done;
+        }
     }
-
-    stack.pop();
-    state[sid.index()] = VisitState::Done;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn visit_value_ty(
     ty: TyId,
-    owner: &StructDef,
-    field_span: mink_span::Span,
+    owner: OwnerType,
+    member_span: Span,
     types: &TypeArena,
     structs: &[StructDef],
+    enums: &[EnumDef],
     interner: &Interner,
-    state: &mut [VisitState],
-    stack: &mut Vec<StructId>,
+    struct_state: &mut [VisitState],
+    enum_state: &mut [VisitState],
     diagnostics: &mut DiagnosticBag,
 ) {
     match types.kind(ty) {
-        TyKind::Struct(target) => match state[target.index()] {
+        TyKind::Struct(target) => match struct_state[target.index()] {
             VisitState::Visiting => {
-                let name = interner.resolve(owner.name);
-                diagnostics.push(
-                    Diagnostic::error(format!("recursive struct `{name}` has infinite size"))
-                        .with_code("E0220")
-                        .with_label(field_span, "recursive field without indirection")
-                        .with_help(format!(
-                            "use a pointer `*{}` to break the cycle",
-                            interner.resolve(structs[target.index()].name)
-                        )),
+                report_cycle(
+                    owner,
+                    interner.resolve(structs[target.index()].name),
+                    member_span,
+                    structs,
+                    enums,
+                    interner,
+                    diagnostics,
                 );
             }
             VisitState::Unvisited => {
-                visit_struct(*target, types, structs, interner, state, stack, diagnostics);
+                visit_owner(
+                    OwnerType::Struct(*target),
+                    types,
+                    structs,
+                    enums,
+                    interner,
+                    struct_state,
+                    enum_state,
+                    diagnostics,
+                );
             }
             VisitState::Done => {}
         },
+        TyKind::Enum(target) => match enum_state[target.index()] {
+            VisitState::Visiting => {
+                report_cycle(
+                    owner,
+                    interner.resolve(enums[target.index()].name),
+                    member_span,
+                    structs,
+                    enums,
+                    interner,
+                    diagnostics,
+                );
+            }
+            VisitState::Unvisited => {
+                visit_owner(
+                    OwnerType::Enum(*target),
+                    types,
+                    structs,
+                    enums,
+                    interner,
+                    struct_state,
+                    enum_state,
+                    diagnostics,
+                );
+            }
+            VisitState::Done => {}
+        },
+        TyKind::Option(inner) => {
+            visit_value_ty(
+                *inner,
+                owner,
+                member_span,
+                types,
+                structs,
+                enums,
+                interner,
+                struct_state,
+                enum_state,
+                diagnostics,
+            );
+        }
+        TyKind::Result(ok, err) => {
+            visit_value_ty(
+                *ok,
+                owner,
+                member_span,
+                types,
+                structs,
+                enums,
+                interner,
+                struct_state,
+                enum_state,
+                diagnostics,
+            );
+            visit_value_ty(
+                *err,
+                owner,
+                member_span,
+                types,
+                structs,
+                enums,
+                interner,
+                struct_state,
+                enum_state,
+                diagnostics,
+            );
+        }
         TyKind::Tuple(elems) => {
             for &elem in elems {
                 visit_value_ty(
                     elem,
                     owner,
-                    field_span,
+                    member_span,
                     types,
                     structs,
+                    enums,
                     interner,
-                    state,
-                    stack,
+                    struct_state,
+                    enum_state,
                     diagnostics,
                 );
             }
         }
         // Pointers break value cycles cleanly.
         _ => {}
+    }
+}
+
+fn report_cycle(
+    owner: OwnerType,
+    target_name: &str,
+    member_span: Span,
+    structs: &[StructDef],
+    enums: &[EnumDef],
+    interner: &Interner,
+    diagnostics: &mut DiagnosticBag,
+) {
+    match owner {
+        OwnerType::Struct(sid) => {
+            let name = interner.resolve(structs[sid.index()].name);
+            diagnostics.push(
+                Diagnostic::error(format!("recursive struct `{name}` has infinite size"))
+                    .with_code("E0220")
+                    .with_label(member_span, "recursive field without indirection")
+                    .with_help(format!("use a pointer `*{target_name}` to break the cycle")),
+            );
+        }
+        OwnerType::Enum(eid) => {
+            let name = interner.resolve(enums[eid.index()].name);
+            diagnostics.push(
+                Diagnostic::error(format!("recursive enum `{name}` has infinite size"))
+                    .with_code("E0240")
+                    .with_label(member_span, "recursive variant without indirection")
+                    .with_help(format!("use a pointer `*{target_name}` to break the cycle")),
+            );
+        }
     }
 }
 
@@ -137,9 +297,14 @@ const fn align_up(offset: u32, align: u32) -> u32 {
 }
 
 /// Computes the deterministic C/Go-aligned [`TypeLayout`] for any resolved `ty`.
-pub fn layout_of(ty: TyId, types: &TypeArena, structs: &[StructDef]) -> TypeLayout {
+pub fn layout_of(
+    ty: TyId,
+    types: &TypeArena,
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> TypeLayout {
     match types.kind(ty) {
-        TyKind::Unit | TyKind::Error => TypeLayout {
+        TyKind::Unit | TyKind::Error | TyKind::TypeVar(_) => TypeLayout {
             size: 0,
             align: 1,
             field_offsets: Vec::new(),
@@ -179,20 +344,89 @@ pub fn layout_of(ty: TyId, types: &TypeArena, structs: &[StructDef]) -> TypeLayo
         },
         TyKind::Struct(sid) => {
             let fields: Vec<TyId> = structs[sid.index()].fields.iter().map(|f| f.ty).collect();
-            layout_aggregate(&fields, types, structs)
+            layout_aggregate(&fields, types, structs, enums)
         }
-        TyKind::Tuple(elems) => layout_aggregate(elems, types, structs),
+        TyKind::Tuple(elems) => layout_aggregate(elems, types, structs, enums),
+        TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) => {
+            let el = enum_layout_of(ty, types, structs, enums);
+            TypeLayout {
+                size: el.size,
+                align: el.align,
+                field_offsets: Vec::new(),
+                ptr_bitmap: el.ptr_bitmap,
+            }
+        }
     }
 }
 
-fn layout_aggregate(fields: &[TyId], types: &TypeArena, structs: &[StructDef]) -> TypeLayout {
+/// Computes the tagged-union [`EnumLayout`] for `Enum`, `Option[T]`, or `Result[T, E]`.
+pub fn enum_layout_of(
+    ty: TyId,
+    types: &TypeArena,
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> EnumLayout {
+    let variants = types.variant_payloads(ty, enums).unwrap_or_default();
+    let variant_layouts: Vec<TypeLayout> = variants
+        .iter()
+        .map(|fields| layout_aggregate(fields, types, structs, enums))
+        .collect();
+
+    let max_payload_align = variant_layouts.iter().map(|l| l.align).max().unwrap_or(1);
+    let max_payload_size = variant_layouts.iter().map(|l| l.size).max().unwrap_or(0);
+
+    // Discriminant tag (`u32`) at offset 0.
+    let total_align = max_payload_align.max(4);
+    let payload_offset = if max_payload_size == 0 {
+        4
+    } else {
+        align_up(4, max_payload_align)
+    };
+    let size = if max_payload_size == 0 {
+        4
+    } else {
+        align_up(payload_offset + max_payload_size, total_align)
+    };
+
+    let mut variant_field_offsets = Vec::with_capacity(variant_layouts.len());
+    let mut ptr_bitmap = 0u64;
+    for vl in &variant_layouts {
+        let abs_offsets: Vec<u32> = vl
+            .field_offsets
+            .iter()
+            .map(|&off| payload_offset + off)
+            .collect();
+        variant_field_offsets.push(abs_offsets);
+        if vl.ptr_bitmap != 0 {
+            let word_shift = payload_offset / 8;
+            if word_shift < 64 {
+                ptr_bitmap |= vl.ptr_bitmap.wrapping_shl(word_shift);
+            }
+        }
+    }
+
+    EnumLayout {
+        size,
+        align: total_align,
+        payload_offset,
+        variant_field_offsets,
+        ptr_bitmap,
+    }
+}
+
+fn layout_aggregate(
+    fields: &[TyId],
+    types: &TypeArena,
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> TypeLayout {
     let mut offset = 0u32;
     let mut max_align = 1u32;
     let mut field_offsets = Vec::with_capacity(fields.len());
     let mut ptr_bitmap = 0u64;
 
     for &fty in fields {
-        let fl = layout_of(fty, types, structs);
+        let fl = layout_of(fty, types, structs, enums);
         offset = align_up(offset, fl.align);
         field_offsets.push(offset);
         if fl.ptr_bitmap != 0 {

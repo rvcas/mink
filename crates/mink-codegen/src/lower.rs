@@ -31,7 +31,12 @@ pub fn clif_scalar_type(ty: TyId, types_arena: &TypeArena) -> Option<Type> {
         TyKind::F32 => Some(types::F32),
         TyKind::F64 => Some(types::F64),
         // Aggregates are passed/returned by pointer (sret / caller-copied temp).
-        TyKind::Struct(_) | TyKind::Tuple(_) => None,
+        TyKind::Struct(_)
+        | TyKind::Tuple(_)
+        | TyKind::Enum(_)
+        | TyKind::Option(_)
+        | TyKind::Result(_, _)
+        | TyKind::TypeVar(_) => None,
     }
 }
 
@@ -404,6 +409,16 @@ fn place_ty(place: &Place, func: &MirFunction, pkg: &MirPackage) -> TyId {
                     _ => TyId::ERROR,
                 };
             }
+            Projection::VariantField {
+                variant_idx,
+                field_idx,
+            } => {
+                ty = pkg
+                    .types
+                    .variant_payloads(ty, &pkg.enums)
+                    .and_then(|v| v.get(variant_idx as usize)?.get(field_idx as usize).copied())
+                    .unwrap_or(TyId::ERROR);
+            }
         }
     }
     ty
@@ -498,6 +513,21 @@ fn lower_place_addr(
                     _ => TyId::ERROR,
                 };
             }
+            Projection::VariantField {
+                variant_idx,
+                field_idx,
+            } => {
+                let el = pkg.enum_layout_of(ty);
+                let offset = el.variant_field_offsets[variant_idx as usize][field_idx as usize];
+                if offset != 0 {
+                    addr = builder.ins().iadd_imm_s(addr, offset as i64);
+                }
+                ty = pkg
+                    .types
+                    .variant_payloads(ty, &pkg.enums)
+                    .and_then(|v| v.get(variant_idx as usize)?.get(field_idx as usize).copied())
+                    .unwrap_or(TyId::ERROR);
+            }
         }
     }
 
@@ -554,6 +584,49 @@ fn lower_assign(
     builder: &mut FunctionBuilder<'_>,
 ) {
     let dst_ty = place_ty(dst, func, pkg);
+
+    if let Rvalue::EnumInit {
+        variant_idx,
+        fields,
+    } = rvalue
+    {
+        let dst_addr = lower_place_addr(dst, func, pkg, backings, builder);
+        let el = pkg.enum_layout_of(dst_ty);
+        let tag_val = builder.ins().iconst(types::I32, i64::from(*variant_idx));
+        let flags = default_mem_flags(builder);
+        builder.ins().store(flags, tag_val, dst_addr, 0);
+
+        let field_tys = pkg
+            .types
+            .variant_payloads(dst_ty, &pkg.enums)
+            .and_then(|mut v| {
+                if (*variant_idx as usize) < v.len() {
+                    Some(v.swap_remove(*variant_idx as usize))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let offsets = &el.variant_field_offsets[*variant_idx as usize];
+        for (i, op) in fields.iter().enumerate() {
+            let off = offsets[i];
+            let field_addr = if off == 0 {
+                dst_addr
+            } else {
+                builder.ins().iadd_imm_s(dst_addr, off as i64)
+            };
+            let fty = field_tys[i];
+            if pkg.types.is_aggregate(fty) {
+                let fl = pkg.layout_of(fty);
+                let src_addr = lower_aggregate_operand(op, func, pkg, backings, builder);
+                copy_memory(builder, field_addr, src_addr, fl.size, fl.align);
+            } else if let Some(val) = lower_scalar_operand(op, func, pkg, backings, builder) {
+                let flags = default_mem_flags(builder);
+                builder.ins().store(flags, val, field_addr, 0);
+            }
+        }
+        return;
+    }
 
     if let Rvalue::Aggregate(ops) = rvalue {
         let dst_addr = lower_place_addr(dst, func, pkg, backings, builder);
@@ -619,7 +692,12 @@ fn lower_scalar_rvalue(
     match rvalue {
         Rvalue::Use(op) => lower_scalar_operand(op, func, pkg, backings, builder),
         Rvalue::AddrOf(place) => Some(lower_place_addr(place, func, pkg, backings, builder)),
-        Rvalue::Aggregate(_) => None,
+        Rvalue::EnumTag(op) => {
+            let addr = lower_aggregate_operand(op, func, pkg, backings, builder);
+            let flags = default_mem_flags(builder);
+            Some(builder.ins().load(types::I32, flags, addr, 0))
+        }
+        Rvalue::Aggregate(_) | Rvalue::EnumInit { .. } => None,
         Rvalue::Unary { op, operand } => {
             let val = lower_scalar_operand(operand, func, pkg, backings, builder)?;
             match op {

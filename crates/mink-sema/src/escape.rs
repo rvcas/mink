@@ -5,9 +5,9 @@
 //! - [`Storage::Stack`] — aggregate or address-taken local that does not escape its frame
 //! - [`Storage::Heap`] — local whose address may outlive the frame (allocated via `mink_rt_alloc`)
 
-use mink_ast::{Ast, ExprId, ExprKind, StmtId, StmtKind, UnaryOp};
+use mink_ast::{Ast, ExprId, ExprKind, PatternId, StmtId, StmtKind, UnaryOp};
 
-use crate::{FuncSig, LocalId, LocalInfo, ReceiverMode, Resolution, TypedPackage};
+use crate::{FuncSig, LocalId, LocalInfo, ReceiverMode, Resolution, ResolvedPattern, TypedPackage};
 
 /// Storage class assigned to a local variable by escape analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,6 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
         .map(|f| vec![false; f.total_param_count()])
         .collect();
 
-    // Fixpoint over function parameter escape summaries.
     loop {
         let mut changed = false;
         for f_idx in 0..fn_count {
@@ -47,18 +46,12 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
         }
     }
 
-    // Final pass: assign Storage::Register / Stack / Heap to each local.
     for f_idx in 0..fn_count {
         let sig = &typed.functions[f_idx];
         let analysis = analyze_fn(ast, typed, sig, &typed.func_locals[f_idx], &param_escapes);
-        let p_count = sig.total_param_count();
         for (l_idx, local) in typed.func_locals[f_idx].iter_mut().enumerate() {
             let is_agg = typed.types.is_aggregate(local.ty);
             if analysis.addr_taken[l_idx] && analysis.escaped[l_idx] {
-                // Parameters passed by pointer (`*T`) don't re-allocate their pointee;
-                // only address-taken locals (including value params whose own address escapes)
-                // move to the GC heap.
-                let _ = p_count;
                 local.storage = Storage::Heap;
             } else if is_agg || analysis.addr_taken[l_idx] {
                 local.storage = Storage::Stack;
@@ -83,7 +76,6 @@ fn analyze_fn(
 ) -> FnEscapeResult {
     let n = locals.len();
     let mut addr_taken = vec![false; n];
-    // `points_to[dst]` lists locals whose address (or pointer copied from) may flow into `dst`.
     let mut points_to: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut escaped = vec![false; n];
 
@@ -97,7 +89,6 @@ fn analyze_fn(
     };
     ctx.walk_stmt(sig.body);
 
-    // Transitive closure: if `dst` escapes and `src` flows into `dst`, then `src` escapes.
     let mut worklist: Vec<usize> = (0..n).filter(|&i| escaped[i]).collect();
     while let Some(u) = worklist.pop() {
         for &src in &points_to[u] {
@@ -142,8 +133,6 @@ impl<'a> FnEscapeCtx<'a> {
                 if let Some(dst_local) = self.direct_local(target) {
                     self.points_to[dst_local.index()].extend(srcs);
                 } else {
-                    // Writing through a pointer or into a field/tuple slot:
-                    // if target derefs a pointer, conservatively mark stored pointers as escaping.
                     let _ = self.walk_expr(target);
                     if self.place_involves_deref(target) {
                         for s in srcs {
@@ -154,7 +143,7 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                 }
             }
-            StmtKind::Expr(expr) => {
+            StmtKind::Expr(expr) | StmtKind::Defer { expr } => {
                 let _ = self.walk_expr(expr);
             }
             StmtKind::If {
@@ -166,6 +155,15 @@ impl<'a> FnEscapeCtx<'a> {
                 self.walk_stmt(then_block);
                 if let Some(eb) = else_branch {
                     self.walk_stmt(eb);
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let srcs = self.walk_expr(scrutinee);
+                for &aid in self.ast.match_arm_slice(arms) {
+                    let pat = self.ast.match_arms.pattern()[aid.index()];
+                    self.bind_pattern_sources(pat, &srcs);
+                    let body = self.ast.match_arms.body()[aid.index()];
+                    self.walk_stmt(body);
                 }
             }
             StmtKind::For { cond, body } => {
@@ -186,8 +184,23 @@ impl<'a> FnEscapeCtx<'a> {
         }
     }
 
-    /// Walks an expression and returns the list of locals whose pointer/address
-    /// may be contained in the expression's value.
+    fn bind_pattern_sources(&mut self, pat_id: PatternId, srcs: &[usize]) {
+        let Some(res) = self.typed.pattern_resolutions[pat_id.index()].as_ref() else {
+            return;
+        };
+        match res {
+            ResolvedPattern::Binding(lid) => {
+                self.points_to[lid.index()].extend_from_slice(srcs);
+            }
+            ResolvedPattern::Variant { sub_patterns, .. } => {
+                for &sub in sub_patterns {
+                    self.bind_pattern_sources(sub, srcs);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn walk_expr(&mut self, id: ExprId) -> Vec<usize> {
         let ty = self.typed.expr_types[id.index()];
         let can_hold_ptr = self.ty_can_hold_ptr(ty);
@@ -213,6 +226,17 @@ impl<'a> FnEscapeCtx<'a> {
                 srcs
             }
             ExprKind::Unary { operand, .. } => self.walk_expr(operand),
+            ExprKind::Try(inner) => {
+                // On Err(e), `e` returns directly from the enclosing function, so any
+                // pointer contained in `inner` can escape via `?`.
+                let srcs = self.walk_expr(inner);
+                if self.typed.expr_try[id.index()].is_some_and(|t| !t.is_option) {
+                    for &s in &srcs {
+                        self.escaped[s] = true;
+                    }
+                }
+                srcs
+            }
             ExprKind::Binary { lhs, rhs, .. } => {
                 let _ = self.walk_expr(lhs);
                 let _ = self.walk_expr(rhs);
@@ -237,81 +261,99 @@ impl<'a> FnEscapeCtx<'a> {
                 out
             }
             ExprKind::Call { args, .. } => {
-                let callee_id = match self.typed.expr_resolutions[id.index()] {
-                    Some(Resolution::Func(fid)) => Some(fid),
-                    _ => None,
-                };
-                for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
-                    let srcs = self.walk_expr(arg);
-                    let escapes = callee_id
-                        .and_then(|fid| self.param_escapes[fid.index()].get(i).copied())
-                        .unwrap_or(true);
-                    if escapes {
-                        for s in srcs {
-                            self.escaped[s] = true;
+                // Enum/Option/Result constructors (Some/Ok/Err) embed their arg pointers
+                // into the returned tagged union value rather than calling a function.
+                if self.typed.expr_enum_inits[id.index()].is_some() {
+                    let mut out = Vec::new();
+                    for &arg in self.ast.expr_slice(args) {
+                        out.extend(self.walk_expr(arg));
+                    }
+                    out
+                } else {
+                    let callee_id = match self.typed.expr_resolutions[id.index()] {
+                        Some(Resolution::Func(fid)) => Some(fid),
+                        _ => None,
+                    };
+                    for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
+                        let srcs = self.walk_expr(arg);
+                        let escapes = callee_id
+                            .and_then(|fid| self.param_escapes[fid.index()].get(i).copied())
+                            .unwrap_or(true);
+                        if escapes {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
                         }
                     }
+                    Vec::new()
                 }
-                Vec::new()
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                let info = self.typed.expr_method_calls[id.index()];
-                let (callee_id, param_offset) = match info {
-                    Some(mc) => {
-                        let offset = match mc.receiver_mode {
-                            ReceiverMode::Static => 0,
-                            ReceiverMode::PassDirect | ReceiverMode::AutoDeref => {
-                                let srcs = self.walk_expr(receiver);
-                                if self.param_escapes[mc.func_id.index()]
-                                    .first()
-                                    .copied()
-                                    .unwrap_or(true)
-                                {
-                                    for s in srcs {
-                                        self.escaped[s] = true;
-                                    }
-                                }
-                                1
-                            }
-                            ReceiverMode::AutoAddrOf => {
-                                let mut srcs = self.walk_expr(receiver);
-                                if let Some(root) = self.root_local(receiver) {
-                                    self.addr_taken[root.index()] = true;
-                                    srcs.push(root.index());
-                                }
-                                if self.param_escapes[mc.func_id.index()]
-                                    .first()
-                                    .copied()
-                                    .unwrap_or(true)
-                                {
-                                    for s in srcs {
-                                        self.escaped[s] = true;
-                                    }
-                                }
-                                1
-                            }
-                        };
-                        (Some(mc.func_id), offset)
+                if self.typed.expr_enum_inits[id.index()].is_some() {
+                    let mut out = Vec::new();
+                    for &arg in self.ast.expr_slice(args) {
+                        out.extend(self.walk_expr(arg));
                     }
-                    None => (None, 0),
-                };
+                    out
+                } else {
+                    let info = self.typed.expr_method_calls[id.index()];
+                    let (callee_id, param_offset) = match info {
+                        Some(mc) => {
+                            let offset = match mc.receiver_mode {
+                                ReceiverMode::Static => 0,
+                                ReceiverMode::PassDirect | ReceiverMode::AutoDeref => {
+                                    let srcs = self.walk_expr(receiver);
+                                    if self.param_escapes[mc.func_id.index()]
+                                        .first()
+                                        .copied()
+                                        .unwrap_or(true)
+                                    {
+                                        for s in srcs {
+                                            self.escaped[s] = true;
+                                        }
+                                    }
+                                    1
+                                }
+                                ReceiverMode::AutoAddrOf => {
+                                    let mut srcs = self.walk_expr(receiver);
+                                    if let Some(root) = self.root_local(receiver) {
+                                        self.addr_taken[root.index()] = true;
+                                        srcs.push(root.index());
+                                    }
+                                    if self.param_escapes[mc.func_id.index()]
+                                        .first()
+                                        .copied()
+                                        .unwrap_or(true)
+                                    {
+                                        for s in srcs {
+                                            self.escaped[s] = true;
+                                        }
+                                    }
+                                    1
+                                }
+                            };
+                            (Some(mc.func_id), offset)
+                        }
+                        None => (None, 0),
+                    };
 
-                for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
-                    let srcs = self.walk_expr(arg);
-                    let escapes = callee_id
-                        .and_then(|fid| {
-                            self.param_escapes[fid.index()]
-                                .get(i + param_offset)
-                                .copied()
-                        })
-                        .unwrap_or(true);
-                    if escapes {
-                        for s in srcs {
-                            self.escaped[s] = true;
+                    for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
+                        let srcs = self.walk_expr(arg);
+                        let escapes = callee_id
+                            .and_then(|fid| {
+                                self.param_escapes[fid.index()]
+                                    .get(i + param_offset)
+                                    .copied()
+                            })
+                            .unwrap_or(true);
+                        if escapes {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
                         }
                     }
+                    Vec::new()
                 }
-                Vec::new()
             }
         };
 
@@ -325,6 +367,14 @@ impl<'a> FnEscapeCtx<'a> {
                 .fields
                 .iter()
                 .any(|f| self.ty_can_hold_ptr(f.ty)),
+            crate::TyKind::Enum(eid) => self.typed.enums[eid.index()]
+                .variants
+                .iter()
+                .any(|v| v.fields.iter().any(|&f| self.ty_can_hold_ptr(f))),
+            crate::TyKind::Option(inner) => self.ty_can_hold_ptr(*inner),
+            crate::TyKind::Result(ok, err) => {
+                self.ty_can_hold_ptr(*ok) || self.ty_can_hold_ptr(*err)
+            }
             crate::TyKind::Tuple(elems) => elems.iter().any(|&e| self.ty_can_hold_ptr(e)),
             _ => false,
         }
@@ -332,11 +382,12 @@ impl<'a> FnEscapeCtx<'a> {
 
     fn direct_local(&self, id: ExprId) -> Option<LocalId> {
         match self.ast.expr_kind(id) {
-            ExprKind::Ident(_) | ExprKind::SelfValue => match self.typed.expr_resolutions[id.index()]
-            {
-                Some(Resolution::Local(lid)) => Some(lid),
-                _ => None,
-            },
+            ExprKind::Ident(_) | ExprKind::SelfValue => {
+                match self.typed.expr_resolutions[id.index()] {
+                    Some(Resolution::Local(lid)) => Some(lid),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

@@ -1,25 +1,30 @@
 pub mod escape;
+pub mod exhaust;
 pub mod layout;
 pub mod ty;
 
 use std::collections::{HashMap, HashSet};
 
 use mink_ast::{
-    Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, ReceiverKind, StmtId, StmtKind,
-    TypeId, TypeKind, UnaryOp,
+    Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, PatternId, PatternKind,
+    ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, UnaryOp,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_span::{Interner, Span, Symbol};
 
 pub use escape::Storage;
-pub use layout::{TypeLayout, layout_of};
-pub use ty::{FieldDef, FuncId, LocalId, StructDef, StructId, TyId, TyKind, TypeArena};
+pub use layout::{EnumLayout, TypeLayout, enum_layout_of, layout_of};
+pub use ty::{
+    EnumDef, EnumId, FieldDef, FuncId, LocalId, OwnerType, StructDef, StructId, TyId, TyKind,
+    TypeArena, VariantDef,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
     Local(LocalId),
     Func(FuncId),
     Struct(StructId),
+    Enum(EnumId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,17 +54,37 @@ pub struct MethodCallInfo {
     pub receiver_mode: ReceiverMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnumInitInfo {
+    pub variant_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryInfo {
+    pub is_option: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedPattern {
+    Wildcard,
+    Binding(LocalId),
+    IntLit(i64),
+    BoolLit(bool),
+    Variant {
+        variant_idx: u32,
+        sub_patterns: Vec<PatternId>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct FuncSig {
     pub id: FuncId,
     pub decl: DeclId,
-    /// Full symbol name (`Add` for free functions, `Point::Scale` for methods).
     pub link_name: String,
     pub name: Symbol,
     pub name_span: Span,
-    pub owner_struct: Option<StructId>,
+    pub owner: Option<OwnerType>,
     pub receiver: ReceiverKind,
-    /// Explicit parameters AFTER `self` (if any).
     pub params: Vec<(Symbol, TyId, Span)>,
     pub return_ty: TyId,
     pub return_span: Span,
@@ -72,14 +97,14 @@ impl FuncSig {
     }
 
     pub fn receiver_ty(&self, types: &mut TypeArena) -> Option<TyId> {
-        let sid = self.owner_struct?;
+        let base = match self.owner? {
+            OwnerType::Struct(sid) => types.struct_ty(sid),
+            OwnerType::Enum(eid) => types.enum_ty(eid),
+        };
         match self.receiver {
             ReceiverKind::None => None,
-            ReceiverKind::Value(_) => Some(types.struct_ty(sid)),
-            ReceiverKind::Ptr(_) => {
-                let s = types.struct_ty(sid);
-                Some(types.ptr(s))
-            }
+            ReceiverKind::Value(_) => Some(base),
+            ReceiverKind::Ptr(_) => Some(types.ptr(base)),
         }
     }
 }
@@ -94,11 +119,12 @@ pub struct LocalInfo {
 }
 
 /// Dense Data-Oriented side-tables produced by semantic analysis and indexed
-/// directly by AST IDs (`DeclId`, `StmtId`, `ExprId`).
+/// directly by AST IDs (`DeclId`, `StmtId`, `ExprId`, `PatternId`).
 #[derive(Debug)]
 pub struct TypedPackage {
     pub types: TypeArena,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub functions: Vec<FuncSig>,
     pub decl_to_func: Vec<Option<FuncId>>,
     pub func_locals: Vec<Vec<LocalInfo>>,
@@ -107,11 +133,14 @@ pub struct TypedPackage {
     pub expr_fields: Vec<Option<FieldAccessInfo>>,
     pub expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
     pub expr_method_calls: Vec<Option<MethodCallInfo>>,
+    pub expr_enum_inits: Vec<Option<EnumInitInfo>>,
+    pub expr_try: Vec<Option<TryInfo>>,
+    pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
 }
 
-/// Runs name resolution, local HM/bidirectional type checking, struct cycle
-/// checks, and escape analysis over a parsed [`Ast`].
+/// Runs name resolution, local HM/bidirectional type checking, cycle checks,
+/// match exhaustiveness checks, and escape analysis over a parsed [`Ast`].
 pub fn check_package(
     ast: &Ast,
     interner: &Interner,
@@ -123,7 +152,8 @@ pub fn check_package(
         diagnostics,
         types: TypeArena::new(),
         structs: Vec::new(),
-        struct_by_name: HashMap::new(),
+        enums: Vec::new(),
+        type_by_name: HashMap::new(),
         methods: HashMap::new(),
         functions: Vec::new(),
         func_by_name: HashMap::new(),
@@ -134,17 +164,28 @@ pub fn check_package(
         expr_fields: vec![None; ast.exprs.len()],
         expr_tuple_indices: vec![None; ast.exprs.len()],
         expr_method_calls: vec![None; ast.exprs.len()],
+        expr_enum_inits: vec![None; ast.exprs.len()],
+        expr_try: vec![None; ast.exprs.len()],
+        pattern_resolutions: vec![None; ast.patterns.len()],
         stmt_locals: vec![None; ast.stmts.len()],
     };
-    checker.collect_structs();
+    checker.collect_types();
     checker.resolve_struct_fields();
-    layout::check_struct_cycles(&checker.types, &checker.structs, interner, checker.diagnostics);
+    checker.resolve_enum_variants();
+    layout::check_type_cycles(
+        &checker.types,
+        &checker.structs,
+        &checker.enums,
+        interner,
+        checker.diagnostics,
+    );
     checker.collect_functions_and_impls();
     checker.check_bodies();
 
     let mut pkg = TypedPackage {
         types: checker.types,
         structs: checker.structs,
+        enums: checker.enums,
         functions: checker.functions,
         decl_to_func: checker.decl_to_func,
         func_locals: checker.func_locals,
@@ -153,6 +194,9 @@ pub fn check_package(
         expr_fields: checker.expr_fields,
         expr_tuple_indices: checker.expr_tuple_indices,
         expr_method_calls: checker.expr_method_calls,
+        expr_enum_inits: checker.expr_enum_inits,
+        expr_try: checker.expr_try,
+        pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
     };
 
@@ -169,8 +213,9 @@ struct PackageChecker<'a> {
     diagnostics: &'a mut DiagnosticBag,
     types: TypeArena,
     structs: Vec<StructDef>,
-    struct_by_name: HashMap<Symbol, StructId>,
-    methods: HashMap<(StructId, Symbol), FuncId>,
+    enums: Vec<EnumDef>,
+    type_by_name: HashMap<Symbol, OwnerType>,
+    methods: HashMap<(OwnerType, Symbol), FuncId>,
     functions: Vec<FuncSig>,
     func_by_name: HashMap<Symbol, FuncId>,
     decl_to_func: Vec<Option<FuncId>>,
@@ -180,40 +225,85 @@ struct PackageChecker<'a> {
     expr_fields: Vec<Option<FieldAccessInfo>>,
     expr_tuple_indices: Vec<Option<TupleIndexInfo>>,
     expr_method_calls: Vec<Option<MethodCallInfo>>,
+    expr_enum_inits: Vec<Option<EnumInitInfo>>,
+    expr_try: Vec<Option<TryInfo>>,
+    pattern_resolutions: Vec<Option<ResolvedPattern>>,
     stmt_locals: Vec<Option<LocalId>>,
 }
 
 impl<'a> PackageChecker<'a> {
-    fn collect_structs(&mut self) {
-        for &decl_id in &self.ast.top_level {
-            let DeclKind::Struct {
-                name, name_span, ..
-            } = self.ast.decl_kind(decl_id)
-            else {
-                continue;
-            };
+    fn owner_name(&self, owner: OwnerType) -> Symbol {
+        match owner {
+            OwnerType::Struct(sid) => self.structs[sid.index()].name,
+            OwnerType::Enum(eid) => self.enums[eid.index()].name,
+        }
+    }
 
-            if let Some(&prev_id) = self.struct_by_name.get(&name) {
-                let prev = &self.structs[prev_id.index()];
-                let s = self.interner.resolve(name);
-                self.diagnostics.push(
-                    Diagnostic::error(format!("duplicate type `{s}`"))
-                        .with_code("E0221")
-                        .with_label(name_span, format!("`{s}` redefined here"))
-                        .with_secondary_label(prev.name_span, "previous definition here"),
-                );
-                continue;
+    fn owner_span(&self, owner: OwnerType) -> Span {
+        match owner {
+            OwnerType::Struct(sid) => self.structs[sid.index()].name_span,
+            OwnerType::Enum(eid) => self.enums[eid.index()].name_span,
+        }
+    }
+
+    fn collect_types(&mut self) {
+        let top_level = self.ast.top_level.clone();
+        for decl_id in top_level {
+            match self.ast.decl_kind(decl_id) {
+                DeclKind::Struct {
+                    name, name_span, ..
+                } => {
+                    if let Some(&prev) = self.type_by_name.get(&name) {
+                        let s = self.interner.resolve(name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("duplicate type `{s}`"))
+                                .with_code("E0221")
+                                .with_label(name_span, format!("`{s}` redefined here"))
+                                .with_secondary_label(
+                                    self.owner_span(prev),
+                                    "previous definition here",
+                                ),
+                        );
+                        continue;
+                    }
+                    let id = StructId(self.structs.len() as u32);
+                    self.structs.push(StructDef {
+                        id,
+                        decl: decl_id,
+                        name,
+                        name_span,
+                        fields: Vec::new(),
+                    });
+                    self.type_by_name.insert(name, OwnerType::Struct(id));
+                }
+                DeclKind::Enum {
+                    name, name_span, ..
+                } => {
+                    if let Some(&prev) = self.type_by_name.get(&name) {
+                        let s = self.interner.resolve(name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("duplicate type `{s}`"))
+                                .with_code("E0221")
+                                .with_label(name_span, format!("`{s}` redefined here"))
+                                .with_secondary_label(
+                                    self.owner_span(prev),
+                                    "previous definition here",
+                                ),
+                        );
+                        continue;
+                    }
+                    let id = EnumId(self.enums.len() as u32);
+                    self.enums.push(EnumDef {
+                        id,
+                        decl: decl_id,
+                        name,
+                        name_span,
+                        variants: Vec::new(),
+                    });
+                    self.type_by_name.insert(name, OwnerType::Enum(id));
+                }
+                _ => {}
             }
-
-            let id = StructId(self.structs.len() as u32);
-            self.structs.push(StructDef {
-                id,
-                decl: decl_id,
-                name,
-                name_span,
-                fields: Vec::new(),
-            });
-            self.struct_by_name.insert(name, id);
         }
     }
 
@@ -256,6 +346,49 @@ impl<'a> PackageChecker<'a> {
         }
     }
 
+    fn resolve_enum_variants(&mut self) {
+        let count = self.enums.len();
+        for idx in 0..count {
+            let decl_id = self.enums[idx].decl;
+            let DeclKind::Enum { variants, .. } = self.ast.decl_kind(decl_id) else {
+                continue;
+            };
+            let var_ids: Vec<_> = self.ast.variant_slice(variants).to_vec();
+            let mut seen: HashMap<Symbol, Span> = HashMap::new();
+            let mut resolved = Vec::with_capacity(var_ids.len());
+
+            for vid in var_ids {
+                let vname = self.ast.variants.name()[vid.index()];
+                let vname_span = self.ast.variants.name_span()[vid.index()];
+                let field_range = self.ast.variants.fields()[vid.index()];
+                let field_type_ids: Vec<TypeId> = self.ast.type_slice(field_range).to_vec();
+                let fields: Vec<TyId> = field_type_ids
+                    .into_iter()
+                    .map(|t| self.resolve_type(t))
+                    .collect();
+
+                if let Some(&prev_span) = seen.get(&vname) {
+                    let s = self.interner.resolve(vname);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("duplicate enum variant `{s}`"))
+                            .with_code("E0241")
+                            .with_label(vname_span, "duplicate variant")
+                            .with_secondary_label(prev_span, "first declared here"),
+                    );
+                } else {
+                    seen.insert(vname, vname_span);
+                }
+                resolved.push(VariantDef {
+                    name: vname,
+                    name_span: vname_span,
+                    fields,
+                });
+            }
+
+            self.enums[idx].variants = resolved;
+        }
+    }
+
     fn collect_functions_and_impls(&mut self) {
         let top_level = self.ast.top_level.clone();
         for decl_id in top_level {
@@ -268,7 +401,7 @@ impl<'a> PackageChecker<'a> {
                     target_span,
                     methods,
                 } => {
-                    let Some(&sid) = self.struct_by_name.get(&target_name) else {
+                    let Some(&owner) = self.type_by_name.get(&target_name) else {
                         let s = self.interner.resolve(target_name);
                         self.diagnostics.push(
                             Diagnostic::error(format!("cannot `impl` unknown type `{s}`"))
@@ -279,15 +412,15 @@ impl<'a> PackageChecker<'a> {
                     };
                     let method_ids: Vec<DeclId> = self.ast.decl_slice(methods).to_vec();
                     for mid in method_ids {
-                        self.register_func(mid, Some(sid));
+                        self.register_func(mid, Some(owner));
                     }
                 }
-                DeclKind::Struct { .. } | DeclKind::Error => {}
+                DeclKind::Struct { .. } | DeclKind::Enum { .. } | DeclKind::Error => {}
             }
         }
     }
 
-    fn register_func(&mut self, decl_id: DeclId, owner: Option<StructId>) {
+    fn register_func(&mut self, decl_id: DeclId, owner: Option<OwnerType>) {
         let DeclKind::Func {
             name,
             name_span,
@@ -300,13 +433,13 @@ impl<'a> PackageChecker<'a> {
             return;
         };
 
-        if let Some(sid) = owner {
-            if let Some(&prev_id) = self.methods.get(&(sid, name)) {
+        if let Some(ow) = owner {
+            if let Some(&prev_id) = self.methods.get(&(ow, name)) {
                 let prev = &self.functions[prev_id.index()];
                 let mname = self.interner.resolve(name);
-                let sname = self.interner.resolve(self.structs[sid.index()].name);
+                let tname = self.interner.resolve(self.owner_name(ow));
                 self.diagnostics.push(
-                    Diagnostic::error(format!("duplicate method `{mname}` on `{sname}`"))
+                    Diagnostic::error(format!("duplicate method `{mname}` on `{tname}`"))
                         .with_code("E0200")
                         .with_label(name_span, "redefined here")
                         .with_secondary_label(prev.name_span, "previous definition here"),
@@ -354,9 +487,9 @@ impl<'a> PackageChecker<'a> {
         };
 
         let link_name = match owner {
-            Some(sid) => format!(
+            Some(ow) => format!(
                 "{}__{}",
-                self.interner.resolve(self.structs[sid.index()].name),
+                self.interner.resolve(self.owner_name(ow)),
                 self.interner.resolve(name)
             ),
             None => self.interner.resolve(name).to_owned(),
@@ -369,15 +502,15 @@ impl<'a> PackageChecker<'a> {
             link_name,
             name,
             name_span,
-            owner_struct: owner,
+            owner,
             receiver,
             params: param_sigs,
             return_ty,
             return_span,
             body,
         });
-        if let Some(sid) = owner {
-            self.methods.insert((sid, name), id);
+        if let Some(ow) = owner {
+            self.methods.insert((ow, name), id);
         } else {
             self.func_by_name.insert(name, id);
         }
@@ -401,10 +534,28 @@ impl<'a> PackageChecker<'a> {
                 "u64" => TyId::U64,
                 "f32" => TyId::F32,
                 "f64" => TyId::F64,
-                other => {
-                    if let Some(&sid) = self.struct_by_name.get(&sym) {
-                        self.types.struct_ty(sid)
-                    } else {
+                "Option" => {
+                    let span = self.ast.type_span(id);
+                    self.diagnostics.push(
+                        Diagnostic::error("`Option` requires 1 type argument")
+                            .with_code("E0242")
+                            .with_label(span, "expected `Option[T]`"),
+                    );
+                    TyId::ERROR
+                }
+                "Result" => {
+                    let span = self.ast.type_span(id);
+                    self.diagnostics.push(
+                        Diagnostic::error("`Result` requires 2 type arguments")
+                            .with_code("E0242")
+                            .with_label(span, "expected `Result[T, E]`"),
+                    );
+                    TyId::ERROR
+                }
+                other => match self.type_by_name.get(&sym).copied() {
+                    Some(OwnerType::Struct(sid)) => self.types.struct_ty(sid),
+                    Some(OwnerType::Enum(eid)) => self.types.enum_ty(eid),
+                    None => {
                         let span = self.ast.type_span(id);
                         self.diagnostics.push(
                             Diagnostic::error(format!("unknown type `{other}`"))
@@ -413,8 +564,58 @@ impl<'a> PackageChecker<'a> {
                         );
                         TyId::ERROR
                     }
-                }
+                },
             },
+            TypeKind::Generic { name, args } => {
+                let arg_ids: Vec<TypeId> = self.ast.type_slice(args).to_vec();
+                let resolved_args: Vec<TyId> =
+                    arg_ids.into_iter().map(|t| self.resolve_type(t)).collect();
+                let span = self.ast.type_span(id);
+                match self.interner.resolve(name) {
+                    "Option" => {
+                        if resolved_args.len() != 1 {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`Option` expects 1 type argument, found {}",
+                                    resolved_args.len()
+                                ))
+                                .with_code("E0242")
+                                .with_label(span, "expected `Option[T]`"),
+                            );
+                            TyId::ERROR
+                        } else if resolved_args[0] == TyId::ERROR {
+                            TyId::ERROR
+                        } else {
+                            self.types.option_ty(resolved_args[0])
+                        }
+                    }
+                    "Result" => {
+                        if resolved_args.len() != 2 {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`Result` expects 2 type arguments, found {}",
+                                    resolved_args.len()
+                                ))
+                                .with_code("E0242")
+                                .with_label(span, "expected `Result[T, E]`"),
+                            );
+                            TyId::ERROR
+                        } else if resolved_args.contains(&TyId::ERROR) {
+                            TyId::ERROR
+                        } else {
+                            self.types.result_ty(resolved_args[0], resolved_args[1])
+                        }
+                    }
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("unknown generic type `{other}`"))
+                                .with_code("E0202")
+                                .with_label(span, "not a known generic type"),
+                        );
+                        TyId::ERROR
+                    }
+                }
+            }
             TypeKind::Ptr(inner) => {
                 let inner_ty = self.resolve_type(inner);
                 if inner_ty == TyId::ERROR {
@@ -447,6 +648,8 @@ impl<'a> PackageChecker<'a> {
                 self_local: None,
                 locals: Vec::new(),
                 int_vars: Vec::new(),
+                type_vars: Vec::new(),
+                type_var_spans: Vec::new(),
                 loop_depth: 0,
                 touched_exprs: Vec::new(),
             };
@@ -455,7 +658,8 @@ impl<'a> PackageChecker<'a> {
     }
 
     fn ty_name(&self, id: TyId) -> String {
-        self.types.display(id, &self.structs, self.interner)
+        self.types
+            .display(id, &self.structs, &self.enums, self.interner)
     }
 }
 
@@ -466,6 +670,8 @@ struct FnChecker<'a, 'b> {
     self_local: Option<LocalId>,
     locals: Vec<LocalInfo>,
     int_vars: Vec<Option<TyId>>,
+    type_vars: Vec<Option<TyId>>,
+    type_var_spans: Vec<Span>,
     loop_depth: u32,
     touched_exprs: Vec<ExprId>,
 }
@@ -477,7 +683,6 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 ReceiverKind::Value(s) | ReceiverKind::Ptr(s) => s,
                 ReceiverKind::None => self.func.name_span,
             };
-            // `self` is LocalId(0) for methods with a receiver.
             let lid = self.define_local(self.func.name, recv_ty, recv_span);
             self.self_local = Some(lid);
         }
@@ -506,10 +711,23 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             );
         }
 
-        // Finalize unconstrained integer literal vars to `int`.
+        // Default unconstrained integer literal vars to `int`.
         for i in 0..self.int_vars.len() {
             if self.int_vars[i].is_none() {
                 self.int_vars[i] = Some(TyId::INT);
+            }
+        }
+        // Check for unresolved general type variables (e.g. `x := None` with no type context).
+        for i in 0..self.type_vars.len() {
+            if self.type_vars[i].is_none() {
+                let span = self.type_var_spans[i];
+                self.pkg.diagnostics.push(
+                    Diagnostic::error("cannot infer type")
+                        .with_code("E0245")
+                        .with_label(span, "type cannot be determined without more context")
+                        .with_help("use this value in a typed return, parameter, or annotated context"),
+                );
+                self.type_vars[i] = Some(TyId::ERROR);
             }
         }
         for i in 0..self.locals.len() {
@@ -552,9 +770,20 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         self.pkg.types.int_var(id)
     }
 
+    fn fresh_type_var(&mut self, span: Span) -> TyId {
+        let id = self.type_vars.len() as u32;
+        self.type_vars.push(None);
+        self.type_var_spans.push(span);
+        self.pkg.types.type_var(id)
+    }
+
     fn resolve_ty(&mut self, ty: TyId) -> TyId {
         match self.pkg.types.kind(ty).clone() {
             TyKind::IntVar(v) => match self.int_vars[v as usize] {
+                Some(next) if next != ty => self.resolve_ty(next),
+                _ => ty,
+            },
+            TyKind::TypeVar(v) => match self.type_vars[v as usize] {
                 Some(next) if next != ty => self.resolve_ty(next),
                 _ => ty,
             },
@@ -564,6 +793,23 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     ty
                 } else {
                     self.pkg.types.ptr(r)
+                }
+            }
+            TyKind::Option(inner) => {
+                let r = self.resolve_ty(inner);
+                if r == inner {
+                    ty
+                } else {
+                    self.pkg.types.option_ty(r)
+                }
+            }
+            TyKind::Result(ok, err) => {
+                let ro = self.resolve_ty(ok);
+                let re = self.resolve_ty(err);
+                if ro == ok && re == err {
+                    ty
+                } else {
+                    self.pkg.types.result_ty(ro, re)
                 }
             }
             TyKind::Tuple(elems) => {
@@ -596,6 +842,14 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             return Ok(TyId::ERROR);
         }
         match (self.pkg.types.kind(a).clone(), self.pkg.types.kind(b).clone()) {
+            (TyKind::TypeVar(v), _) => {
+                self.type_vars[v as usize] = Some(b);
+                Ok(b)
+            }
+            (_, TyKind::TypeVar(v)) => {
+                self.type_vars[v as usize] = Some(a);
+                Ok(a)
+            }
             (TyKind::IntVar(v), _) if self.pkg.types.is_integer(b) => {
                 self.int_vars[v as usize] = Some(b);
                 Ok(b)
@@ -607,6 +861,15 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             (TyKind::Ptr(pa), TyKind::Ptr(pb)) => {
                 let inner = self.unify(pa, pb).map_err(|_| (a, b))?;
                 Ok(self.pkg.types.ptr(inner))
+            }
+            (TyKind::Option(oa), TyKind::Option(ob)) => {
+                let inner = self.unify(oa, ob).map_err(|_| (a, b))?;
+                Ok(self.pkg.types.option_ty(inner))
+            }
+            (TyKind::Result(oa, ea), TyKind::Result(ob, eb)) => {
+                let ok = self.unify(oa, ob).map_err(|_| (a, b))?;
+                let err = self.unify(ea, eb).map_err(|_| (a, b))?;
+                Ok(self.pkg.types.result_ty(ok, err))
             }
             (TyKind::Tuple(ea), TyKind::Tuple(eb)) if ea.len() == eb.len() => {
                 let mut elems = Vec::with_capacity(ea.len());
@@ -707,6 +970,22 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.check_expr(expr, None);
                 false
             }
+            StmtKind::Defer { expr } => {
+                let is_call = matches!(
+                    self.pkg.ast.expr_kind(expr),
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+                );
+                self.check_expr(expr, None);
+                if !is_call || self.pkg.expr_enum_inits[expr.index()].is_some() {
+                    let span = self.pkg.ast.expr_span(expr);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("`defer` requires a function or method call")
+                            .with_code("E0249")
+                            .with_label(span, "expected a function or method call"),
+                    );
+                }
+                false
+            }
             StmtKind::If {
                 cond,
                 then_block,
@@ -718,9 +997,11 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let exp_s = self.pkg.ty_name(exp);
                     let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!("`if` condition must be `bool`, found `{got_s}`"))
-                            .with_code("E0207")
-                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
+                        Diagnostic::error(format!(
+                            "`if` condition must be `bool`, found `{got_s}`"
+                        ))
+                        .with_code("E0207")
+                        .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
                     );
                 }
                 let then_returns = self.check_stmt(then_block);
@@ -729,6 +1010,38 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     None => false,
                 };
                 then_returns && else_returns
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scrutinee_ty = self.check_expr(scrutinee, None);
+                let scrutinee_ty = self.resolve_ty(scrutinee_ty);
+                let arm_ids: Vec<_> = self.pkg.ast.match_arm_slice(arms).to_vec();
+                let mut all_arms_return = !arm_ids.is_empty();
+
+                for aid in arm_ids {
+                    let pat = self.pkg.ast.match_arms.pattern()[aid.index()];
+                    let body = self.pkg.ast.match_arms.body()[aid.index()];
+                    self.scopes.push(HashMap::new());
+                    self.check_pattern(pat, scrutinee_ty);
+                    let arm_returns = self.check_stmt(body);
+                    if !arm_returns {
+                        all_arms_return = false;
+                    }
+                    self.scopes.pop();
+                }
+
+                let match_span = self.pkg.ast.stmt_span(id);
+                let exhaustive = exhaust::check_exhaustiveness(
+                    self.pkg.ast,
+                    scrutinee_ty,
+                    match_span,
+                    arms,
+                    &self.pkg.pattern_resolutions,
+                    &self.pkg.types,
+                    &self.pkg.enums,
+                    self.pkg.interner,
+                    self.pkg.diagnostics,
+                );
+                exhaustive && all_arms_return
             }
             StmtKind::For { cond, body } => {
                 if let Some(c) = cond {
@@ -833,6 +1146,227 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         }
     }
 
+    fn check_pattern(&mut self, pat_id: PatternId, expected_ty: TyId) {
+        let expected_ty = self.resolve_ty(expected_ty);
+        let span = self.pkg.ast.pattern_span(pat_id);
+        match self.pkg.ast.pattern_kind(pat_id) {
+            PatternKind::Wildcard => {
+                self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Wildcard);
+            }
+            PatternKind::BoolLit(v) => {
+                if let Err((exp, got)) = self.unify(expected_ty, TyId::BOOL) {
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "mismatched pattern type: expected `{exp_s}`, found `{got_s}`"
+                        ))
+                        .with_code("E0206")
+                        .with_label(span, format!("expected `{exp_s}`")),
+                    );
+                }
+                self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::BoolLit(v));
+            }
+            PatternKind::IntLit(v) => {
+                let lit_ty = self.fresh_int_var();
+                if let Err((exp, got)) = self.unify(expected_ty, lit_ty) {
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "mismatched pattern type: expected `{exp_s}`, found `{got_s}`"
+                        ))
+                        .with_code("E0206")
+                        .with_label(span, format!("expected `{exp_s}`")),
+                    );
+                }
+                self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::IntLit(v));
+            }
+            PatternKind::Ident(sym) => {
+                // Disambiguate `None` (on `Option[T]`) vs variable binding.
+                let name = self.pkg.interner.resolve(sym);
+                if name == "None" && matches!(self.pkg.types.kind(expected_ty), TyKind::Option(_)) {
+                    self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Variant {
+                        variant_idx: 0,
+                        sub_patterns: Vec::new(),
+                    });
+                    return;
+                }
+                // Also support matching unqualified unit variants of a user enum if matching that enum.
+                if let TyKind::Enum(eid) = *self.pkg.types.kind(expected_ty)
+                    && let Some((vidx, vdef)) = self.pkg.enums[eid.index()]
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == sym)
+                {
+                    if !vdef.fields.is_empty() {
+                        let vfields = vdef.fields.len();
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "variant `{name}` expects {vfields} payload binding(s)"
+                            ))
+                            .with_code("E0243")
+                            .with_label(span, format!("expected `{name}(...)`")),
+                        );
+                    }
+                    self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Variant {
+                        variant_idx: vidx as u32,
+                        sub_patterns: Vec::new(),
+                    });
+                    return;
+                }
+
+                let lid = self.define_local(sym, expected_ty, span);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(sym, lid);
+                }
+                self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Binding(lid));
+            }
+            PatternKind::Variant {
+                enum_name,
+                variant_name,
+                variant_span,
+                args,
+            } => {
+                let sub_ids: Vec<PatternId> = self.pkg.ast.pattern_slice(args).to_vec();
+                let vname_str = self.pkg.interner.resolve(variant_name);
+
+                let resolved = match self.pkg.types.kind(expected_ty).clone() {
+                    TyKind::Option(inner) => {
+                        if let Some(en) = enum_name
+                            && self.pkg.interner.resolve(en) != "Option"
+                        {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "mismatched pattern: expected `Option`, found `{}`",
+                                    self.pkg.interner.resolve(en)
+                                ))
+                                .with_code("E0206")
+                                .with_label(span, "expected an `Option` variant"),
+                            );
+                            None
+                        } else {
+                            match vname_str {
+                                "None" => Some((0u32, vec![])),
+                                "Some" => Some((1u32, vec![inner])),
+                                _ => {
+                                    self.pkg.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "`Option` has no variant `{vname_str}`"
+                                        ))
+                                        .with_code("E0244")
+                                        .with_label(variant_span, "expected `Some` or `None`"),
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    TyKind::Result(ok, err) => {
+                        if let Some(en) = enum_name
+                            && self.pkg.interner.resolve(en) != "Result"
+                        {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "mismatched pattern: expected `Result`, found `{}`",
+                                    self.pkg.interner.resolve(en)
+                                ))
+                                .with_code("E0206")
+                                .with_label(span, "expected a `Result` variant"),
+                            );
+                            None
+                        } else {
+                            match vname_str {
+                                "Ok" => Some((0u32, vec![ok])),
+                                "Err" => Some((1u32, vec![err])),
+                                _ => {
+                                    self.pkg.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "`Result` has no variant `{vname_str}`"
+                                        ))
+                                        .with_code("E0244")
+                                        .with_label(variant_span, "expected `Ok` or `Err`"),
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    TyKind::Enum(eid) => {
+                        let def = &self.pkg.enums[eid.index()];
+                        if let Some(en) = enum_name
+                            && en != def.name
+                        {
+                            let exp_s = self.pkg.interner.resolve(def.name);
+                            let got_s = self.pkg.interner.resolve(en);
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "mismatched enum in pattern: expected `{exp_s}`, found `{got_s}`"
+                                ))
+                                .with_code("E0206")
+                                .with_label(span, format!("expected variant of `{exp_s}`")),
+                            );
+                            None
+                        } else if let Some((idx, vdef)) = def
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| v.name == variant_name)
+                        {
+                            Some((idx as u32, vdef.fields.clone()))
+                        } else {
+                            let ename = self.pkg.interner.resolve(def.name);
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "enum `{ename}` has no variant `{vname_str}`"
+                                ))
+                                .with_code("E0244")
+                                .with_label(variant_span, "unknown variant"),
+                            );
+                            None
+                        }
+                    }
+                    TyKind::Error => None,
+                    _ => {
+                        let exp_s = self.pkg.ty_name(expected_ty);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot match variant `{vname_str}` against type `{exp_s}`"
+                            ))
+                            .with_code("E0206")
+                            .with_label(span, format!("scrutinee has type `{exp_s}`")),
+                        );
+                        None
+                    }
+                };
+
+                if let Some((variant_idx, field_tys)) = resolved {
+                    if sub_ids.len() != field_tys.len() {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "variant `{vname_str}` has {} field(s), but pattern has {}",
+                                field_tys.len(),
+                                sub_ids.len()
+                            ))
+                            .with_code("E0243")
+                            .with_label(span, format!("expected {} binding(s)", field_tys.len())),
+                        );
+                    }
+                    for (i, &sub) in sub_ids.iter().enumerate() {
+                        let fty = field_tys.get(i).copied().unwrap_or(TyId::ERROR);
+                        self.check_pattern(sub, fty);
+                    }
+                    self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Variant {
+                        variant_idx,
+                        sub_patterns: sub_ids,
+                    });
+                }
+            }
+            PatternKind::Error => {}
+        }
+    }
+
     fn contains_break(&self, id: StmtId) -> bool {
         match self.pkg.ast.stmt_kind(id) {
             StmtKind::Break => true,
@@ -850,6 +1384,12 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.contains_break(then_block)
                     || else_branch.is_some_and(|eb| self.contains_break(eb))
             }
+            StmtKind::Match { arms, .. } => self
+                .pkg
+                .ast
+                .match_arm_slice(arms)
+                .iter()
+                .any(|&a| self.contains_break(self.pkg.ast.match_arms.body()[a.index()])),
             StmtKind::For { .. } => false,
             _ => false,
         }
@@ -897,27 +1437,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     TyId::ERROR
                 }
             },
-            ExprKind::Ident(sym) => {
-                if let Some(lid) = self.lookup_local(sym) {
-                    self.pkg.expr_resolutions[id.index()] = Some(Resolution::Local(lid));
-                    self.resolve_ty(self.locals[lid.index()].ty)
-                } else if let Some(&fid) = self.pkg.func_by_name.get(&sym) {
-                    self.pkg.expr_resolutions[id.index()] = Some(Resolution::Func(fid));
-                    TyId::ERROR
-                } else if let Some(&sid) = self.pkg.struct_by_name.get(&sym) {
-                    self.pkg.expr_resolutions[id.index()] = Some(Resolution::Struct(sid));
-                    TyId::ERROR
-                } else {
-                    let name = self.pkg.interner.resolve(sym);
-                    let span = self.pkg.ast.expr_span(id);
-                    self.pkg.diagnostics.push(
-                        Diagnostic::error(format!("cannot find `{name}` in this scope"))
-                            .with_code("E0205")
-                            .with_label(span, "not found in this scope"),
-                    );
-                    TyId::ERROR
-                }
-            }
+            ExprKind::Ident(sym) => self.check_ident(id, sym, expected),
             ExprKind::Tuple(range) => {
                 let elem_exprs: Vec<ExprId> = self.pkg.ast.expr_slice(range).to_vec();
                 let expected_elems = expected.and_then(|e| {
@@ -961,13 +1481,141 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             } => self.check_method_call(id, receiver, method, method_span, args),
             ExprKind::Unary { op, operand } => self.check_unary(op, operand, expected),
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(id, op, lhs, rhs, expected),
-            ExprKind::Call { callee, args } => self.check_call(id, callee, args),
+            ExprKind::Call { callee, args } => self.check_call(id, callee, args, expected),
+            ExprKind::Try(inner) => self.check_try(id, inner),
             ExprKind::Error => TyId::ERROR,
         };
 
         self.pkg.expr_types[id.index()] = ty;
         self.touched_exprs.push(id);
         ty
+    }
+
+    fn check_ident(&mut self, id: ExprId, sym: Symbol, expected: Option<TyId>) -> TyId {
+        if let Some(lid) = self.lookup_local(sym) {
+            self.pkg.expr_resolutions[id.index()] = Some(Resolution::Local(lid));
+            return self.resolve_ty(self.locals[lid.index()].ty);
+        }
+
+        // Universe prelude unit constructor `None` -> `Option[T]`
+        if self.pkg.interner.resolve(sym) == "None" {
+            self.pkg.expr_enum_inits[id.index()] = Some(EnumInitInfo { variant_idx: 0 });
+            let span = self.pkg.ast.expr_span(id);
+            let inner = match expected.map(|e| self.resolve_ty(e)) {
+                Some(exp) => match *self.pkg.types.kind(exp) {
+                    TyKind::Option(t) => t,
+                    _ => self.fresh_type_var(span),
+                },
+                None => self.fresh_type_var(span),
+            };
+            return self.pkg.types.option_ty(inner);
+        }
+
+        if let Some(&fid) = self.pkg.func_by_name.get(&sym) {
+            self.pkg.expr_resolutions[id.index()] = Some(Resolution::Func(fid));
+            return TyId::ERROR;
+        }
+        if let Some(&ow) = self.pkg.type_by_name.get(&sym) {
+            self.pkg.expr_resolutions[id.index()] = Some(match ow {
+                OwnerType::Struct(sid) => Resolution::Struct(sid),
+                OwnerType::Enum(eid) => Resolution::Enum(eid),
+            });
+            return TyId::ERROR;
+        }
+
+        let name = self.pkg.interner.resolve(sym);
+        let span = self.pkg.ast.expr_span(id);
+        self.pkg.diagnostics.push(
+            Diagnostic::error(format!("cannot find `{name}` in this scope"))
+                .with_code("E0205")
+                .with_label(span, "not found in this scope"),
+        );
+        TyId::ERROR
+    }
+
+    fn check_try(&mut self, expr_id: ExprId, inner: ExprId) -> TyId {
+        let inner_ty = self.check_expr(inner, None);
+        let inner_ty = self.resolve_ty(inner_ty);
+        let span = self.pkg.ast.expr_span(expr_id);
+        let fn_ret = self.func.return_ty;
+
+        if inner_ty == TyId::ERROR {
+            return TyId::ERROR;
+        }
+
+        match self.pkg.types.kind(inner_ty).clone() {
+            TyKind::Option(ok_ty) => {
+                if !matches!(self.pkg.types.kind(fn_ret), TyKind::Option(_) | TyKind::Error) {
+                    let ret_s = self.pkg.ty_name(fn_ret);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot use `?` on `Option` in a function returning `{ret_s}`"
+                        ))
+                        .with_code("E0247")
+                        .with_label(span, "`?` requires enclosing function to return `Option[...]`")
+                        .with_secondary_label(
+                            self.func.return_span,
+                            format!("function returns `{ret_s}`"),
+                        ),
+                    );
+                    return TyId::ERROR;
+                }
+                self.pkg.expr_try[expr_id.index()] = Some(TryInfo { is_option: true });
+                ok_ty
+            }
+            TyKind::Result(ok_ty, err_ty) => match self.pkg.types.kind(fn_ret).clone() {
+                TyKind::Result(_, fn_err_ty) => {
+                    if let Err((exp, got)) = self.unify(fn_err_ty, err_ty) {
+                        let exp_s = self.pkg.ty_name(exp);
+                        let got_s = self.pkg.ty_name(got);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "incompatible error type for `?`: expected `{exp_s}`, found `{got_s}`"
+                            ))
+                            .with_code("E0247")
+                            .with_label(span, format!("error type `{got_s}` does not match `{exp_s}`"))
+                            .with_secondary_label(
+                                self.func.return_span,
+                                format!("enclosing function expects error type `{exp_s}`"),
+                            ),
+                        );
+                        return TyId::ERROR;
+                    }
+                    self.pkg.expr_try[expr_id.index()] = Some(TryInfo { is_option: false });
+                    ok_ty
+                }
+                TyKind::Error => ok_ty,
+                _ => {
+                    let ret_s = self.pkg.ty_name(fn_ret);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot use `?` on `Result` in a function returning `{ret_s}`"
+                        ))
+                        .with_code("E0247")
+                        .with_label(
+                            span,
+                            "`?` requires enclosing function to return `Result[..., E]`",
+                        )
+                        .with_secondary_label(
+                            self.func.return_span,
+                            format!("function returns `{ret_s}`"),
+                        ),
+                    );
+                    TyId::ERROR
+                }
+            },
+            _ => {
+                let got_s = self.pkg.ty_name(inner_ty);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`?` can only be applied to `Option` or `Result`, found `{got_s}`"
+                    ))
+                    .with_code("E0246")
+                    .with_label(span, format!("expected `Option[T]` or `Result[T, E]`, found `{got_s}`")),
+                );
+                TyId::ERROR
+            }
+        }
     }
 
     fn check_struct_lit(
@@ -978,7 +1626,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         fields: IdxRange<mink_ast::FieldInitId>,
     ) -> TyId {
         let init_ids: Vec<_> = self.pkg.ast.field_init_slice(fields).to_vec();
-        let Some(&sid) = self.pkg.struct_by_name.get(&name) else {
+        let Some(OwnerType::Struct(sid)) = self.pkg.type_by_name.get(&name).copied() else {
             let s = self.pkg.interner.resolve(name);
             self.pkg.diagnostics.push(
                 Diagnostic::error(format!("unknown struct `{s}`"))
@@ -1043,7 +1691,6 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             }
         }
 
-        // Enforce Mink's "no zero initialization" rule: every field must be initialized.
         let missing: Vec<&str> = struct_def
             .fields
             .iter()
@@ -1074,6 +1721,43 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         field: Symbol,
         field_span: Span,
     ) -> TyId {
+        // Qualified unit enum variant: `EnumName.Variant`
+        if let ExprKind::Ident(sym) = self.pkg.ast.expr_kind(base)
+            && self.lookup_local(sym).is_none()
+            && let Some(OwnerType::Enum(eid)) = self.pkg.type_by_name.get(&sym).copied()
+        {
+            self.pkg.expr_resolutions[base.index()] = Some(Resolution::Enum(eid));
+            let def = self.pkg.enums[eid.index()].clone();
+            if let Some((idx, vdef)) = def.variants.iter().enumerate().find(|(_, v)| v.name == field)
+            {
+                if !vdef.fields.is_empty() {
+                    let vn = self.pkg.interner.resolve(field);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "variant `{vn}` expects {} argument(s)",
+                            vdef.fields.len()
+                        ))
+                        .with_code("E0243")
+                        .with_label(field_span, format!("expected `{vn}(...)`")),
+                    );
+                }
+                self.pkg.expr_enum_inits[expr_id.index()] = Some(EnumInitInfo {
+                    variant_idx: idx as u32,
+                });
+                return self.pkg.types.enum_ty(eid);
+            } else {
+                let en = self.pkg.interner.resolve(def.name);
+                let vn = self.pkg.interner.resolve(field);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("enum `{en}` has no variant `{vn}`"))
+                        .with_code("E0244")
+                        .with_label(field_span, "unknown variant")
+                        .with_secondary_label(def.name_span, "enum defined here"),
+                );
+                return TyId::ERROR;
+            }
+        }
+
         let base_ty = self.check_expr(base, None);
         let mut cur = self.resolve_ty(base_ty);
         if cur == TyId::ERROR {
@@ -1182,17 +1866,66 @@ impl<'a, 'b> FnChecker<'a, 'b> {
     ) -> TyId {
         let arg_ids: Vec<ExprId> = self.pkg.ast.expr_slice(args).to_vec();
 
-        // Check for static associated call `StructName.Method(...)` first.
+        // Check for static associated call `TypeName.Method(...)` OR enum constructor `EnumName.Variant(...)`.
         if let ExprKind::Ident(sym) = self.pkg.ast.expr_kind(receiver)
             && self.lookup_local(sym).is_none()
-            && let Some(&sid) = self.pkg.struct_by_name.get(&sym)
+            && let Some(owner) = self.pkg.type_by_name.get(&sym).copied()
         {
-            self.pkg.expr_resolutions[receiver.index()] = Some(Resolution::Struct(sid));
-            let Some(&fid) = self.pkg.methods.get(&(sid, method)) else {
-                let ss = self.pkg.interner.resolve(sym);
+            self.pkg.expr_resolutions[receiver.index()] = Some(match owner {
+                OwnerType::Struct(sid) => Resolution::Struct(sid),
+                OwnerType::Enum(eid) => Resolution::Enum(eid),
+            });
+
+            // Enum payload variant constructor: `Enum.Variant(args...)`
+            if let OwnerType::Enum(eid) = owner {
+                let def = self.pkg.enums[eid.index()].clone();
+                if let Some((vidx, vdef)) =
+                    def.variants.iter().enumerate().find(|(_, v)| v.name == method)
+                {
+                    if arg_ids.len() != vdef.fields.len() {
+                        let vn = self.pkg.interner.resolve(method);
+                        let call_span = self.pkg.ast.expr_span(call_id);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "variant `{vn}` expects {} argument(s), found {}",
+                                vdef.fields.len(),
+                                arg_ids.len()
+                            ))
+                            .with_code("E0243")
+                            .with_label(call_span, format!("expected {} argument(s)", vdef.fields.len()))
+                            .with_secondary_label(vdef.name_span, "variant defined here"),
+                        );
+                    }
+                    for (i, arg_id) in arg_ids.into_iter().enumerate() {
+                        let expected = vdef.fields.get(i).copied();
+                        let actual = self.check_expr(arg_id, expected);
+                        if let Some(exp) = expected
+                            && let Err((exp, got)) = self.unify(exp, actual)
+                        {
+                            let arg_span = self.pkg.ast.expr_span(arg_id);
+                            let exp_s = self.pkg.ty_name(exp);
+                            let got_s = self.pkg.ty_name(got);
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "mismatched variant argument type: expected `{exp_s}`, found `{got_s}`"
+                                ))
+                                .with_code("E0206")
+                                .with_label(arg_span, format!("expected `{exp_s}`, found `{got_s}`")),
+                            );
+                        }
+                    }
+                    self.pkg.expr_enum_inits[call_id.index()] = Some(EnumInitInfo {
+                        variant_idx: vidx as u32,
+                    });
+                    return self.pkg.types.enum_ty(eid);
+                }
+            }
+
+            let Some(&fid) = self.pkg.methods.get(&(owner, method)) else {
+                let ts = self.pkg.interner.resolve(sym);
                 let ms = self.pkg.interner.resolve(method);
                 self.pkg.diagnostics.push(
-                    Diagnostic::error(format!("no associated function `{ms}` on `{ss}`"))
+                    Diagnostic::error(format!("no associated function or variant `{ms}` on `{ts}`"))
                         .with_code("E0233")
                         .with_label(method_span, "not found on this type"),
                 );
@@ -1228,16 +1961,18 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             return TyId::ERROR;
         }
 
-        let (sid, recv_is_ptr) = match *self.pkg.types.kind(recv_ty) {
-            TyKind::Struct(sid) => (sid, false),
+        let (owner, recv_is_ptr) = match *self.pkg.types.kind(recv_ty) {
+            TyKind::Struct(sid) => (OwnerType::Struct(sid), false),
+            TyKind::Enum(eid) => (OwnerType::Enum(eid), false),
             TyKind::Ptr(inner) => match *self.pkg.types.kind(inner) {
-                TyKind::Struct(sid) => (sid, true),
+                TyKind::Struct(sid) => (OwnerType::Struct(sid), true),
+                TyKind::Enum(eid) => (OwnerType::Enum(eid), true),
                 _ => {
                     let s = self.pkg.ty_name(recv_ty);
                     self.pkg.diagnostics.push(
                         Diagnostic::error(format!("cannot call method on `{s}`"))
                             .with_code("E0233")
-                            .with_label(method_span, "receiver is not a struct"),
+                            .with_label(method_span, "receiver is not a struct or enum"),
                     );
                     for a in arg_ids {
                         self.check_expr(a, None);
@@ -1250,7 +1985,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.pkg.diagnostics.push(
                     Diagnostic::error(format!("cannot call method on `{s}`"))
                         .with_code("E0233")
-                        .with_label(method_span, "receiver is not a struct"),
+                        .with_label(method_span, "receiver is not a struct or enum"),
                 );
                 for a in arg_ids {
                     self.check_expr(a, None);
@@ -1259,11 +1994,11 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             }
         };
 
-        let Some(&fid) = self.pkg.methods.get(&(sid, method)) else {
-            let ss = self.pkg.interner.resolve(self.pkg.structs[sid.index()].name);
+        let Some(&fid) = self.pkg.methods.get(&(owner, method)) else {
+            let ts = self.pkg.interner.resolve(self.pkg.owner_name(owner));
             let ms = self.pkg.interner.resolve(method);
             self.pkg.diagnostics.push(
-                Diagnostic::error(format!("no method named `{ms}` found for struct `{ss}`"))
+                Diagnostic::error(format!("no method named `{ms}` found for type `{ts}`"))
                     .with_code("E0233")
                     .with_label(method_span, "method not found"),
             );
@@ -1277,14 +2012,14 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         let receiver_mode = match (target.receiver, recv_is_ptr) {
             (ReceiverKind::None, _) => {
                 let ms = self.pkg.interner.resolve(method);
-                let ss = self.pkg.interner.resolve(self.pkg.structs[sid.index()].name);
+                let ts = self.pkg.interner.resolve(self.pkg.owner_name(owner));
                 self.pkg.diagnostics.push(
                     Diagnostic::error(format!(
-                        "`{ss}.{ms}` is an associated function, not a method"
+                        "`{ts}.{ms}` is an associated function, not a method"
                     ))
                     .with_code("E0234")
                     .with_label(method_span, "has no `self` receiver")
-                    .with_help(format!("call it as `{ss}.{ms}(...)`")),
+                    .with_help(format!("call it as `{ts}.{ms}(...)`")),
                 );
                 ReceiverMode::Static
             }
@@ -1535,9 +2270,107 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         }
     }
 
-    fn check_call(&mut self, call_id: ExprId, callee: ExprId, args: IdxRange<ExprId>) -> TyId {
+    fn check_call(
+        &mut self,
+        call_id: ExprId,
+        callee: ExprId,
+        args: IdxRange<ExprId>,
+        expected: Option<TyId>,
+    ) -> TyId {
         let arg_ids: Vec<ExprId> = self.pkg.ast.expr_slice(args).to_vec();
         let callee_span = self.pkg.ast.expr_span(callee);
+
+        // Built-in prelude Option/Result constructors: `Some(x)`, `Ok(x)`, `Err(e)`.
+        if let ExprKind::Ident(sym) = self.pkg.ast.expr_kind(callee)
+            && self.lookup_local(sym).is_none()
+            && !self.pkg.func_by_name.contains_key(&sym)
+        {
+            let name = self.pkg.interner.resolve(sym);
+            let call_span = self.pkg.ast.expr_span(call_id);
+            match name {
+                "Some" => {
+                    if arg_ids.len() != 1 {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`Some` expects 1 argument, found {}",
+                                arg_ids.len()
+                            ))
+                            .with_code("E0243")
+                            .with_label(call_span, "expected 1 argument"),
+                        );
+                        for a in arg_ids {
+                            self.check_expr(a, None);
+                        }
+                        return TyId::ERROR;
+                    }
+                    let exp_inner = expected.and_then(|e| {
+                        let resolved = self.resolve_ty(e);
+                        match *self.pkg.types.kind(resolved) {
+                            TyKind::Option(t) => Some(t),
+                            _ => None,
+                        }
+                    });
+                    let inner = self.check_expr(arg_ids[0], exp_inner);
+                    self.pkg.expr_enum_inits[call_id.index()] = Some(EnumInitInfo { variant_idx: 1 });
+                    return self.pkg.types.option_ty(inner);
+                }
+                "Ok" => {
+                    if arg_ids.len() != 1 {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`Ok` expects 1 argument, found {}",
+                                arg_ids.len()
+                            ))
+                            .with_code("E0243")
+                            .with_label(call_span, "expected 1 argument"),
+                        );
+                        for a in arg_ids {
+                            self.check_expr(a, None);
+                        }
+                        return TyId::ERROR;
+                    }
+                    let (exp_ok, exp_err) = match expected.map(|e| self.resolve_ty(e)) {
+                        Some(exp) => match *self.pkg.types.kind(exp) {
+                            TyKind::Result(o, e) => (Some(o), Some(e)),
+                            _ => (None, None),
+                        },
+                        None => (None, None),
+                    };
+                    let ok = self.check_expr(arg_ids[0], exp_ok);
+                    let err = exp_err.unwrap_or_else(|| self.fresh_type_var(call_span));
+                    self.pkg.expr_enum_inits[call_id.index()] = Some(EnumInitInfo { variant_idx: 0 });
+                    return self.pkg.types.result_ty(ok, err);
+                }
+                "Err" => {
+                    if arg_ids.len() != 1 {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`Err` expects 1 argument, found {}",
+                                arg_ids.len()
+                            ))
+                            .with_code("E0243")
+                            .with_label(call_span, "expected 1 argument"),
+                        );
+                        for a in arg_ids {
+                            self.check_expr(a, None);
+                        }
+                        return TyId::ERROR;
+                    }
+                    let (exp_ok, exp_err) = match expected.map(|e| self.resolve_ty(e)) {
+                        Some(exp) => match *self.pkg.types.kind(exp) {
+                            TyKind::Result(o, e) => (Some(o), Some(e)),
+                            _ => (None, None),
+                        },
+                        None => (None, None),
+                    };
+                    let err = self.check_expr(arg_ids[0], exp_err);
+                    let ok = exp_ok.unwrap_or_else(|| self.fresh_type_var(call_span));
+                    self.pkg.expr_enum_inits[call_id.index()] = Some(EnumInitInfo { variant_idx: 1 });
+                    return self.pkg.types.result_ty(ok, err);
+                }
+                _ => {}
+            }
+        }
 
         let func_id = match self.pkg.ast.expr_kind(callee) {
             ExprKind::Ident(sym) => match self.pkg.func_by_name.get(&sym).copied() {

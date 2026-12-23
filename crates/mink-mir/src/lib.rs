@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 
-use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, ReceiverKind, StmtId, StmtKind, UnaryOp};
+use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
 use mink_sema::{
-    FuncId, LocalId, ReceiverMode, Resolution, Storage, StructDef, TyId, TypeArena, TypeLayout,
-    TypedPackage, layout_of,
+    EnumDef, EnumLayout, FuncId, LocalId, ReceiverMode, Resolution, ResolvedPattern, Storage,
+    StructDef, TyId, TypeArena, TypeLayout, TypedPackage, enum_layout_of, layout_of,
 };
 use mink_span::Interner;
 
@@ -21,12 +22,17 @@ impl BlockId {
 pub struct MirPackage {
     pub types: TypeArena,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub functions: Vec<MirFunction>,
 }
 
 impl MirPackage {
     pub fn layout_of(&self, ty: TyId) -> TypeLayout {
-        layout_of(ty, &self.types, &self.structs)
+        layout_of(ty, &self.types, &self.structs, &self.enums)
+    }
+
+    pub fn enum_layout_of(&self, ty: TyId) -> EnumLayout {
+        enum_layout_of(ty, &self.types, &self.structs, &self.enums)
     }
 
     pub fn format_ty(&self, ty: TyId) -> String {
@@ -47,11 +53,17 @@ impl MirPackage {
             mink_sema::TyKind::F64 => "f64".to_owned(),
             mink_sema::TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
             mink_sema::TyKind::Struct(sid) => format!("struct#{}", sid.0),
+            mink_sema::TyKind::Enum(eid) => format!("enum#{}", eid.0),
+            mink_sema::TyKind::Option(inner) => format!("Option[{}]", self.format_ty(*inner)),
+            mink_sema::TyKind::Result(ok, err) => {
+                format!("Result[{}, {}]", self.format_ty(*ok), self.format_ty(*err))
+            }
             mink_sema::TyKind::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|&e| self.format_ty(e)).collect();
                 format!("({})", parts.join(", "))
             }
             mink_sema::TyKind::IntVar(_) => "{integer}".to_owned(),
+            mink_sema::TyKind::TypeVar(_) => "_".to_owned(),
             mink_sema::TyKind::Error => "<error>".to_owned(),
         }
     }
@@ -79,6 +91,7 @@ pub struct MirLocal {
 pub enum Projection {
     Deref,
     Field(u32),
+    VariantField { variant_idx: u32, field_idx: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +135,11 @@ pub enum Rvalue {
     },
     AddrOf(Place),
     Aggregate(Vec<Operand>),
+    EnumInit {
+        variant_idx: u32,
+        fields: Vec<Operand>,
+    },
+    EnumTag(Operand),
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +167,12 @@ pub enum Terminator {
     Unreachable,
 }
 
+struct DeferSlot {
+    active_flag: LocalId,
+    callee: FuncId,
+    arg_locals: Vec<LocalId>,
+}
+
 /// Lowers a typechecked Mink package into a typed CFG mid-level IR.
 pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> MirPackage {
     let mut functions = Vec::with_capacity(typed.functions.len());
@@ -174,24 +198,35 @@ pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> Mi
         let param_count = sig.total_param_count();
         let params: Vec<LocalId> = (0..param_count).map(|i| LocalId(i as u32)).collect();
 
+        // Pre-collect any `defer` statements so their active flags live in entry bb0.
+        let mut defer_stmts = Vec::new();
+        collect_defer_stmts(ast, sig.body, &mut defer_stmts);
+
         let mut builder = FnBuilder {
             ast,
             typed,
+            return_ty: sig.return_ty,
             locals: &mut locals,
             blocks: Vec::new(),
             current: BlockId(0),
             loop_stack: Vec::new(),
+            defers: Vec::new(),
+            defer_stmt_to_slot: HashMap::new(),
         };
         builder.new_block(); // entry bb0
+
+        for stmt_id in defer_stmts {
+            builder.register_defer_slot(stmt_id);
+        }
+
         builder.lower_stmt(sig.body);
 
         if !builder.is_terminated(builder.current) {
-            let term = if sig.return_ty == TyId::UNIT {
-                Terminator::Return(None)
+            if sig.return_ty == TyId::UNIT {
+                builder.emit_return(None);
             } else {
-                Terminator::Unreachable
-            };
-            builder.terminate(term);
+                builder.terminate(Terminator::Unreachable);
+            }
         }
 
         let blocks = builder.blocks;
@@ -208,7 +243,39 @@ pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> Mi
     MirPackage {
         types: typed.types.clone(),
         structs: typed.structs.clone(),
+        enums: typed.enums.clone(),
         functions,
+    }
+}
+
+fn collect_defer_stmts(ast: &Ast, stmt: StmtId, out: &mut Vec<StmtId>) {
+    match ast.stmt_kind(stmt) {
+        StmtKind::Defer { .. } => out.push(stmt),
+        StmtKind::Block(range) => {
+            for &s in ast.stmt_slice(range) {
+                collect_defer_stmts(ast, s, out);
+            }
+        }
+        StmtKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_defer_stmts(ast, then_block, out);
+            if let Some(eb) = else_branch {
+                collect_defer_stmts(ast, eb, out);
+            }
+        }
+        StmtKind::Match { arms, .. } => {
+            for &aid in ast.match_arm_slice(arms) {
+                let body = ast.match_arms.body()[aid.index()];
+                collect_defer_stmts(ast, body, out);
+            }
+        }
+        StmtKind::For { body, .. } => {
+            collect_defer_stmts(ast, body, out);
+        }
+        _ => {}
     }
 }
 
@@ -220,10 +287,13 @@ struct LoopTargets {
 struct FnBuilder<'a> {
     ast: &'a Ast,
     typed: &'a TypedPackage,
+    return_ty: TyId,
     locals: &'a mut Vec<MirLocal>,
     blocks: Vec<BasicBlock>,
     current: BlockId,
     loop_stack: Vec<LoopTargets>,
+    defers: Vec<DeferSlot>,
+    defer_stmt_to_slot: HashMap<StmtId, usize>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -252,6 +322,44 @@ impl<'a> FnBuilder<'a> {
         id
     }
 
+    fn register_defer_slot(&mut self, stmt_id: StmtId) {
+        let StmtKind::Defer { expr } = self.ast.stmt_kind(stmt_id) else {
+            return;
+        };
+        let callee = match self.ast.expr_kind(expr) {
+            ExprKind::Call { .. } => match self.typed.expr_resolutions[expr.index()] {
+                Some(Resolution::Func(fid)) => fid,
+                _ => return,
+            },
+            ExprKind::MethodCall { .. } => match self.typed.expr_method_calls[expr.index()] {
+                Some(mc) => mc.func_id,
+                None => return,
+            },
+            _ => return,
+        };
+
+        let active_flag = self.new_temp(TyId::BOOL);
+        self.push_stmt(MirStmt::Assign {
+            dst: Place::local(active_flag),
+            rvalue: Rvalue::Use(Operand::ConstBool(false)),
+        });
+
+        let callee_locals = &self.typed.func_locals[callee.index()];
+        let param_count = self.typed.functions[callee.index()].total_param_count();
+        let mut arg_locals = Vec::with_capacity(param_count);
+        for p in callee_locals.iter().take(param_count) {
+            arg_locals.push(self.new_temp(p.ty));
+        }
+
+        let slot_idx = self.defers.len();
+        self.defers.push(DeferSlot {
+            active_flag,
+            callee,
+            arg_locals,
+        });
+        self.defer_stmt_to_slot.insert(stmt_id, slot_idx);
+    }
+
     fn is_terminated(&self, bb: BlockId) -> bool {
         !matches!(self.blocks[bb.index()].term, Terminator::Unreachable)
     }
@@ -266,6 +374,55 @@ impl<'a> FnBuilder<'a> {
         if !self.is_terminated(self.current) {
             self.blocks[self.current.index()].term = term;
         }
+    }
+
+    /// Emits active `defer` calls in LIFO order before returning `val`.
+    fn emit_return(&mut self, val: Option<Operand>) {
+        if self.defers.is_empty() {
+            self.terminate(Terminator::Return(val));
+            return;
+        }
+
+        // Evaluate and stash the return value BEFORE running deferred calls.
+        let saved_ret = val.map(|op| {
+            let tmp = self.new_temp(self.return_ty);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(tmp),
+                rvalue: Rvalue::Use(op),
+            });
+            Operand::Place(Place::local(tmp))
+        });
+
+        for idx in (0..self.defers.len()).rev() {
+            let flag = self.defers[idx].active_flag;
+            let callee = self.defers[idx].callee;
+            let args: Vec<Operand> = self.defers[idx]
+                .arg_locals
+                .iter()
+                .map(|&l| Operand::Place(Place::local(l)))
+                .collect();
+
+            let run_bb = self.new_block();
+            let next_bb = self.new_block();
+
+            self.terminate(Terminator::Branch {
+                cond: Operand::Place(Place::local(flag)),
+                then_bb: run_bb,
+                else_bb: next_bb,
+            });
+
+            self.current = run_bb;
+            self.terminate(Terminator::Call {
+                callee,
+                args,
+                dst: None,
+                next: next_bb,
+            });
+
+            self.current = next_bb;
+        }
+
+        self.terminate(Terminator::Return(saved_ret));
     }
 
     fn lower_stmt(&mut self, id: StmtId) {
@@ -285,7 +442,8 @@ impl<'a> FnBuilder<'a> {
                 if let Some(dst) = self.typed.stmt_locals[id.index()] {
                     if self.locals[dst.index()].storage == Storage::Heap {
                         let ty = self.locals[dst.index()].ty;
-                        let layout = layout_of(ty, &self.typed.types, &self.typed.structs);
+                        let layout =
+                            layout_of(ty, &self.typed.types, &self.typed.structs, &self.typed.enums);
                         self.push_stmt(MirStmt::HeapAlloc { dst, layout });
                     }
                     self.lower_expr_into(init, Place::local(dst));
@@ -297,6 +455,25 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Expr(expr) => {
                 let _ = self.lower_expr(expr);
+            }
+            StmtKind::Defer { expr } => {
+                let Some(&slot_idx) = self.defer_stmt_to_slot.get(&id) else {
+                    return;
+                };
+                // Evaluate call arguments right now and save into the defer slot locals.
+                let arg_ops = self.lower_call_args_for_defer(expr);
+                let arg_locals = self.defers[slot_idx].arg_locals.clone();
+                let flag = self.defers[slot_idx].active_flag;
+                for (dst_local, op) in arg_locals.into_iter().zip(arg_ops) {
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst_local),
+                        rvalue: Rvalue::Use(op),
+                    });
+                }
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(flag),
+                    rvalue: Rvalue::Use(Operand::ConstBool(true)),
+                });
             }
             StmtKind::If {
                 cond,
@@ -329,6 +506,44 @@ impl<'a> FnBuilder<'a> {
                 }
 
                 self.current = merge_bb;
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scrutinee_ty = self.typed.expr_types[scrutinee.index()];
+                let scrutinee_local = self.new_temp(scrutinee_ty);
+                self.lower_expr_into(scrutinee, Place::local(scrutinee_local));
+                let scrutinee_place = Place::local(scrutinee_local);
+
+                let arm_ids: Vec<_> = self.ast.match_arm_slice(arms).to_vec();
+                let merge_bb = self.new_block();
+                let mut any_reaches_merge = false;
+
+                for aid in arm_ids {
+                    let pat = self.ast.match_arms.pattern()[aid.index()];
+                    let body = self.ast.match_arms.body()[aid.index()];
+                    let arm_bb = self.new_block();
+                    let next_bb = self.new_block();
+
+                    self.lower_pattern_test(&scrutinee_place, scrutinee_ty, pat, arm_bb, next_bb);
+
+                    self.current = arm_bb;
+                    self.lower_stmt(body);
+                    if !self.is_terminated(self.current) {
+                        self.terminate(Terminator::Goto(merge_bb));
+                        any_reaches_merge = true;
+                    }
+
+                    self.current = next_bb;
+                }
+
+                // Exhaustive match cannot fall off the end; mark fallthrough unreachable.
+                if !self.is_terminated(self.current) {
+                    self.terminate(Terminator::Unreachable);
+                }
+
+                self.current = merge_bb;
+                if !any_reaches_merge {
+                    self.terminate(Terminator::Unreachable);
+                }
             }
             StmtKind::For { cond, body } => {
                 let head_bb = self.new_block();
@@ -367,7 +582,7 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Return(expr) => {
                 let val = expr.map(|e| self.lower_expr(e));
-                self.terminate(Terminator::Return(val));
+                self.emit_return(val);
             }
             StmtKind::Break => {
                 if let Some(targets) = self.loop_stack.last() {
@@ -383,9 +598,171 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lowers `expr` directly into `dst`, avoiding an extra aggregate copy when
-    /// constructing struct/tuple literals into a destination place.
+    fn lower_pattern_test(
+        &mut self,
+        place: &Place,
+        ty: TyId,
+        pat_id: PatternId,
+        on_match: BlockId,
+        on_fail: BlockId,
+    ) {
+        let Some(res) = self.typed.pattern_resolutions[pat_id.index()].clone() else {
+            self.terminate(Terminator::Goto(on_fail));
+            return;
+        };
+
+        match res {
+            ResolvedPattern::Wildcard => {
+                self.terminate(Terminator::Goto(on_match));
+            }
+            ResolvedPattern::Binding(lid) => {
+                if self.locals[lid.index()].storage == Storage::Heap {
+                    let layout =
+                        layout_of(ty, &self.typed.types, &self.typed.structs, &self.typed.enums);
+                    self.push_stmt(MirStmt::HeapAlloc { dst: lid, layout });
+                }
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(lid),
+                    rvalue: Rvalue::Use(Operand::Place(place.clone())),
+                });
+                self.terminate(Terminator::Goto(on_match));
+            }
+            ResolvedPattern::BoolLit(v) => {
+                let cmp = self.new_temp(TyId::BOOL);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(cmp),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Operand::Place(place.clone()),
+                        rhs: Operand::ConstBool(v),
+                    },
+                });
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Place(Place::local(cmp)),
+                    then_bb: on_match,
+                    else_bb: on_fail,
+                });
+            }
+            ResolvedPattern::IntLit(v) => {
+                let cmp = self.new_temp(TyId::BOOL);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(cmp),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Operand::Place(place.clone()),
+                        rhs: Operand::ConstInt(v, ty),
+                    },
+                });
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Place(Place::local(cmp)),
+                    then_bb: on_match,
+                    else_bb: on_fail,
+                });
+            }
+            ResolvedPattern::Variant {
+                variant_idx,
+                sub_patterns,
+            } => {
+                let tag = self.new_temp(TyId::U32);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(tag),
+                    rvalue: Rvalue::EnumTag(Operand::Place(place.clone())),
+                });
+                let cmp = self.new_temp(TyId::BOOL);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(cmp),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Operand::Place(Place::local(tag)),
+                        rhs: Operand::ConstInt(i64::from(variant_idx), TyId::U32),
+                    },
+                });
+
+                if sub_patterns.is_empty() {
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Place(Place::local(cmp)),
+                        then_bb: on_match,
+                        else_bb: on_fail,
+                    });
+                    return;
+                }
+
+                let check_subs_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Place(Place::local(cmp)),
+                    then_bb: check_subs_bb,
+                    else_bb: on_fail,
+                });
+
+                let field_tys = self
+                    .typed
+                    .types
+                    .variant_payloads(ty, &self.typed.enums)
+                    .and_then(|mut v| {
+                        if (variant_idx as usize) < v.len() {
+                            Some(v.swap_remove(variant_idx as usize))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+
+                self.current = check_subs_bb;
+                for (i, sub_pat) in sub_patterns.iter().enumerate() {
+                    let mut field_place = place.clone();
+                    field_place.projections.push(Projection::VariantField {
+                        variant_idx,
+                        field_idx: i as u32,
+                    });
+                    let fty = field_tys.get(i).copied().unwrap_or(TyId::ERROR);
+                    let next_step = if i + 1 == sub_patterns.len() {
+                        on_match
+                    } else {
+                        self.new_block()
+                    };
+                    self.lower_pattern_test(&field_place, fty, *sub_pat, next_step, on_fail);
+                    if i + 1 < sub_patterns.len() {
+                        self.current = next_step;
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_call_args_for_defer(&mut self, expr: ExprId) -> Vec<Operand> {
+        match self.ast.expr_kind(expr) {
+            ExprKind::Call { args, .. } => self
+                .ast
+                .expr_slice(args)
+                .iter()
+                .map(|&a| self.lower_expr(a))
+                .collect(),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let mut arg_ops = Vec::new();
+                if let Some(info) = self.typed.expr_method_calls[expr.index()] {
+                    self.push_method_receiver(receiver, info.func_id, info.receiver_mode, &mut arg_ops);
+                }
+                for &a in self.ast.expr_slice(args) {
+                    arg_ops.push(self.lower_expr(a));
+                }
+                arg_ops
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn lower_expr_into(&mut self, expr: ExprId, dst: Place) {
+        if let Some(enum_init) = self.typed.expr_enum_inits[expr.index()] {
+            let fields = self.lower_enum_init_fields(expr);
+            self.push_stmt(MirStmt::Assign {
+                dst,
+                rvalue: Rvalue::EnumInit {
+                    variant_idx: enum_init.variant_idx,
+                    fields,
+                },
+            });
+            return;
+        }
         match self.ast.expr_kind(expr) {
             ExprKind::StructLit { fields, .. } => {
                 let ops = self.lower_struct_lit_operands(expr, fields);
@@ -416,6 +793,19 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn lower_enum_init_fields(&mut self, expr: ExprId) -> Vec<Operand> {
+        match self.ast.expr_kind(expr) {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => self
+                .ast
+                .expr_slice(args)
+                .iter()
+                .map(|&a| self.lower_expr(a))
+                .collect(),
+            ExprKind::Ident(_) | ExprKind::Field { .. } => Vec::new(),
+            _ => Vec::new(),
+        }
+    }
+
     fn lower_struct_lit_operands(
         &mut self,
         expr_id: ExprId,
@@ -437,7 +827,6 @@ impl<'a> FnBuilder<'a> {
         ordered
     }
 
-    /// Lowers an addressable place expression (`x`, `p.X`, `*ptr`, `t.0`) to a [`Place`].
     fn lower_place(&mut self, id: ExprId) -> Place {
         match self.ast.expr_kind(id) {
             ExprKind::Ident(_) | ExprKind::SelfValue => {
@@ -507,8 +896,52 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn push_method_receiver(
+        &mut self,
+        receiver: ExprId,
+        callee: FuncId,
+        mode: ReceiverMode,
+        arg_ops: &mut Vec<Operand>,
+    ) {
+        match mode {
+            ReceiverMode::Static => {}
+            ReceiverMode::PassDirect => {
+                arg_ops.push(self.lower_expr(receiver));
+            }
+            ReceiverMode::AutoDeref => {
+                let mut place = self.lower_place_or_temp(receiver);
+                place.projections.push(Projection::Deref);
+                arg_ops.push(Operand::Place(place));
+            }
+            ReceiverMode::AutoAddrOf => {
+                let place = self.lower_place(receiver);
+                let recv_ty = self.typed.func_locals[callee.index()][0].ty;
+                let tmp = self.new_temp(recv_ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(tmp),
+                    rvalue: Rvalue::AddrOf(place),
+                });
+                arg_ops.push(Operand::Place(Place::local(tmp)));
+            }
+        }
+    }
+
     fn lower_expr(&mut self, id: ExprId) -> Operand {
         let ty = self.typed.expr_types[id.index()];
+
+        if let Some(enum_init) = self.typed.expr_enum_inits[id.index()] {
+            let fields = self.lower_enum_init_fields(id);
+            let dst = self.new_temp(ty);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(dst),
+                rvalue: Rvalue::EnumInit {
+                    variant_idx: enum_init.variant_idx,
+                    fields,
+                },
+            });
+            return Operand::Place(Place::local(dst));
+        }
+
         match self.ast.expr_kind(id) {
             ExprKind::IntLit(v) => Operand::ConstInt(v as i64, ty),
             ExprKind::BoolLit(v) => Operand::ConstBool(v),
@@ -576,6 +1009,70 @@ impl<'a> FnBuilder<'a> {
                     },
                 });
                 Operand::Place(Place::local(dst))
+            }
+            ExprKind::Try(inner) => {
+                let info = self.typed.expr_try[id.index()].expect("try info missing");
+                let inner_ty = self.typed.expr_types[inner.index()];
+                let tmp = self.new_temp(inner_ty);
+                self.lower_expr_into(inner, Place::local(tmp));
+                let tmp_place = Place::local(tmp);
+
+                let tag = self.new_temp(TyId::U32);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(tag),
+                    rvalue: Rvalue::EnumTag(Operand::Place(tmp_place.clone())),
+                });
+
+                let (ok_variant, err_variant) = if info.is_option { (1u32, 0u32) } else { (0u32, 1u32) };
+                let is_ok = self.new_temp(TyId::BOOL);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(is_ok),
+                    rvalue: Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Operand::Place(Place::local(tag)),
+                        rhs: Operand::ConstInt(i64::from(ok_variant), TyId::U32),
+                    },
+                });
+
+                let ok_bb = self.new_block();
+                let err_bb = self.new_block();
+
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Place(Place::local(is_ok)),
+                    then_bb: ok_bb,
+                    else_bb: err_bb,
+                });
+
+                // Early return path: construct None / Err(e) of enclosing return type and run defers!
+                self.current = err_bb;
+                let err_ret = self.new_temp(self.return_ty);
+                let err_fields = if info.is_option {
+                    Vec::new()
+                } else {
+                    let mut err_place = tmp_place.clone();
+                    err_place.projections.push(Projection::VariantField {
+                        variant_idx: err_variant,
+                        field_idx: 0,
+                    });
+                    vec![Operand::Place(err_place)]
+                };
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(err_ret),
+                    rvalue: Rvalue::EnumInit {
+                        variant_idx: err_variant,
+                        fields: err_fields,
+                    },
+                });
+                self.emit_return(Some(Operand::Place(Place::local(err_ret))));
+
+                // Happy path: extract unwrapped payload from ok_variant.
+                self.current = ok_bb;
+                let mut ok_place = tmp_place;
+                ok_place.projections.push(Projection::VariantField {
+                    variant_idx: ok_variant,
+                    field_idx: 0,
+                });
+                Operand::Place(ok_place)
             }
             ExprKind::Binary {
                 op: BinaryOp::And,
@@ -679,29 +1176,7 @@ impl<'a> FnBuilder<'a> {
                     return Operand::ConstInt(0, TyId::INT);
                 };
                 let mut arg_ops = Vec::new();
-                match info.receiver_mode {
-                    ReceiverMode::Static => {}
-                    ReceiverMode::PassDirect => {
-                        arg_ops.push(self.lower_expr(receiver));
-                    }
-                    ReceiverMode::AutoDeref => {
-                        let mut place = self.lower_place_or_temp(receiver);
-                        place.projections.push(Projection::Deref);
-                        arg_ops.push(Operand::Place(place));
-                    }
-                    ReceiverMode::AutoAddrOf => {
-                        let place = self.lower_place(receiver);
-                        let ptr_ty = self.typed.functions[info.func_id.index()].id;
-                        let _ = ptr_ty;
-                        let recv_ty = self.typed.func_locals[info.func_id.index()][0].ty;
-                        let tmp = self.new_temp(recv_ty);
-                        self.push_stmt(MirStmt::Assign {
-                            dst: Place::local(tmp),
-                            rvalue: Rvalue::AddrOf(place),
-                        });
-                        arg_ops.push(Operand::Place(Place::local(tmp)));
-                    }
-                }
+                self.push_method_receiver(receiver, info.func_id, info.receiver_mode, &mut arg_ops);
                 for &a in self.ast.expr_slice(args) {
                     arg_ops.push(self.lower_expr(a));
                 }
@@ -800,6 +1275,10 @@ fn fmt_place(place: &Place, out: &mut String) {
         match proj {
             Projection::Deref => s = format!("(*{s})"),
             Projection::Field(idx) => s = format!("{s}.{idx}"),
+            Projection::VariantField {
+                variant_idx,
+                field_idx,
+            } => s = format!("({s} as v{variant_idx}).{field_idx}"),
         }
     }
     out.push_str(&s);
@@ -843,6 +1322,22 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
                 fmt_operand(op, pkg, out);
             }
             out.push('}');
+        }
+        Rvalue::EnumInit {
+            variant_idx,
+            fields,
+        } => {
+            let _ = write!(out, "enum(tag={variant_idx}");
+            for op in fields {
+                out.push_str(", ");
+                fmt_operand(op, pkg, out);
+            }
+            out.push(')');
+        }
+        Rvalue::EnumTag(op) => {
+            out.push_str("tag(");
+            fmt_operand(op, pkg, out);
+            out.push(')');
         }
     }
 }

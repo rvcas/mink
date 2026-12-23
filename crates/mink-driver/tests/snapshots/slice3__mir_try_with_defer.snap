@@ -1,0 +1,78 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+fn Mark(p *int, tag int) {
+    *p = *p * 10 + tag
+}
+
+fn CheckedDiv(a int, b int) Result[int, int] {
+    if b == 0 {
+        return Err(1)
+    }
+    return Ok(a / b)
+}
+
+fn Run(b int, log *int) Result[int, int] {
+    defer Mark(log, 9)
+    q := CheckedDiv(100, b)?
+    return Ok(q + 1)
+}
+
+=== mir ===
+fn Mark(%0 (p): *int, %1 (tag): int) -> () {
+  bb0:
+    %2 (_t2) = (*%0) * 10_int
+    %3 (_t3) = %2 + %1
+    (*%0) = %3
+    return
+}
+
+fn CheckedDiv(%0 (a): int, %1 (b): int) -> Result[int, int] {
+  bb0:
+    %2 (_t2) = %1 == 0_int
+    branch %2 ? bb1 : bb2
+  bb1:
+    %3 (_t3) = enum(tag=1, 1_int)
+    return %3
+  bb2:
+    goto bb3
+  bb3:
+    %4 (_t4) = %0 / %1
+    %5 (_t5) = enum(tag=0, %4)
+    return %5
+}
+
+fn Run(%0 (b): int, %1 (log): *int) -> Result[int, int] {
+  bb0:
+    %3 (_t3) = false
+    %4 (_t4) = %1
+    %5 (_t5) = 9_int
+    %3 (_t3) = true
+    %7 = call CheckedDiv(100_int, %0) -> bb1
+  bb1:
+    %6 (_t6) = %7
+    %8 (_t8) = tag(%6)
+    %9 (_t9) = %8 == 0_u32
+    branch %9 ? bb2 : bb3
+  bb2:
+    %2 (q) = (%6 as v0).0
+    %12 (_t12) = %2 + 1_int
+    %13 (_t13) = enum(tag=0, %12)
+    %14 (_t14) = %13
+    branch %3 ? bb6 : bb7
+  bb3:
+    %10 (_t10) = enum(tag=1, (%6 as v1).0)
+    %11 (_t11) = %10
+    branch %3 ? bb4 : bb5
+  bb4:
+    call Mark(%4, %5) -> bb5
+  bb5:
+    return %11
+  bb6:
+    call Mark(%4, %5) -> bb7
+  bb7:
+    return %14
+}

@@ -1,0 +1,54 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+type Color enum {
+    Red
+    Green
+    Blue
+}
+
+fn Code(c Color, opt Option[int]) int {
+    match c {
+        Color.Red => {
+            return 1
+        }
+    }
+    match opt {
+        Some(x) => {
+            return x
+        }
+    }
+    return 0
+}
+
+=== diagnostics ===
+E0248
+
+  × non-exhaustive `match`: missing Color.Green, Color.Blue
+    ╭─[test.mink:10:5]
+  9 │     fn Code(c Color, opt Option[int]) int {
+ 10 │ ╭─▶     match c {
+ 11 │ │           Color.Red => {
+ 12 │ │               return 1
+ 13 │ │           }
+ 14 │ ├─▶     }
+    · ╰──── not covered: Color.Green, Color.Blue
+ 15 │         match opt {
+    ╰────
+  help: handle the missing variant(s) or add a wildcard arm `_ => { ... }`
+E0248
+
+  × non-exhaustive `match` on `Option`: missing None
+    ╭─[test.mink:15:5]
+ 14 │         }
+ 15 │ ╭─▶     match opt {
+ 16 │ │           Some(x) => {
+ 17 │ │               return x
+ 18 │ │           }
+ 19 │ ├─▶     }
+    · ╰──── not covered: None
+ 20 │         return 0
+    ╰────

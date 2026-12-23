@@ -23,6 +23,9 @@ define_id!(DeclId);
 define_id!(ParamId);
 define_id!(FieldId);
 define_id!(FieldInitId);
+define_id!(VariantId);
+define_id!(PatternId);
+define_id!(MatchArmId);
 define_id!(TypeId);
 define_id!(StmtId);
 define_id!(ExprId);
@@ -155,6 +158,11 @@ pub enum DeclKind {
         name_span: Span,
         fields: IdxRange<FieldId>,
     },
+    Enum {
+        name: Symbol,
+        name_span: Span,
+        variants: IdxRange<VariantId>,
+    },
     Impl {
         target_name: Symbol,
         target_span: Span,
@@ -201,9 +209,57 @@ pub struct FieldInitNode {
     pub context: SyntaxContext,
 }
 
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct VariantNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub fields: IdxRange<TypeId>,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternKind {
+    Wildcard,
+    IntLit(i64),
+    BoolLit(bool),
+    /// Bare identifier (either a variable binding or an unqualified unit variant such as `None`).
+    Ident(Symbol),
+    /// Variant pattern such as `Some(x)`, `Shape.Circle(r)`, `Shape.Empty`, `Ok(v)`.
+    Variant {
+        enum_name: Option<Symbol>,
+        variant_name: Symbol,
+        variant_span: Span,
+        args: IdxRange<PatternId>,
+    },
+    Error,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct PatternNode {
+    pub kind: PatternKind,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct MatchArmNode {
+    pub pattern: PatternId,
+    pub body: StmtId,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
     Named(Symbol),
+    Generic {
+        name: Symbol,
+        args: IdxRange<TypeId>,
+    },
     Ptr(TypeId),
     Tuple(IdxRange<TypeId>),
     Error,
@@ -235,9 +291,16 @@ pub enum StmtKind {
         then_block: StmtId,
         else_branch: Option<StmtId>,
     },
+    Match {
+        scrutinee: ExprId,
+        arms: IdxRange<MatchArmId>,
+    },
     For {
         cond: Option<ExprId>,
         body: StmtId,
+    },
+    Defer {
+        expr: ExprId,
     },
     Return(Option<ExprId>),
     Break,
@@ -294,6 +357,7 @@ pub enum ExprKind {
         callee: ExprId,
         args: IdxRange<ExprId>,
     },
+    Try(ExprId),
     Error,
 }
 
@@ -316,6 +380,9 @@ pub struct Ast {
     pub params: Soa<ParamNode>,
     pub fields: Soa<FieldNode>,
     pub field_inits: Soa<FieldInitNode>,
+    pub variants: Soa<VariantNode>,
+    pub patterns: Soa<PatternNode>,
+    pub match_arms: Soa<MatchArmNode>,
     pub types: Soa<TypeNode>,
     pub stmts: Soa<StmtNode>,
     pub exprs: Soa<ExprNode>,
@@ -325,6 +392,9 @@ pub struct Ast {
     pub param_lists: Vec<ParamId>,
     pub field_lists: Vec<FieldId>,
     pub field_init_lists: Vec<FieldInitId>,
+    pub variant_lists: Vec<VariantId>,
+    pub pattern_lists: Vec<PatternId>,
+    pub match_arm_lists: Vec<MatchArmId>,
     pub type_lists: Vec<TypeId>,
     pub stmt_lists: Vec<StmtId>,
     pub expr_lists: Vec<ExprId>,
@@ -402,6 +472,57 @@ impl Ast {
         id
     }
 
+    pub fn push_variant(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        fields: IdxRange<TypeId>,
+        span: Span,
+        context: SyntaxContext,
+    ) -> VariantId {
+        let id = VariantId(self.variants.len() as u32);
+        self.variants.push(VariantNode {
+            name,
+            name_span,
+            fields,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_pattern(
+        &mut self,
+        kind: PatternKind,
+        span: Span,
+        context: SyntaxContext,
+    ) -> PatternId {
+        let id = PatternId(self.patterns.len() as u32);
+        self.patterns.push(PatternNode {
+            kind,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_match_arm(
+        &mut self,
+        pattern: PatternId,
+        body: StmtId,
+        span: Span,
+        context: SyntaxContext,
+    ) -> MatchArmId {
+        let id = MatchArmId(self.match_arms.len() as u32);
+        self.match_arms.push(MatchArmNode {
+            pattern,
+            body,
+            span,
+            context,
+        });
+        id
+    }
+
     pub fn push_type(&mut self, kind: TypeKind, span: Span, context: SyntaxContext) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         self.types.push(TypeNode {
@@ -456,6 +577,24 @@ impl Ast {
         IdxRange::new(start, items.len() as u32)
     }
 
+    pub fn push_variant_list(&mut self, items: &[VariantId]) -> IdxRange<VariantId> {
+        let start = self.variant_lists.len() as u32;
+        self.variant_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_pattern_list(&mut self, items: &[PatternId]) -> IdxRange<PatternId> {
+        let start = self.pattern_lists.len() as u32;
+        self.pattern_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_match_arm_list(&mut self, items: &[MatchArmId]) -> IdxRange<MatchArmId> {
+        let start = self.match_arm_lists.len() as u32;
+        self.match_arm_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
     pub fn push_type_list(&mut self, items: &[TypeId]) -> IdxRange<TypeId> {
         let start = self.type_lists.len() as u32;
         self.type_lists.extend_from_slice(items);
@@ -482,6 +621,16 @@ impl Ast {
     #[inline]
     pub fn decl_span(&self, id: DeclId) -> Span {
         self.decls.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn pattern_kind(&self, id: PatternId) -> PatternKind {
+        self.patterns.kind()[id.index()]
+    }
+
+    #[inline]
+    pub fn pattern_span(&self, id: PatternId) -> Span {
+        self.patterns.span()[id.index()]
     }
 
     #[inline]
@@ -532,6 +681,21 @@ impl Ast {
     #[inline]
     pub fn field_init_slice(&self, range: IdxRange<FieldInitId>) -> &[FieldInitId] {
         &self.field_init_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn variant_slice(&self, range: IdxRange<VariantId>) -> &[VariantId] {
+        &self.variant_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn pattern_slice(&self, range: IdxRange<PatternId>) -> &[PatternId] {
+        &self.pattern_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn match_arm_slice(&self, range: IdxRange<MatchArmId>) -> &[MatchArmId] {
+        &self.match_arm_lists[range.as_range()]
     }
 
     #[inline]
@@ -615,6 +779,24 @@ impl Ast {
                     let _ = writeln!(out, "{field_pad}{fname} {fty}");
                 }
             }
+            DeclKind::Enum { name, variants, .. } => {
+                let _ = writeln!(out, "{pad}Enum {}", interner.resolve(name));
+                let var_pad = "  ".repeat(indent + 1);
+                for &vid in self.variant_slice(variants) {
+                    let vname = interner.resolve(self.variants.name()[vid.index()]);
+                    let fields = self.variants.fields()[vid.index()];
+                    if fields.is_empty() {
+                        let _ = writeln!(out, "{var_pad}{vname}");
+                    } else {
+                        let tys: Vec<String> = self
+                            .type_slice(fields)
+                            .iter()
+                            .map(|&t| self.fmt_type_inline(t, interner))
+                            .collect();
+                        let _ = writeln!(out, "{var_pad}{vname}({})", tys.join(", "));
+                    }
+                }
+            }
             DeclKind::Impl {
                 target_name,
                 methods,
@@ -634,6 +816,14 @@ impl Ast {
     fn fmt_type_inline(&self, id: TypeId, interner: &Interner) -> String {
         match self.type_kind(id) {
             TypeKind::Named(sym) => interner.resolve(sym).to_owned(),
+            TypeKind::Generic { name, args } => {
+                let parts: Vec<String> = self
+                    .type_slice(args)
+                    .iter()
+                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .collect();
+                format!("{}[{}]", interner.resolve(name), parts.join(", "))
+            }
             TypeKind::Ptr(inner) => format!("*{}", self.fmt_type_inline(inner, interner)),
             TypeKind::Tuple(elems) => {
                 let parts: Vec<String> = self
@@ -644,6 +834,41 @@ impl Ast {
                 format!("({})", parts.join(", "))
             }
             TypeKind::Error => "<error>".to_owned(),
+        }
+    }
+
+    fn fmt_pattern_inline(&self, id: PatternId, interner: &Interner) -> String {
+        match self.pattern_kind(id) {
+            PatternKind::Wildcard => "_".to_owned(),
+            PatternKind::IntLit(v) => v.to_string(),
+            PatternKind::BoolLit(v) => v.to_string(),
+            PatternKind::Ident(sym) => interner.resolve(sym).to_owned(),
+            PatternKind::Variant {
+                enum_name,
+                variant_name,
+                args,
+                ..
+            } => {
+                let head = match enum_name {
+                    Some(en) => format!(
+                        "{}.{}",
+                        interner.resolve(en),
+                        interner.resolve(variant_name)
+                    ),
+                    None => interner.resolve(variant_name).to_owned(),
+                };
+                if args.is_empty() {
+                    head
+                } else {
+                    let parts: Vec<String> = self
+                        .pattern_slice(args)
+                        .iter()
+                        .map(|&p| self.fmt_pattern_inline(p, interner))
+                        .collect();
+                    format!("{head}({})", parts.join(", "))
+                }
+            }
+            PatternKind::Error => "<error>".to_owned(),
         }
     }
 
@@ -687,12 +912,27 @@ impl Ast {
                     self.fmt_stmt(eb, interner, indent + 1, out);
                 }
             }
+            StmtKind::Match { scrutinee, arms } => {
+                let _ = writeln!(out, "{pad}Match");
+                self.fmt_expr(scrutinee, interner, indent + 1, out);
+                let arm_pad = "  ".repeat(indent + 1);
+                for &aid in self.match_arm_slice(arms) {
+                    let pat = self.match_arms.pattern()[aid.index()];
+                    let body = self.match_arms.body()[aid.index()];
+                    let _ = writeln!(out, "{arm_pad}Arm {}", self.fmt_pattern_inline(pat, interner));
+                    self.fmt_stmt(body, interner, indent + 2, out);
+                }
+            }
             StmtKind::For { cond, body } => {
                 let _ = writeln!(out, "{pad}For");
                 if let Some(c) = cond {
                     self.fmt_expr(c, interner, indent + 1, out);
                 }
                 self.fmt_stmt(body, interner, indent + 1, out);
+            }
+            StmtKind::Defer { expr } => {
+                let _ = writeln!(out, "{pad}Defer");
+                self.fmt_expr(expr, interner, indent + 1, out);
             }
             StmtKind::Return(expr) => {
                 let _ = writeln!(out, "{pad}Return");
@@ -778,6 +1018,10 @@ impl Ast {
                 for &arg in self.expr_slice(args) {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
+            }
+            ExprKind::Try(inner) => {
+                let _ = writeln!(out, "{pad}Try(?)");
+                self.fmt_expr(inner, interner, indent + 1, out);
             }
             ExprKind::Error => {
                 let _ = writeln!(out, "{pad}ExprError");

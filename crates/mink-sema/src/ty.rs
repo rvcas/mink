@@ -24,6 +24,22 @@ impl StructId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnumId(pub u32);
+
+impl EnumId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OwnerType {
+    Struct(StructId),
+    Enum(EnumId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(pub u32);
 
 impl LocalId {
@@ -78,9 +94,14 @@ pub enum TyKind {
     F64,
     Ptr(TyId),
     Struct(StructId),
+    Enum(EnumId),
+    Option(TyId),
+    Result(TyId, TyId),
     Tuple(Vec<TyId>),
     /// Local inference variable for untyped integer literals inside a function body.
     IntVar(u32),
+    /// General local inference variable (e.g. `None`, `Ok(v)`, `Err(e)`).
+    TypeVar(u32),
     Error,
 }
 
@@ -98,6 +119,22 @@ pub struct StructDef {
     pub name: Symbol,
     pub name_span: Span,
     pub fields: Vec<FieldDef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDef {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub fields: Vec<TyId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub id: EnumId,
+    pub decl: DeclId,
+    pub name: Symbol,
+    pub name_span: Span,
+    pub variants: Vec<VariantDef>,
 }
 
 /// Interning arena for all semantic types in a compilation unit.
@@ -176,6 +213,18 @@ impl TypeArena {
         self.intern(TyKind::Struct(sid))
     }
 
+    pub fn enum_ty(&mut self, eid: EnumId) -> TyId {
+        self.intern(TyKind::Enum(eid))
+    }
+
+    pub fn option_ty(&mut self, inner: TyId) -> TyId {
+        self.intern(TyKind::Option(inner))
+    }
+
+    pub fn result_ty(&mut self, ok: TyId, err: TyId) -> TyId {
+        self.intern(TyKind::Result(ok, err))
+    }
+
     pub fn tuple(&mut self, elems: Vec<TyId>) -> TyId {
         if elems.is_empty() {
             return TyId::UNIT;
@@ -185,6 +234,10 @@ impl TypeArena {
 
     pub fn int_var(&mut self, var: u32) -> TyId {
         self.intern(TyKind::IntVar(var))
+    }
+
+    pub fn type_var(&mut self, var: u32) -> TyId {
+        self.intern(TyKind::TypeVar(var))
     }
 
     pub fn is_integer(&self, id: TyId) -> bool {
@@ -224,7 +277,21 @@ impl TypeArena {
     }
 
     pub fn is_aggregate(&self, id: TyId) -> bool {
-        matches!(self.kind(id), TyKind::Struct(_) | TyKind::Tuple(_))
+        matches!(
+            self.kind(id),
+            TyKind::Struct(_)
+                | TyKind::Tuple(_)
+                | TyKind::Enum(_)
+                | TyKind::Option(_)
+                | TyKind::Result(_, _)
+        )
+    }
+
+    pub fn is_tagged_union(&self, id: TyId) -> bool {
+        matches!(
+            self.kind(id),
+            TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)
+        )
     }
 
     pub fn is_ptr(&self, id: TyId) -> bool {
@@ -238,7 +305,31 @@ impl TypeArena {
         }
     }
 
-    pub fn display(&self, id: TyId, structs: &[StructDef], interner: &Interner) -> String {
+    /// Returns payload field types for every variant of a tagged union (`Enum`, `Option`, `Result`).
+    pub fn variant_payloads(&self, id: TyId, enums: &[EnumDef]) -> Option<Vec<Vec<TyId>>> {
+        match *self.kind(id) {
+            TyKind::Enum(eid) => Some(
+                enums[eid.index()]
+                    .variants
+                    .iter()
+                    .map(|v| v.fields.clone())
+                    .collect(),
+            ),
+            // Option[T]: tag 0 = None(), tag 1 = Some(T)
+            TyKind::Option(inner) => Some(vec![vec![], vec![inner]]),
+            // Result[T, E]: tag 0 = Ok(T), tag 1 = Err(E)
+            TyKind::Result(ok, err) => Some(vec![vec![ok], vec![err]]),
+            _ => None,
+        }
+    }
+
+    pub fn display(
+        &self,
+        id: TyId,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+        interner: &Interner,
+    ) -> String {
         match self.kind(id) {
             TyKind::Unit => "()".to_owned(),
             TyKind::Bool => "bool".to_owned(),
@@ -254,16 +345,26 @@ impl TypeArena {
             TyKind::U64 => "u64".to_owned(),
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
-            TyKind::Ptr(inner) => format!("*{}", self.display(*inner, structs, interner)),
+            TyKind::Ptr(inner) => format!("*{}", self.display(*inner, structs, enums, interner)),
             TyKind::Struct(sid) => interner.resolve(structs[sid.index()].name).to_owned(),
+            TyKind::Enum(eid) => interner.resolve(enums[eid.index()].name).to_owned(),
+            TyKind::Option(inner) => {
+                format!("Option[{}]", self.display(*inner, structs, enums, interner))
+            }
+            TyKind::Result(ok, err) => format!(
+                "Result[{}, {}]",
+                self.display(*ok, structs, enums, interner),
+                self.display(*err, structs, enums, interner)
+            ),
             TyKind::Tuple(elems) => {
                 let parts: Vec<String> = elems
                     .iter()
-                    .map(|&e| self.display(e, structs, interner))
+                    .map(|&e| self.display(e, structs, enums, interner))
                     .collect();
                 format!("({})", parts.join(", "))
             }
             TyKind::IntVar(_) => "{integer}".to_owned(),
+            TyKind::TypeVar(_) => "_".to_owned(),
             TyKind::Error => "<error>".to_owned(),
         }
     }

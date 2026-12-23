@@ -91,6 +91,7 @@ impl TokenKind {
                 | Self::RParen
                 | Self::RBracket
                 | Self::RBrace
+                | Self::Question
         )
     }
 

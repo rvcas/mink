@@ -1,0 +1,78 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+type Shape enum {
+    Circle(int)
+    Rect(int, int)
+    Empty
+}
+
+impl Shape {
+    fn Area(self) int {
+        match self {
+            Shape.Circle(r) => {
+                return r * r * 3
+            }
+            Shape.Rect(w, h) => {
+                return w * h
+            }
+            Shape.Empty => {
+                return 0
+            }
+        }
+    }
+}
+
+fn Compute(opt Option[int], log *int) Result[int, int] {
+    defer Cleanup(log)
+    v := CheckPositive(opt)?
+    return Ok(v)
+}
+
+=== ast ===
+Package main
+  Enum Shape
+    Circle(int)
+    Rect(int, int)
+    Empty
+  Impl Shape
+    Func Area(self) -> int
+      Block
+        Match
+          Self
+          Arm Shape.Circle(r)
+            Block
+              Return
+                Binary(*)
+                  Binary(*)
+                    Ident(r)
+                    Ident(r)
+                  Int(3)
+          Arm Shape.Rect(w, h)
+            Block
+              Return
+                Binary(*)
+                  Ident(w)
+                  Ident(h)
+          Arm Shape.Empty
+            Block
+              Return
+                Int(0)
+  Func Compute(opt Option[int], log *int) -> Result[int, int]
+    Block
+      Defer
+        Call
+          Ident(Cleanup)
+          Ident(log)
+      ShortVarDecl v
+        Try(?)
+          Call
+            Ident(CheckPositive)
+            Ident(opt)
+      Return
+        Call
+          Ident(Ok)
+          Ident(v)

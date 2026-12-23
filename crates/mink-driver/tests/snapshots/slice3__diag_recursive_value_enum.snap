@@ -1,0 +1,23 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+type Expr enum {
+    Num(int)
+    Neg(Expr)
+}
+
+=== diagnostics ===
+E0240
+
+  × recursive enum `Expr` has infinite size
+   ╭─[test.mink:5:5]
+ 4 │     Num(int)
+ 5 │     Neg(Expr)
+   ·     ─┬─
+   ·      ╰── recursive variant without indirection
+ 6 │ }
+   ╰────
+  help: use a pointer `*Expr` to break the cycle

@@ -1,0 +1,53 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+fn FailErr() Result[int, bool] {
+    return Err(true)
+}
+
+fn Bad(n int) Result[int, int] {
+    defer n + 1
+    a := n?
+    b := FailErr()?
+    return Ok(a + b)
+}
+
+=== diagnostics ===
+E0249
+
+  × `defer` requires a function or method call
+   ╭─[test.mink:8:11]
+ 7 │ fn Bad(n int) Result[int, int] {
+ 8 │     defer n + 1
+   ·           ──┬──
+   ·             ╰── expected a function or method call
+ 9 │     a := n?
+   ╰────
+E0246
+
+  × `?` can only be applied to `Option` or `Result`, found `int`
+    ╭─[test.mink:9:10]
+  8 │     defer n + 1
+  9 │     a := n?
+    ·          ─┬
+    ·           ╰── expected `Option[T]` or `Result[T, E]`, found `int`
+ 10 │     b := FailErr()?
+    ╰────
+E0247
+
+  × incompatible error type for `?`: expected `int`, found `bool`
+    ╭─[test.mink:10:10]
+  6 │ 
+  7 │ fn Bad(n int) Result[int, int] {
+    ·               ────────┬───────
+    ·                       ╰── enclosing function expects error type `int`
+  8 │     defer n + 1
+  9 │     a := n?
+ 10 │     b := FailErr()?
+    ·          ─────┬────
+    ·               ╰── error type `bool` does not match `int`
+ 11 │     return Ok(a + b)
+    ╰────

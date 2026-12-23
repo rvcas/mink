@@ -1,0 +1,22 @@
+---
+source: crates/mink-driver/tests/slice3.rs
+---
+=== source ===
+package main
+
+fn Bad() {
+    x := None
+}
+
+=== diagnostics ===
+E0245
+
+  × cannot infer type
+   ╭─[test.mink:4:10]
+ 3 │ fn Bad() {
+ 4 │     x := None
+   ·          ──┬─
+   ·            ╰── type cannot be determined without more context
+ 5 │ }
+   ╰────
+  help: use this value in a typed return, parameter, or annotated context
