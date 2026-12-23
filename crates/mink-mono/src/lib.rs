@@ -277,7 +277,7 @@ impl<'a> Collector<'a> {
                     self.walk_expr(mono_id, type_args, e);
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {}
         }
     }
 
@@ -299,6 +299,7 @@ impl<'a> Collector<'a> {
             | ExprKind::StrLit(_)
             | ExprKind::Ident(_)
             | ExprKind::SelfValue
+            | ExprKind::MacroCall { .. }
             | ExprKind::Error => {}
             ExprKind::GenericInst { base, .. } => {
                 self.walk_expr(mono_id, type_args, base);

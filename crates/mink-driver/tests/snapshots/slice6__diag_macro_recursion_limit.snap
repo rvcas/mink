@@ -1,0 +1,23 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+macro Loop(x Ast) Ast {
+    return ast_parse_expr("Loop!(" + ast_splice(x) + ")")
+}
+
+fn Run() int {
+    return Loop!(1)
+}
+
+=== diagnostics ===
+E0273
+
+  × macro expansion recursion limit (64) exceeded
+   ╭─[<macro expansion>:1:1]
+ 1 │ Loop!(__mink_ast_splice_0__)
+   · ──────────────┬─────────────
+   ·               ╰── macro keeps expanding recursively
+   ╰────

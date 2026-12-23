@@ -1,0 +1,70 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+#[derive(Clone, Eq)]
+type Point struct {
+    X int
+    Y int
+}
+
+macro Double(x Ast) Ast {
+    s := ast_splice(x)
+    return ast_parse_expr("(" + s + " + " + s + ")")
+}
+
+fn Compute(a int) int {
+    return Double!(a + 1)
+}
+
+=== expanded_ast ===
+Package main
+  Struct Point
+    X int
+    Y int
+  Impl Point
+    Func Clone(*self) -> Point
+      Block
+        Return
+          StructLit Point
+            Field X
+              Field(.X)
+                Self
+            Field Y
+              Field(.Y)
+                Self
+  Impl Point
+    Func Eq(*self, other *Point) -> bool
+      Block
+        If
+          Binary(!=)
+            Field(.X)
+              Self
+            Field(.X)
+              Ident(other)
+          Block
+            Return
+              Bool(false)
+        If
+          Binary(!=)
+            Field(.Y)
+              Self
+            Field(.Y)
+              Ident(other)
+          Block
+            Return
+              Bool(false)
+        Return
+          Bool(true)
+  Func Compute(a int) -> int
+    Block
+      Return
+        Binary(+)
+          Binary(+)
+            Ident(a)
+            Int(1)
+          Binary(+)
+            Ident(a)
+            Int(1)

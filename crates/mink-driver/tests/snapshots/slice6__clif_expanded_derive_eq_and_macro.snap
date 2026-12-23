@@ -1,0 +1,87 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+#[derive(Eq)]
+type Vec2 struct {
+    X int
+    Y int
+}
+
+macro AddOne(x Ast) Ast {
+    return ast_parse_expr("(" + ast_splice(x) + " + 1)")
+}
+
+fn Same(a Vec2, b Vec2) bool {
+    c := Vec2{X: AddOne!(a.X), Y: a.Y}
+    return c.Eq(&b)
+}
+
+=== clif ===
+; fn Vec2__Eq
+function u0:0(i64, i64) -> i8 system_v {
+block0(v0: i64, v1: i64):
+    v6 -> v0
+    v10 -> v1
+    v2 = load.i64 v0
+    v3 = load.i64 v1
+    v4 = icmp ne v2, v3
+    brif v4, block1, block2
+
+block1:
+    v5 = iconst.i8 0
+    return v5  ; v5 = 0
+
+block2:
+    jump block3
+
+block3:
+    v7 = iconst.i64 8
+    v8 = iadd.i64 v6, v7  ; v7 = 8
+    v9 = load.i64 v8
+    v11 = iconst.i64 8
+    v12 = iadd.i64 v10, v11  ; v11 = 8
+    v13 = load.i64 v12
+    v14 = icmp ne v9, v13
+    brif v14, block4, block5
+
+block4:
+    v15 = iconst.i8 0
+    return v15  ; v15 = 0
+
+block5:
+    jump block6
+
+block6:
+    v16 = iconst.i8 1
+    return v16  ; v16 = 1
+}
+
+; fn Same
+function u0:0(i64, i64) -> i8 system_v {
+    ss0 = explicit_slot 16, align = 8
+    sig0 = (i64, i64) -> i8 system_v
+    fn0 = colocated u0:0 sig0
+
+block0(v0: i64, v1: i64):
+    v2 = load.i64 v0
+    v3 = iconst.i64 1
+    v4 = iadd v2, v3  ; v3 = 1
+    v5 = stack_addr.i64 ss0
+    store v4, v5
+    v6 = iconst.i64 8
+    v7 = iadd v5, v6  ; v6 = 8
+    v8 = iconst.i64 8
+    v9 = iadd v0, v8  ; v8 = 8
+    v10 = load.i64 v9
+    store v10, v7
+    v11 = stack_addr.i64 ss0
+    v12 = call fn0(v11, v1)
+    v13 -> v12
+    jump block1
+
+block1:
+    return v13
+}

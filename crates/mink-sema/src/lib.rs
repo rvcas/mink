@@ -30,6 +30,7 @@ pub enum BuiltinCall {
     Cap,
     Append,
     Delete,
+    MacroIntrinsic(MacroIntrinsic),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +187,17 @@ pub fn check_package(
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> TypedPackage {
+    check_package_with_mode(ast, interner, diagnostics, false)
+}
+
+/// Runs semantic analysis with optional compile-time macro mode enabled (exposing
+/// pure `ast_*` intrinsics exclusively when compiling macros for Cranelift JIT).
+pub fn check_package_with_mode(
+    ast: &Ast,
+    interner: &mut Interner,
+    diagnostics: &mut DiagnosticBag,
+    macro_mode: bool,
+) -> TypedPackage {
     let self_sym = interner.intern("Self");
     let pkg_count = ast.packages.len().max(1);
     let mut pkg_names = Vec::with_capacity(pkg_count);
@@ -239,6 +251,7 @@ pub fn check_package(
         ast,
         interner,
         diagnostics,
+        macro_mode,
         self_sym,
         pkg_names,
         pkg_imports,
@@ -336,6 +349,7 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) ast: &'a Ast,
     pub(crate) interner: &'a Interner,
     pub(crate) diagnostics: &'a mut DiagnosticBag,
+    pub(crate) macro_mode: bool,
     pub(crate) self_sym: Symbol,
     pub(crate) pkg_names: Vec<Symbol>,
     pub(crate) pkg_imports: Vec<HashMap<Symbol, PkgId>>,
@@ -782,6 +796,17 @@ impl<'a> PackageChecker<'a> {
                             methods,
                         );
                     }
+                    DeclKind::Macro { .. } => {}
+                    DeclKind::MacroCall {
+                        name, name_span, ..
+                    } => {
+                        let mname = self.interner.resolve(name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("unexpanded macro invocation `{mname}!`"))
+                                .with_code("E0270")
+                                .with_label(name_span, "macro was not expanded"),
+                        );
+                    }
                     DeclKind::Struct { .. }
                     | DeclKind::Enum { .. }
                     | DeclKind::Interface { .. }
@@ -1189,6 +1214,7 @@ impl<'a> PackageChecker<'a> {
                     "f32" => TyId::F32,
                     "f64" => TyId::F64,
                     "string" => TyId::STRING,
+                    "Ast" => TyId::AST,
                     "Option" => {
                         self.diagnostics.push(
                             Diagnostic::error("`Option` requires 1 type argument")

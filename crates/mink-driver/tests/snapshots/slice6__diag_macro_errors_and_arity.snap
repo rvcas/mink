@@ -1,0 +1,44 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+macro RequirePositive(x Ast) Ast {
+    if ast_text(x) == "0" {
+        ast_error("argument to RequirePositive! must not be zero")
+    }
+    return x
+}
+
+macro Pair(a Ast, b Ast) Ast {
+    return a
+}
+
+fn Bad() int {
+    a := RequirePositive!(0)
+    b := Pair!(1)
+    return a + b
+}
+
+=== diagnostics ===
+E0274
+
+  × argument to RequirePositive! must not be zero
+    ╭─[test.mink:15:10]
+ 14 │ fn Bad() int {
+ 15 │     a := RequirePositive!(0)
+    ·          ─────────┬─────────
+    ·                   ╰── error emitted by macro expansion
+ 16 │     b := Pair!(1)
+    ╰────
+E0271
+
+  × macro `Pair!` expects 2 argument(s), found 1
+    ╭─[test.mink:16:10]
+ 15 │     a := RequirePositive!(0)
+ 16 │     b := Pair!(1)
+    ·          ────┬───
+    ·              ╰── expected 2 argument(s)
+ 17 │     return a + b
+    ╰────

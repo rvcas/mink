@@ -10,6 +10,7 @@ mink-diagnostics.workspace = true
 mink-status.workspace = true
 mink-ast.workspace = true
 mink-parser.workspace = true
+mink-macro.workspace = true
 mink-sema.workspace = true
 mink-mono.workspace = true
 mink-mir.workspace = true

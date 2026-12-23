@@ -182,7 +182,7 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {}
         }
     }
 
@@ -407,6 +407,7 @@ impl<'a> FnEscapeCtx<'a> {
                     Vec::new()
                 }
             }
+            ExprKind::MacroCall { .. } => Vec::new(),
         };
 
         // Boxing a value into an interface allocates a heap copy; passing a pointer into an

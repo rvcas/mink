@@ -1,0 +1,17 @@
+[package]
+name = "mink-macro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-ast.workspace = true
+mink-codegen.workspace = true
+mink-diagnostics.workspace = true
+mink-mir.workspace = true
+mink-mono.workspace = true
+mink-parser.workspace = true
+mink-rt.workspace = true
+mink-sema.workspace = true
+mink-span.workspace = true
+mink-types.workspace = true

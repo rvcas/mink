@@ -329,14 +329,18 @@ pub fn layout_of(
             field_offsets: Vec::new(),
             ptr_bitmap: 0,
         },
-        TyKind::Int | TyKind::Uint | TyKind::I64 | TyKind::U64 | TyKind::F64 | TyKind::IntVar(_) => {
-            TypeLayout {
-                size: 8,
-                align: 8,
-                field_offsets: Vec::new(),
-                ptr_bitmap: 0,
-            }
-        }
+        TyKind::Int
+        | TyKind::Uint
+        | TyKind::I64
+        | TyKind::U64
+        | TyKind::F64
+        | TyKind::IntVar(_)
+        | TyKind::Ast => TypeLayout {
+            size: 8,
+            align: 8,
+            field_offsets: Vec::new(),
+            ptr_bitmap: 0,
+        },
         TyKind::Ptr(_) | TyKind::Map(_, _) => TypeLayout {
             size: 8,
             align: 8,

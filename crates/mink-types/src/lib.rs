@@ -55,6 +55,147 @@ impl TyId {
     pub const F64: Self = Self(13);
     pub const ERROR: Self = Self(14);
     pub const STRING: Self = Self(15);
+    pub const AST: Self = Self(16);
+}
+
+/// Pure compile-time AST introspection, splicing, and diagnostic intrinsics available
+/// exclusively inside `macro` definitions during Cranelift JIT expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MacroIntrinsic {
+    AstKind,
+    AstName,
+    AstText,
+    AstFieldCount,
+    AstFieldName,
+    AstFieldType,
+    AstVariantCount,
+    AstVariantName,
+    AstVariantFieldCount,
+    AstVariantFieldType,
+    AstSplice,
+    AstIdent,
+    AstCallIdent,
+    AstParseExpr,
+    AstParseStmt,
+    AstParseDecls,
+    AstError,
+    IntToString,
+}
+
+impl MacroIntrinsic {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ast_kind" => Some(Self::AstKind),
+            "ast_name" => Some(Self::AstName),
+            "ast_text" => Some(Self::AstText),
+            "ast_field_count" => Some(Self::AstFieldCount),
+            "ast_field_name" => Some(Self::AstFieldName),
+            "ast_field_type" => Some(Self::AstFieldType),
+            "ast_variant_count" => Some(Self::AstVariantCount),
+            "ast_variant_name" => Some(Self::AstVariantName),
+            "ast_variant_field_count" => Some(Self::AstVariantFieldCount),
+            "ast_variant_field_type" => Some(Self::AstVariantFieldType),
+            "ast_splice" => Some(Self::AstSplice),
+            "ast_ident" => Some(Self::AstIdent),
+            "ast_call_ident" => Some(Self::AstCallIdent),
+            "ast_parse_expr" => Some(Self::AstParseExpr),
+            "ast_parse_stmt" => Some(Self::AstParseStmt),
+            "ast_parse_decls" => Some(Self::AstParseDecls),
+            "ast_error" => Some(Self::AstError),
+            "int_to_string" => Some(Self::IntToString),
+            _ => None,
+        }
+    }
+
+    pub const fn source_name(self) -> &'static str {
+        match self {
+            Self::AstKind => "ast_kind",
+            Self::AstName => "ast_name",
+            Self::AstText => "ast_text",
+            Self::AstFieldCount => "ast_field_count",
+            Self::AstFieldName => "ast_field_name",
+            Self::AstFieldType => "ast_field_type",
+            Self::AstVariantCount => "ast_variant_count",
+            Self::AstVariantName => "ast_variant_name",
+            Self::AstVariantFieldCount => "ast_variant_field_count",
+            Self::AstVariantFieldType => "ast_variant_field_type",
+            Self::AstSplice => "ast_splice",
+            Self::AstIdent => "ast_ident",
+            Self::AstCallIdent => "ast_call_ident",
+            Self::AstParseExpr => "ast_parse_expr",
+            Self::AstParseStmt => "ast_parse_stmt",
+            Self::AstParseDecls => "ast_parse_decls",
+            Self::AstError => "ast_error",
+            Self::IntToString => "int_to_string",
+        }
+    }
+
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::AstKind => "mink_macro_ast_kind",
+            Self::AstName => "mink_macro_ast_name",
+            Self::AstText => "mink_macro_ast_text",
+            Self::AstFieldCount => "mink_macro_ast_field_count",
+            Self::AstFieldName => "mink_macro_ast_field_name",
+            Self::AstFieldType => "mink_macro_ast_field_type",
+            Self::AstVariantCount => "mink_macro_ast_variant_count",
+            Self::AstVariantName => "mink_macro_ast_variant_name",
+            Self::AstVariantFieldCount => "mink_macro_ast_variant_field_count",
+            Self::AstVariantFieldType => "mink_macro_ast_variant_field_type",
+            Self::AstSplice => "mink_macro_ast_splice",
+            Self::AstIdent => "mink_macro_ast_ident",
+            Self::AstCallIdent => "mink_macro_ast_call_ident",
+            Self::AstParseExpr => "mink_macro_ast_parse_expr",
+            Self::AstParseStmt => "mink_macro_ast_parse_stmt",
+            Self::AstParseDecls => "mink_macro_ast_parse_decls",
+            Self::AstError => "mink_macro_ast_error",
+            Self::IntToString => "mink_macro_int_to_string",
+        }
+    }
+
+    pub const fn param_tys(self) -> &'static [TyId] {
+        match self {
+            Self::AstKind
+            | Self::AstName
+            | Self::AstText
+            | Self::AstFieldCount
+            | Self::AstVariantCount
+            | Self::AstSplice => &[TyId::AST],
+            Self::AstFieldName
+            | Self::AstFieldType
+            | Self::AstVariantName
+            | Self::AstVariantFieldCount => &[TyId::AST, TyId::INT],
+            Self::AstVariantFieldType => &[TyId::AST, TyId::INT, TyId::INT],
+            Self::AstIdent
+            | Self::AstCallIdent
+            | Self::AstParseExpr
+            | Self::AstParseStmt
+            | Self::AstParseDecls
+            | Self::AstError => &[TyId::STRING],
+            Self::IntToString => &[TyId::INT],
+        }
+    }
+
+    pub const fn return_ty(self) -> TyId {
+        match self {
+            Self::AstKind
+            | Self::AstName
+            | Self::AstText
+            | Self::AstFieldName
+            | Self::AstFieldType
+            | Self::AstVariantName
+            | Self::AstVariantFieldType
+            | Self::AstSplice
+            | Self::IntToString => TyId::STRING,
+            Self::AstFieldCount | Self::AstVariantCount | Self::AstVariantFieldCount => TyId::INT,
+            Self::AstIdent
+            | Self::AstCallIdent
+            | Self::AstParseExpr
+            | Self::AstParseStmt
+            | Self::AstParseDecls => TyId::AST,
+            Self::AstError => TyId::UNIT,
+        }
+    }
 }
 
 /// Storage class assigned to a local variable by escape analysis.
@@ -89,6 +230,8 @@ pub enum TyKind {
     F64,
     /// Immutable UTF-8 string fat value (`{ ptr: *u8, len: int }`).
     String,
+    /// Opaque compile-time untyped AST handle used by Mink procedural macros.
+    Ast,
     /// Dynamic slice fat header (`{ ptr: *T, len: int, cap: int }`).
     Slice(TyId),
     /// Reference-counted / GC-managed hash map handle (`*MinkMap`).
@@ -252,6 +395,7 @@ impl TypeArena {
             (TyId::F64, TyKind::F64),
             (TyId::ERROR, TyKind::Error),
             (TyId::STRING, TyKind::String),
+            (TyId::AST, TyKind::Ast),
         ];
         for (expected_id, kind) in builtins {
             let id = arena.intern(kind);
@@ -510,6 +654,7 @@ impl TypeArena {
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
             TyKind::String => "string".to_owned(),
+            TyKind::Ast => "Ast".to_owned(),
             TyKind::Slice(elem) => format!(
                 "[]{}",
                 self.display(*elem, structs, enums, interfaces, interner)
@@ -601,6 +746,7 @@ impl TypeArena {
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
             TyKind::String => "string".to_owned(),
+            TyKind::Ast => "Ast".to_owned(),
             TyKind::Slice(elem) => format!(
                 "slice_{}",
                 self.mangle(*elem, structs, enums, interfaces, interner)

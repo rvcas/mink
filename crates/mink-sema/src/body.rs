@@ -8,9 +8,9 @@ use mink_ast::{
     TypeId, UnaryOp,
 };
 use mink_diagnostics::Diagnostic;
-use mink_span::{PkgId, Span, Symbol};
+use mink_span::{PkgId, Span, Symbol, SyntaxContext};
 use mink_types::{
-    InterfaceId, LocalId, OwnerType, Storage, TyId, TyKind, TypeParamDef,
+    InterfaceId, LocalId, MacroIntrinsic, OwnerType, Storage, TyId, TyKind, TypeParamDef,
     subst::{match_impl_target, resolve_assoc_type, substitute_self_and_assoc, substitute_ty},
 };
 
@@ -47,7 +47,7 @@ pub(crate) fn check_func_body(pkg: &mut PackageChecker<'_>, func: &FuncSig) {
 struct FnChecker<'a, 'b> {
     pkg: &'a mut PackageChecker<'b>,
     func: &'a FuncSig,
-    scopes: Vec<HashMap<Symbol, LocalId>>,
+    scopes: Vec<HashMap<(Symbol, SyntaxContext), LocalId>>,
     self_local: Option<LocalId>,
     locals: Vec<LocalInfo>,
     int_vars: Vec<Option<TyId>>,
@@ -88,9 +88,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             self.self_local = Some(lid);
         }
 
+        let decl_ctx = self.pkg.ast.decl_context(self.func.decl);
         for &(name, ty, span) in &self.func.params {
             let lid = self.define_local(name, ty, span);
-            self.scopes[0].insert(name, lid);
+            self.scopes[0].insert((name, decl_ctx), lid);
         }
 
         let returns = self.check_stmt(self.func.body);
@@ -200,9 +201,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         id
     }
 
-    fn lookup_local(&self, name: Symbol) -> Option<LocalId> {
+    fn lookup_local(&self, name: Symbol, ctx: SyntaxContext) -> Option<LocalId> {
         for scope in self.scopes.iter().rev() {
-            if let Some(&id) = scope.get(&name) {
+            if let Some(&id) = scope.get(&(name, ctx)) {
                 return Some(id);
             }
         }
@@ -502,7 +503,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     );
                 }
 
-                if let Some(&prev_id) = self.scopes.last().and_then(|s| s.get(&name)) {
+                let stmt_ctx = self.pkg.ast.stmt_context(id);
+                if let Some(&prev_id) = self.scopes.last().and_then(|s| s.get(&(name, stmt_ctx))) {
                     let prev_span = self.locals[prev_id.index()].span;
                     let s = self.pkg.interner.resolve(name);
                     self.pkg.diagnostics.push(
@@ -516,7 +518,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
 
                 let lid = self.define_local(name, init_ty, name_span);
                 if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(name, lid);
+                    scope.insert((name, stmt_ctx), lid);
                 }
                 self.pkg.stmt_locals[id.index()] = Some(lid);
                 false
@@ -718,18 +720,19 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         TyId::ERROR
                     }
                 };
+                let stmt_ctx = self.pkg.ast.stmt_context(id);
                 self.scopes.push(HashMap::new());
                 let idx_lid = index_name.map(|(sym, sp)| {
                     let lid = self.define_local(sym, TyId::INT, sp);
                     if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(sym, lid);
+                        scope.insert((sym, stmt_ctx), lid);
                     }
                     lid
                 });
                 let val_lid = value_name.map(|(sym, sp)| {
                     let lid = self.define_local(sym, elem_ty, sp);
                     if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(sym, lid);
+                        scope.insert((sym, stmt_ctx), lid);
                     }
                     lid
                 });
@@ -738,6 +741,15 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.check_stmt(body);
                 self.loop_depth -= 1;
                 self.scopes.pop();
+                false
+            }
+            StmtKind::MacroCall { name, name_span, .. } => {
+                let mname = self.pkg.interner.resolve(name);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("unexpanded macro invocation `{mname}!`"))
+                        .with_code("E0270")
+                        .with_label(name_span, "macro was not expanded"),
+                );
                 false
             }
             StmtKind::Return(expr) => {
@@ -900,9 +912,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     return;
                 }
 
+                let pat_ctx = self.pkg.ast.pattern_context(pat_id);
                 let lid = self.define_local(sym, expected_ty, span);
                 if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(sym, lid);
+                    scope.insert((sym, pat_ctx), lid);
                 }
                 self.pkg.pattern_resolutions[pat_id.index()] = Some(ResolvedPattern::Binding(lid));
             }
@@ -1242,6 +1255,17 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             ExprKind::Unary { op, operand } => self.check_unary(op, operand, expected),
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(id, op, lhs, rhs, expected),
             ExprKind::Call { callee, args } => self.check_call(id, callee, args, expected),
+            ExprKind::MacroCall {
+                name, name_span, ..
+            } => {
+                let mname = self.pkg.interner.resolve(name);
+                self.pkg.diagnostics.push(
+                    Diagnostic::error(format!("unexpanded macro invocation `{mname}!`"))
+                        .with_code("E0270")
+                        .with_label(name_span, "macro was not expanded"),
+                );
+                TyId::ERROR
+            }
             ExprKind::Try(inner) => self.check_try(id, inner),
             ExprKind::Error => TyId::ERROR,
         };
@@ -1521,7 +1545,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
     }
 
     fn check_ident(&mut self, id: ExprId, sym: Symbol, expected: Option<TyId>) -> TyId {
-        if let Some(lid) = self.lookup_local(sym) {
+        let ctx = self.pkg.ast.expr_context(id);
+        if let Some(lid) = self.lookup_local(sym, ctx) {
             self.pkg.expr_resolutions[id.index()] = Some(Resolution::Local(lid));
             return self.resolve_ty(self.locals[lid.index()].ty);
         }
@@ -1872,7 +1897,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         let pkg = self.cur_pkg();
         match self.pkg.ast.expr_kind(expr) {
             ExprKind::Ident(sym) => {
-                if self.lookup_local(sym).is_none() {
+                if self
+                    .lookup_local(sym, self.pkg.ast.expr_context(expr))
+                    .is_none()
+                {
                     self.pkg
                         .type_by_name
                         .get(&(pkg, sym))
@@ -1888,7 +1916,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 field_span,
             } => {
                 if let ExprKind::Ident(pkg_alias) = self.pkg.ast.expr_kind(base)
-                    && self.lookup_local(pkg_alias).is_none()
+                    && self
+                        .lookup_local(pkg_alias, self.pkg.ast.expr_context(base))
+                        .is_none()
                     && let Some(&target_pkg) = self.pkg.pkg_imports[pkg.index()].get(&pkg_alias)
                 {
                     self.pkg
@@ -2091,7 +2121,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
 
         // 0. Package-qualified function call: `math.Add(1, 2)`.
         if let ExprKind::Ident(pkg_alias) = self.pkg.ast.expr_kind(receiver)
-            && self.lookup_local(pkg_alias).is_none()
+            && self
+                .lookup_local(pkg_alias, self.pkg.ast.expr_context(receiver))
+                .is_none()
             && let Some(&target_pkg) = self.pkg.pkg_imports[self.cur_pkg().index()].get(&pkg_alias)
         {
             self.pkg.expr_resolutions[receiver.index()] = Some(Resolution::Package(target_pkg));
@@ -2879,7 +2911,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
 
         // Universe prelude constructors & builtins (`Some`, `Ok`, `Err`, `len`, `cap`, `append`, `delete`).
         if let ExprKind::Ident(sym) = self.pkg.ast.expr_kind(callee)
-            && self.lookup_local(sym).is_none()
+            && self
+                .lookup_local(sym, self.pkg.ast.expr_context(callee))
+                .is_none()
             && !self.pkg.func_by_name.contains_key(&(pkg, sym))
         {
             let name = self.pkg.interner.resolve(sym);
@@ -3158,7 +3192,58 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     self.pkg.expr_builtins[call_id.index()] = Some(BuiltinCall::Delete);
                     return TyId::UNIT;
                 }
-                _ => {}
+                _ => {
+                    if let Some(intrinsic) = MacroIntrinsic::from_name(name) {
+                        if !self.pkg.macro_mode {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "compile-time macro intrinsic `{name}` can only be called inside a `macro`"
+                                ))
+                                .with_code("E0276")
+                                .with_label(callee_span, "not available at runtime"),
+                            );
+                            for a in arg_ids {
+                                self.check_expr(a, None);
+                            }
+                            return TyId::ERROR;
+                        }
+                        let param_tys = intrinsic.param_tys();
+                        if arg_ids.len() != param_tys.len() {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`{name}` expects {} argument(s), found {}",
+                                    param_tys.len(),
+                                    arg_ids.len()
+                                ))
+                                .with_code("E0207")
+                                .with_label(call_span, "wrong number of arguments"),
+                            );
+                            for a in arg_ids {
+                                self.check_expr(a, None);
+                            }
+                            return TyId::ERROR;
+                        }
+                        for (i, &arg_id) in arg_ids.iter().enumerate() {
+                            let expected_ty = param_tys[i];
+                            let actual = self.check_expr(arg_id, Some(expected_ty));
+                            if let Err((exp, got)) = self.unify(expected_ty, actual) {
+                                let aspan = self.pkg.ast.expr_span(arg_id);
+                                let exp_s = self.pkg.ty_name(exp);
+                                let got_s = self.pkg.ty_name(got);
+                                self.pkg.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "mismatched argument type for `{name}`: expected `{exp_s}`, found `{got_s}`"
+                                    ))
+                                    .with_code("E0206")
+                                    .with_label(aspan, format!("expected `{exp_s}`, found `{got_s}`")),
+                                );
+                            }
+                        }
+                        self.pkg.expr_builtins[call_id.index()] =
+                            Some(BuiltinCall::MacroIntrinsic(intrinsic));
+                        return intrinsic.return_ty();
+                    }
+                }
             }
         }
 
@@ -3193,7 +3278,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 field_span,
             } => {
                 if let ExprKind::Ident(pkg_alias) = self.pkg.ast.expr_kind(base)
-                    && self.lookup_local(pkg_alias).is_none()
+                    && self
+                        .lookup_local(pkg_alias, self.pkg.ast.expr_context(base))
+                        .is_none()
                     && let Some(&target_pkg) = self.pkg.pkg_imports[pkg.index()].get(&pkg_alias)
                 {
                     self.pkg.expr_resolutions[base.index()] = Some(Resolution::Package(target_pkg));

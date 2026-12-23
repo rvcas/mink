@@ -13,8 +13,8 @@ use mink_mir::{
     MirFunction, MirPackage, MirStmt, MirVtable, Operand, Place, Projection, Rvalue, Terminator,
 };
 use mink_types::{
-    EnumDef, InterfaceDef, InterfaceId, LocalId, Storage, StructDef, TyId, TyKind, TypeArena,
-    TypeLayout, enum_layout_of, layout_of,
+    EnumDef, InterfaceDef, InterfaceId, LocalId, MacroIntrinsic, Storage, StructDef, TyId, TyKind,
+    TypeArena, TypeLayout, enum_layout_of, layout_of,
 };
 
 pub fn mangle_fn_name(name: &str) -> String {
@@ -33,7 +33,8 @@ pub fn clif_scalar_type(ty: TyId, types_arena: &TypeArena) -> Option<Type> {
         | TyKind::U64
         | TyKind::IntVar(_)
         | TyKind::Ptr(_)
-        | TyKind::Map(_, _) => Some(types::I64),
+        | TyKind::Map(_, _)
+        | TyKind::Ast => Some(types::I64),
         TyKind::F32 => Some(types::F32),
         TyKind::F64 => Some(types::F64),
         // Aggregates (including string, slice, and 16-byte interface fat pointers) are passed/returned by pointer.
@@ -698,6 +699,19 @@ pub fn lower_function<M: Module>(
                     );
                     let fref = module.declare_func_in_func(rt.map_delete, builder.func);
                     builder.ins().call(fref, &[map_ptr, key_ptr]);
+                }
+                MirStmt::MacroIntrinsicVoid { kind, args } => {
+                    call_macro_intrinsic(
+                        *kind,
+                        args,
+                        None,
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    );
                 }
             }
         }
@@ -1400,6 +1414,24 @@ fn lower_assign<M: Module>(
         return;
     }
 
+    if let Rvalue::MacroIntrinsic { kind, args } = rvalue
+        && kind.return_ty() == TyId::STRING
+    {
+        let dst_addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
+        call_macro_intrinsic(
+            *kind,
+            args,
+            Some(dst_addr),
+            func,
+            lctx,
+            module,
+            rt,
+            backings,
+            builder,
+        );
+        return;
+    }
+
     if let Rvalue::MapGet {
         map,
         key,
@@ -1605,6 +1637,9 @@ fn lower_scalar_rvalue<M: Module>(
             let call = builder.ins().call(fref, &[ks, vs, kk]);
             Some(builder.inst_results(call)[0])
         }
+        Rvalue::MacroIntrinsic { kind, args } => call_macro_intrinsic(
+            *kind, args, None, func, lctx, module, rt, backings, builder,
+        ),
         Rvalue::Aggregate(_)
         | Rvalue::EnumInit { .. }
         | Rvalue::MakeInterface { .. }
@@ -1714,5 +1749,55 @@ fn copy_memory(
         let v = builder.ins().load(types::I8, flags, src, offset);
         builder.ins().store(flags, v, dst, offset);
         offset += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_macro_intrinsic<M: Module>(
+    kind: MacroIntrinsic,
+    args: &[Operand],
+    sret_dst: Option<Value>,
+    func: &MirFunction,
+    lctx: &mut LowerCtx<'_>,
+    module: &mut M,
+    rt: &RuntimeIds,
+    backings: &[LocalBacking],
+    builder: &mut FunctionBuilder<'_>,
+) -> Option<Value> {
+    let call_conv = module.isa().default_call_conv();
+    let param_tys = kind.param_tys();
+    let ret_ty = kind.return_ty();
+
+    let mut sig = Signature::new(call_conv);
+    let mut call_args = Vec::with_capacity(args.len() + usize::from(sret_dst.is_some()));
+
+    for (i, arg) in args.iter().enumerate() {
+        sig.params.push(AbiParam::new(types::I64));
+        if param_tys[i] == TyId::STRING {
+            let addr = lower_aggregate_operand(arg, func, lctx, module, rt, backings, builder);
+            call_args.push(addr);
+        } else {
+            let val = lower_scalar_operand(arg, func, lctx, module, rt, backings, builder)
+                .expect("macro intrinsic scalar argument missing");
+            call_args.push(val);
+        }
+    }
+
+    if let Some(out_addr) = sret_dst {
+        sig.params.push(AbiParam::new(types::I64));
+        call_args.push(out_addr);
+    } else if ret_ty != TyId::UNIT {
+        sig.returns.push(AbiParam::new(types::I64));
+    }
+
+    let fid = module
+        .declare_function(kind.symbol_name(), Linkage::Import, &sig)
+        .expect("failed to declare macro host intrinsic");
+    let fref = module.declare_func_in_func(fid, builder.func);
+    let call = builder.ins().call(fref, &call_args);
+    if sret_dst.is_none() && ret_ty != TyId::UNIT {
+        builder.inst_results(call).first().copied()
+    } else {
+        None
     }
 }

@@ -771,6 +771,7 @@ dependencies = [
  "mink-ast",
  "mink-codegen",
  "mink-diagnostics",
+ "mink-macro",
  "mink-mir",
  "mink-mono",
  "mink-parser",
@@ -788,6 +789,22 @@ dependencies = [
  "mink-diagnostics",
  "mink-span",
  "soa-rs",
+]
+
+[[package]]
+name = "mink-macro"
+version = "0.1.0"
+dependencies = [
+ "mink-ast",
+ "mink-codegen",
+ "mink-diagnostics",
+ "mink-mir",
+ "mink-mono",
+ "mink-parser",
+ "mink-rt",
+ "mink-sema",
+ "mink-span",
+ "mink-types",
 ]
 
 [[package]]

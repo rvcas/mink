@@ -1,0 +1,51 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+// --- macros/macros.mink ---
+package macros
+
+macro secret(x Ast) Ast {
+    return x
+}
+
+macro NotADerive(x Ast) Ast {
+    return x
+}
+
+// --- main.mink ---
+package main
+
+import "macros"
+
+#[derive(macros.NotADerive)]
+type BadStruct struct {
+    X int
+}
+
+fn Run() int {
+    return macros.secret!(1)
+}
+
+=== diagnostics ===
+E0275
+
+  × macro `NotADerive` is not marked with `#[derive_macro]`
+   ╭─[main.mink:5:17]
+ 4 │ 
+ 5 │ #[derive(macros.NotADerive)]
+   ·                 ─────┬────
+   ·                      ╰── cannot be used in `#[derive(...)]`
+ 6 │ type BadStruct struct {
+   ╰────
+E0261
+
+  × macro `secret` is private to package `macros`
+    ╭─[main.mink:11:19]
+ 10 │ fn Run() int {
+ 11 │     return macros.secret!(1)
+    ·                   ───┬──
+    ·                      ╰── unexported item cannot be accessed from another package
+ 12 │ }
+    ╰────
+  help: in Mink, exported symbols begin with an uppercase letter

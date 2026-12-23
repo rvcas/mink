@@ -1,0 +1,51 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+#[derive(Eq)]
+type Vec2 struct {
+    X int
+    Y int
+}
+
+macro AddOne(x Ast) Ast {
+    return ast_parse_expr("(" + ast_splice(x) + " + 1)")
+}
+
+fn Same(a Vec2, b Vec2) bool {
+    c := Vec2{X: AddOne!(a.X), Y: a.Y}
+    return c.Eq(&b)
+}
+
+=== mir ===
+fn Vec2__Eq(%0 (self): *struct#0, %1 (other): *struct#0) -> bool {
+  bb0:
+    %2 (_t2) = (*%0).0 != (*%1).0
+    branch %2 ? bb1 : bb2
+  bb1:
+    return false
+  bb2:
+    goto bb3
+  bb3:
+    %3 (_t3) = (*%0).1 != (*%1).1
+    branch %3 ? bb4 : bb5
+  bb4:
+    return false
+  bb5:
+    goto bb6
+  bb6:
+    return true
+}
+
+fn Same(%0 (a): struct#0, %1 (b): struct#0) -> bool {
+  bb0:
+    %3 (_t3) = %0.0 + 1_int
+    %2 (c) = {%3, %0.1}
+    %4 (_t4) = &%2
+    %5 (_t5) = &%1
+    %6 = call Vec2__Eq(%4, %5) -> bb1
+  bb1:
+    return %6
+}

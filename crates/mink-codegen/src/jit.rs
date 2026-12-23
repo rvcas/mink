@@ -22,6 +22,16 @@ pub struct JitProgram {
 
 impl JitProgram {
     pub fn compile(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Self> {
+        Self::compile_with_symbols(pkg, &[], diagnostics)
+    }
+
+    /// Compiles `pkg` with Cranelift JIT, registering Mink's runtime symbols plus
+    /// `extra_symbols` (used by `mink-macro` to expose pure compile-time AST host functions).
+    pub fn compile_with_symbols(
+        pkg: &mut MirPackage,
+        extra_symbols: &[(&str, *const u8)],
+        diagnostics: &mut DiagnosticBag,
+    ) -> Option<Self> {
         mink_rt::mink_rt_init();
 
         let mut flag_builder = settings::builder();
@@ -52,6 +62,9 @@ impl JitProgram {
         let mut jit_builder =
             JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         for (name, ptr) in mink_rt::jit_symbols() {
+            jit_builder.symbol(name, ptr);
+        }
+        for &(name, ptr) in extra_symbols {
             jit_builder.symbol(name, ptr);
         }
 
@@ -158,5 +171,58 @@ impl JitProgram {
         // SAFETY: Caller invokes a compiled 1-arg `(i64) -> bool` (i8) Mink function.
         let func: extern "C" fn(i64) -> u8 = unsafe { std::mem::transmute(ptr) };
         func(a) != 0
+    }
+
+    /// Invokes a JIT-compiled Mink function accepting `0..=8` scalar `i64` (`Ast`/`int`) args
+    /// and returning `i64` (`Ast`/`int`).
+    pub fn call_i64_args(&self, name: &str, args: &[i64]) -> i64 {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Caller verified parameter count and scalar i64 ABI against the compiled Mink signature.
+        unsafe {
+            match args {
+                [] => std::mem::transmute::<*const u8, extern "C" fn() -> i64>(ptr)(),
+                [a] => std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(ptr)(*a),
+                [a, b] => {
+                    std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(ptr)(*a, *b)
+                }
+                [a, b, c] => {
+                    std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64) -> i64>(ptr)(
+                        *a, *b, *c,
+                    )
+                }
+                [a, b, c, d] => {
+                    std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64, i64) -> i64>(ptr)(
+                        *a, *b, *c, *d,
+                    )
+                }
+                [a, b, c, d, e] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(i64, i64, i64, i64, i64) -> i64,
+                >(ptr)(*a, *b, *c, *d, *e),
+                [a, b, c, d, e, f] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64,
+                >(ptr)(*a, *b, *c, *d, *e, *f),
+                [a, b, c, d, e, f, g] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64,
+                >(ptr)(*a, *b, *c, *d, *e, *f, *g),
+                [a, b, c, d, e, f, g, h] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64,
+                >(ptr)(*a, *b, *c, *d, *e, *f, *g, *h),
+                _ => panic!("JIT call_i64_args supports at most 8 arguments"),
+            }
+        }
+    }
+
+    /// Invokes a JIT-compiled Mink function accepting a single `[]Ast` slice by pointer
+    /// and returning `i64` (`Ast`).
+    pub fn call_i64_slice_1(&self, name: &str, slice: &mink_rt::MinkSlice) -> i64 {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Aggregates (`[]T`) are passed by pointer in Mink's Cranelift ABI.
+        let func: extern "C" fn(*const mink_rt::MinkSlice) -> i64 =
+            unsafe { std::mem::transmute(ptr) };
+        func(slice as *const mink_rt::MinkSlice)
     }
 }

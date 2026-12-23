@@ -403,6 +403,25 @@ fn finish_pipeline(
         return out;
     }
 
+    let stats = mink_macro::expand_macros(
+        &mut out.ast,
+        &mut out.sources,
+        &mut out.interner,
+        &mut out.diagnostics,
+    );
+    if stats.expansions > 0 {
+        let detail = format!(
+            "({} expansion{})",
+            stats.expansions,
+            if stats.expansions == 1 { "" } else { "s" }
+        );
+        status.on_status(StatusKind::Active, "Expanding", &pkg, Some(&detail));
+    }
+    if out.diagnostics.has_errors() {
+        status.on_failed(&pkg, started.elapsed(), out.error_count());
+        return out;
+    }
+
     status.on_status(StatusKind::Active, "Checking", &pkg, None);
     let mut typed = mink_sema::check_package(&out.ast, &mut out.interner, &mut out.diagnostics);
     if out.diagnostics.has_errors() {

@@ -1,0 +1,22 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+fn Bad() int {
+    x := ast_parse_expr("1 + 2")
+    return 0
+}
+
+=== diagnostics ===
+E0276
+
+  × compile-time macro intrinsic `ast_parse_expr` can only be called inside a `macro`
+   ╭─[test.mink:4:10]
+ 3 │ fn Bad() int {
+ 4 │     x := ast_parse_expr("1 + 2")
+   ·          ───────┬──────
+   ·                 ╰── not available at runtime
+ 5 │     return 0
+   ╰────

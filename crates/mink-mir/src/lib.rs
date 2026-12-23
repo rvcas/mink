@@ -8,8 +8,8 @@ use mink_sema::{
 };
 use mink_span::Interner;
 use mink_types::{
-    EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, Storage, StructDef, TyId, TyKind,
-    TypeArena, TypeLayout, enum_layout_of, layout_of, subst::substitute_ty,
+    EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, MacroIntrinsic, Storage, StructDef,
+    TyId, TyKind, TypeArena, TypeLayout, enum_layout_of, layout_of, subst::substitute_ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +67,7 @@ impl MirPackage {
             TyKind::F32 => "f32".to_owned(),
             TyKind::F64 => "f64".to_owned(),
             TyKind::String => "string".to_owned(),
+            TyKind::Ast => "Ast".to_owned(),
             TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
             TyKind::Slice(elem) => format!("[]{}", self.format_ty(*elem)),
             TyKind::Map(k, v) => format!("map[{}]{}", self.format_ty(*k), self.format_ty(*v)),
@@ -174,6 +175,10 @@ pub enum MirStmt {
         key: Operand,
         key_ty: TyId,
     },
+    MacroIntrinsicVoid {
+        kind: MacroIntrinsic,
+        args: Vec<Operand>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +253,10 @@ pub enum Rvalue {
         key: Operand,
         key_ty: TyId,
         val_ty: TyId,
+    },
+    MacroIntrinsic {
+        kind: MacroIntrinsic,
+        args: Vec<Operand>,
     },
 }
 
@@ -973,7 +982,7 @@ impl<'a> FnBuilder<'a> {
                     self.terminate(Terminator::Goto(targets.continue_bb));
                 }
             }
-            StmtKind::Error => {}
+            StmtKind::MacroCall { .. } | StmtKind::Error => {}
         }
     }
 
@@ -1870,6 +1879,28 @@ impl<'a> FnBuilder<'a> {
                             });
                             Operand::ConstInt(0, TyId::UNIT)
                         }
+                        BuiltinCall::MacroIntrinsic(kind) => {
+                            let arg_ops: Vec<Operand> =
+                                arg_ids.iter().map(|&a| self.lower_expr(a)).collect();
+                            let ret_ty = kind.return_ty();
+                            if ret_ty == TyId::UNIT {
+                                self.push_stmt(MirStmt::MacroIntrinsicVoid {
+                                    kind,
+                                    args: arg_ops,
+                                });
+                                Operand::ConstInt(0, TyId::UNIT)
+                            } else {
+                                let dst = self.new_temp(ret_ty);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(dst),
+                                    rvalue: Rvalue::MacroIntrinsic {
+                                        kind,
+                                        args: arg_ops,
+                                    },
+                                });
+                                Operand::Place(Place::local(dst))
+                            }
+                        }
                     };
                 }
                 let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, id)) else {
@@ -1935,7 +1966,7 @@ impl<'a> FnBuilder<'a> {
                     }
                 }
             }
-            ExprKind::Error => Operand::ConstInt(0, TyId::ERROR),
+            ExprKind::MacroCall { .. } | ExprKind::Error => Operand::ConstInt(0, TyId::ERROR),
         }
     }
 
@@ -2028,6 +2059,16 @@ pub fn format_package(pkg: &MirPackage) -> String {
                         fmt_operand(map, pkg, &mut out);
                         out.push_str(", ");
                         fmt_operand(key, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
+                    MirStmt::MacroIntrinsicVoid { kind, args } => {
+                        let _ = write!(out, "    {}(", kind.source_name());
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            fmt_operand(a, pkg, &mut out);
+                        }
                         out.push_str(")\n");
                     }
                 }
@@ -2210,6 +2251,16 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(map, pkg, out);
             out.push_str(", ");
             fmt_operand(key, pkg, out);
+            out.push(')');
+        }
+        Rvalue::MacroIntrinsic { kind, args } => {
+            let _ = write!(out, "{}(", kind.source_name());
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_operand(a, pkg, out);
+            }
             out.push(')');
         }
     }

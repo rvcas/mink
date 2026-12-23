@@ -20,6 +20,8 @@ macro_rules! define_id {
 }
 
 define_id!(ImportId);
+define_id!(AttrId);
+define_id!(AttrArgId);
 define_id!(DeclId);
 define_id!(ParamId);
 define_id!(TypeParamId);
@@ -177,6 +179,26 @@ pub struct AssocTypeBindNode {
     pub context: SyntaxContext,
 }
 
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct AttrArgNode {
+    pub pkg: Option<(Symbol, Span)>,
+    pub name: Symbol,
+    pub name_span: Span,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct AttrNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub args: IdxRange<AttrArgId>,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclKind {
     Func {
@@ -188,6 +210,20 @@ pub enum DeclKind {
         return_type: Option<TypeId>,
         /// `None` for required methods inside a `type ... interface { ... }` block.
         body: Option<StmtId>,
+    },
+    Macro {
+        name: Symbol,
+        name_span: Span,
+        params: IdxRange<ParamId>,
+        return_type: Option<TypeId>,
+        body: StmtId,
+        is_derive: bool,
+    },
+    MacroCall {
+        pkg: Option<(Symbol, Span)>,
+        name: Symbol,
+        name_span: Span,
+        args: IdxRange<ExprId>,
     },
     Struct {
         name: Symbol,
@@ -221,6 +257,7 @@ pub enum DeclKind {
 #[soa_derive(Debug, PartialEq, Eq)]
 pub struct DeclNode {
     pub kind: DeclKind,
+    pub attrs: IdxRange<AttrId>,
     pub span: Span,
     pub context: SyntaxContext,
 }
@@ -402,6 +439,12 @@ pub enum StmtKind {
     Defer {
         expr: ExprId,
     },
+    MacroCall {
+        pkg: Option<(Symbol, Span)>,
+        name: Symbol,
+        name_span: Span,
+        args: IdxRange<ExprId>,
+    },
     Return(Option<ExprId>),
     Break,
     Continue,
@@ -487,6 +530,12 @@ pub enum ExprKind {
         callee: ExprId,
         args: IdxRange<ExprId>,
     },
+    MacroCall {
+        pkg: Option<(Symbol, Span)>,
+        name: Symbol,
+        name_span: Span,
+        args: IdxRange<ExprId>,
+    },
     Try(ExprId),
     Error,
 }
@@ -508,6 +557,8 @@ pub struct Ast {
     pub imports: Soa<ImportNode>,
     pub packages: Vec<PackageUnit>,
 
+    pub attrs: Soa<AttrNode>,
+    pub attr_args: Soa<AttrArgNode>,
     pub decls: Soa<DeclNode>,
     pub params: Soa<ParamNode>,
     pub type_params: Soa<TypeParamNode>,
@@ -524,6 +575,8 @@ pub struct Ast {
     pub exprs: Soa<ExprNode>,
 
     pub top_level: Vec<DeclId>,
+    pub attr_lists: Vec<AttrId>,
+    pub attr_arg_lists: Vec<AttrArgId>,
     pub decl_lists: Vec<DeclId>,
     pub param_lists: Vec<ParamId>,
     pub type_param_lists: Vec<TypeParamId>,
@@ -540,9 +593,274 @@ pub struct Ast {
     pub expr_lists: Vec<ExprId>,
 }
 
+impl Clone for Ast {
+    fn clone(&self) -> Self {
+        let mut imports = Soa::<ImportNode>::with_capacity(self.imports.len());
+        for i in 0..self.imports.len() {
+            imports.push(ImportNode {
+                alias: self.imports.alias()[i],
+                alias_span: self.imports.alias_span()[i],
+                path: self.imports.path()[i],
+                path_span: self.imports.path_span()[i],
+                span: self.imports.span()[i],
+                context: self.imports.context()[i],
+            });
+        }
+        let mut attrs = Soa::<AttrNode>::with_capacity(self.attrs.len());
+        for i in 0..self.attrs.len() {
+            attrs.push(AttrNode {
+                name: self.attrs.name()[i],
+                name_span: self.attrs.name_span()[i],
+                args: self.attrs.args()[i],
+                span: self.attrs.span()[i],
+                context: self.attrs.context()[i],
+            });
+        }
+        let mut attr_args = Soa::<AttrArgNode>::with_capacity(self.attr_args.len());
+        for i in 0..self.attr_args.len() {
+            attr_args.push(AttrArgNode {
+                pkg: self.attr_args.pkg()[i],
+                name: self.attr_args.name()[i],
+                name_span: self.attr_args.name_span()[i],
+                span: self.attr_args.span()[i],
+                context: self.attr_args.context()[i],
+            });
+        }
+        let mut decls = Soa::<DeclNode>::with_capacity(self.decls.len());
+        for i in 0..self.decls.len() {
+            decls.push(DeclNode {
+                kind: self.decls.kind()[i],
+                attrs: self.decls.attrs()[i],
+                span: self.decls.span()[i],
+                context: self.decls.context()[i],
+            });
+        }
+        let mut params = Soa::<ParamNode>::with_capacity(self.params.len());
+        for i in 0..self.params.len() {
+            params.push(ParamNode {
+                name: self.params.name()[i],
+                name_span: self.params.name_span()[i],
+                ty: self.params.ty()[i],
+                span: self.params.span()[i],
+                context: self.params.context()[i],
+            });
+        }
+        let mut type_params = Soa::<TypeParamNode>::with_capacity(self.type_params.len());
+        for i in 0..self.type_params.len() {
+            type_params.push(TypeParamNode {
+                name: self.type_params.name()[i],
+                name_span: self.type_params.name_span()[i],
+                bounds: self.type_params.bounds()[i],
+                span: self.type_params.span()[i],
+                context: self.type_params.context()[i],
+            });
+        }
+        let mut assoc_type_decls =
+            Soa::<AssocTypeDeclNode>::with_capacity(self.assoc_type_decls.len());
+        for i in 0..self.assoc_type_decls.len() {
+            assoc_type_decls.push(AssocTypeDeclNode {
+                name: self.assoc_type_decls.name()[i],
+                name_span: self.assoc_type_decls.name_span()[i],
+                span: self.assoc_type_decls.span()[i],
+                context: self.assoc_type_decls.context()[i],
+            });
+        }
+        let mut assoc_type_binds =
+            Soa::<AssocTypeBindNode>::with_capacity(self.assoc_type_binds.len());
+        for i in 0..self.assoc_type_binds.len() {
+            assoc_type_binds.push(AssocTypeBindNode {
+                name: self.assoc_type_binds.name()[i],
+                name_span: self.assoc_type_binds.name_span()[i],
+                ty: self.assoc_type_binds.ty()[i],
+                span: self.assoc_type_binds.span()[i],
+                context: self.assoc_type_binds.context()[i],
+            });
+        }
+        let mut fields = Soa::<FieldNode>::with_capacity(self.fields.len());
+        for i in 0..self.fields.len() {
+            fields.push(FieldNode {
+                name: self.fields.name()[i],
+                name_span: self.fields.name_span()[i],
+                ty: self.fields.ty()[i],
+                span: self.fields.span()[i],
+                context: self.fields.context()[i],
+            });
+        }
+        let mut field_inits = Soa::<FieldInitNode>::with_capacity(self.field_inits.len());
+        for i in 0..self.field_inits.len() {
+            field_inits.push(FieldInitNode {
+                name: self.field_inits.name()[i],
+                name_span: self.field_inits.name_span()[i],
+                value: self.field_inits.value()[i],
+                span: self.field_inits.span()[i],
+                context: self.field_inits.context()[i],
+            });
+        }
+        let mut map_entries = Soa::<MapEntryNode>::with_capacity(self.map_entries.len());
+        for i in 0..self.map_entries.len() {
+            map_entries.push(MapEntryNode {
+                key: self.map_entries.key()[i],
+                value: self.map_entries.value()[i],
+                span: self.map_entries.span()[i],
+                context: self.map_entries.context()[i],
+            });
+        }
+        let mut variants = Soa::<VariantNode>::with_capacity(self.variants.len());
+        for i in 0..self.variants.len() {
+            variants.push(VariantNode {
+                name: self.variants.name()[i],
+                name_span: self.variants.name_span()[i],
+                fields: self.variants.fields()[i],
+                span: self.variants.span()[i],
+                context: self.variants.context()[i],
+            });
+        }
+        let mut patterns = Soa::<PatternNode>::with_capacity(self.patterns.len());
+        for i in 0..self.patterns.len() {
+            patterns.push(PatternNode {
+                kind: self.patterns.kind()[i],
+                span: self.patterns.span()[i],
+                context: self.patterns.context()[i],
+            });
+        }
+        let mut match_arms = Soa::<MatchArmNode>::with_capacity(self.match_arms.len());
+        for i in 0..self.match_arms.len() {
+            match_arms.push(MatchArmNode {
+                pattern: self.match_arms.pattern()[i],
+                body: self.match_arms.body()[i],
+                span: self.match_arms.span()[i],
+                context: self.match_arms.context()[i],
+            });
+        }
+        let mut types = Soa::<TypeNode>::with_capacity(self.types.len());
+        for i in 0..self.types.len() {
+            types.push(TypeNode {
+                kind: self.types.kind()[i],
+                span: self.types.span()[i],
+                context: self.types.context()[i],
+            });
+        }
+        let mut stmts = Soa::<StmtNode>::with_capacity(self.stmts.len());
+        for i in 0..self.stmts.len() {
+            stmts.push(StmtNode {
+                kind: self.stmts.kind()[i],
+                span: self.stmts.span()[i],
+                context: self.stmts.context()[i],
+            });
+        }
+        let mut exprs = Soa::<ExprNode>::with_capacity(self.exprs.len());
+        for i in 0..self.exprs.len() {
+            exprs.push(ExprNode {
+                kind: self.exprs.kind()[i],
+                span: self.exprs.span()[i],
+                context: self.exprs.context()[i],
+            });
+        }
+        Self {
+            package_name: self.package_name,
+            package_span: self.package_span,
+            imports,
+            packages: self.packages.clone(),
+            attrs,
+            attr_args,
+            decls,
+            params,
+            type_params,
+            assoc_type_decls,
+            assoc_type_binds,
+            fields,
+            field_inits,
+            map_entries,
+            variants,
+            patterns,
+            match_arms,
+            types,
+            stmts,
+            exprs,
+            top_level: self.top_level.clone(),
+            attr_lists: self.attr_lists.clone(),
+            attr_arg_lists: self.attr_arg_lists.clone(),
+            decl_lists: self.decl_lists.clone(),
+            param_lists: self.param_lists.clone(),
+            type_param_lists: self.type_param_lists.clone(),
+            assoc_type_decl_lists: self.assoc_type_decl_lists.clone(),
+            assoc_type_bind_lists: self.assoc_type_bind_lists.clone(),
+            field_lists: self.field_lists.clone(),
+            field_init_lists: self.field_init_lists.clone(),
+            map_entry_lists: self.map_entry_lists.clone(),
+            variant_lists: self.variant_lists.clone(),
+            pattern_lists: self.pattern_lists.clone(),
+            match_arm_lists: self.match_arm_lists.clone(),
+            type_lists: self.type_lists.clone(),
+            stmt_lists: self.stmt_lists.clone(),
+            expr_lists: self.expr_lists.clone(),
+        }
+    }
+}
+
 impl Ast {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn push_attr_arg(
+        &mut self,
+        pkg: Option<(Symbol, Span)>,
+        name: Symbol,
+        name_span: Span,
+        span: Span,
+        context: SyntaxContext,
+    ) -> AttrArgId {
+        let id = AttrArgId(self.attr_args.len() as u32);
+        self.attr_args.push(AttrArgNode {
+            pkg,
+            name,
+            name_span,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_attr(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        args: IdxRange<AttrArgId>,
+        span: Span,
+        context: SyntaxContext,
+    ) -> AttrId {
+        let id = AttrId(self.attrs.len() as u32);
+        self.attrs.push(AttrNode {
+            name,
+            name_span,
+            args,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_attr_list(&mut self, items: &[AttrId]) -> IdxRange<AttrId> {
+        let start = self.attr_lists.len() as u32;
+        self.attr_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_attr_arg_list(&mut self, items: &[AttrArgId]) -> IdxRange<AttrArgId> {
+        let start = self.attr_arg_lists.len() as u32;
+        self.attr_arg_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    #[inline]
+    pub fn attr_slice(&self, range: IdxRange<AttrId>) -> &[AttrId] {
+        &self.attr_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn attr_arg_slice(&self, range: IdxRange<AttrArgId>) -> &[AttrArgId] {
+        &self.attr_arg_lists[range.as_range()]
     }
 
     pub fn push_import(
@@ -595,9 +913,20 @@ impl Ast {
     }
 
     pub fn push_decl(&mut self, kind: DeclKind, span: Span, context: SyntaxContext) -> DeclId {
+        self.push_decl_with_attrs(kind, IdxRange::EMPTY, span, context)
+    }
+
+    pub fn push_decl_with_attrs(
+        &mut self,
+        kind: DeclKind,
+        attrs: IdxRange<AttrId>,
+        span: Span,
+        context: SyntaxContext,
+    ) -> DeclId {
         let id = DeclId(self.decls.len() as u32);
         self.decls.push(DeclNode {
             kind,
+            attrs,
             span,
             context,
         });
@@ -887,8 +1216,18 @@ impl Ast {
     }
 
     #[inline]
+    pub fn decl_attrs(&self, id: DeclId) -> IdxRange<AttrId> {
+        self.decls.attrs()[id.index()]
+    }
+
+    #[inline]
     pub fn decl_span(&self, id: DeclId) -> Span {
         self.decls.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn decl_context(&self, id: DeclId) -> SyntaxContext {
+        self.decls.context()[id.index()]
     }
 
     #[inline]
@@ -899,6 +1238,11 @@ impl Ast {
     #[inline]
     pub fn pattern_span(&self, id: PatternId) -> Span {
         self.patterns.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn pattern_context(&self, id: PatternId) -> SyntaxContext {
+        self.patterns.context()[id.index()]
     }
 
     #[inline]
@@ -922,6 +1266,11 @@ impl Ast {
     }
 
     #[inline]
+    pub fn stmt_context(&self, id: StmtId) -> SyntaxContext {
+        self.stmts.context()[id.index()]
+    }
+
+    #[inline]
     pub fn expr_kind(&self, id: ExprId) -> ExprKind {
         self.exprs.kind()[id.index()]
     }
@@ -929,6 +1278,11 @@ impl Ast {
     #[inline]
     pub fn expr_span(&self, id: ExprId) -> Span {
         self.exprs.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn expr_context(&self, id: ExprId) -> SyntaxContext {
+        self.exprs.context()[id.index()]
     }
 
     #[inline]
@@ -1069,8 +1423,225 @@ impl Ast {
         format!("[{}]", parts.join(", "))
     }
 
+    /// Formats a type node in Mink source syntax (used by macro introspection APIs).
+    pub fn format_type(&self, id: TypeId, interner: &Interner) -> String {
+        self.fmt_type_inline(id, interner)
+    }
+
+    /// Formats an expression node in Mink source syntax (used by `ast_text`).
+    pub fn format_expr_source(&self, id: ExprId, interner: &Interner) -> String {
+        match self.expr_kind(id) {
+            ExprKind::IntLit(v) => v.to_string(),
+            ExprKind::BoolLit(v) => v.to_string(),
+            ExprKind::StrLit(sym) => format!("{:?}", interner.resolve(sym)),
+            ExprKind::Ident(sym) => interner.resolve(sym).to_owned(),
+            ExprKind::SelfValue => "self".to_owned(),
+            ExprKind::GenericInst { base, args } => {
+                let parts: Vec<String> = self
+                    .type_slice(args)
+                    .iter()
+                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .collect();
+                format!(
+                    "{}[{}]",
+                    self.format_expr_source(base, interner),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::Tuple(elems) => {
+                let parts: Vec<String> = self
+                    .expr_slice(elems)
+                    .iter()
+                    .map(|&e| self.format_expr_source(e, interner))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            ExprKind::StructLit {
+                pkg,
+                name,
+                type_args,
+                fields,
+                ..
+            } => {
+                let mut head = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                if !type_args.is_empty() {
+                    let parts: Vec<String> = self
+                        .type_slice(type_args)
+                        .iter()
+                        .map(|&t| self.fmt_type_inline(t, interner))
+                        .collect();
+                    let _ = write!(head, "[{}]", parts.join(", "));
+                }
+                let fparts: Vec<String> = self
+                    .field_init_slice(fields)
+                    .iter()
+                    .map(|&fid| {
+                        let fnm = interner.resolve(self.field_inits.name()[fid.index()]);
+                        let fval = self.format_expr_source(self.field_inits.value()[fid.index()], interner);
+                        format!("{fnm}: {fval}")
+                    })
+                    .collect();
+                format!("{head}{{{}}}", fparts.join(", "))
+            }
+            ExprKind::SliceLit { elem_ty, elems } => {
+                let parts: Vec<String> = self
+                    .expr_slice(elems)
+                    .iter()
+                    .map(|&e| self.format_expr_source(e, interner))
+                    .collect();
+                format!(
+                    "[]{}{{{}}}",
+                    self.fmt_type_inline(elem_ty, interner),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::MapLit {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                let parts: Vec<String> = self
+                    .map_entry_slice(entries)
+                    .iter()
+                    .map(|&eid| {
+                        let k = self.format_expr_source(self.map_entries.key()[eid.index()], interner);
+                        let v =
+                            self.format_expr_source(self.map_entries.value()[eid.index()], interner);
+                        format!("{k}: {v}")
+                    })
+                    .collect();
+                format!(
+                    "map[{}]{}{{{}}}",
+                    self.fmt_type_inline(key_ty, interner),
+                    self.fmt_type_inline(val_ty, interner),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::Make { ty, cap } => {
+                if let Some(c) = cap {
+                    format!(
+                        "make({}, {})",
+                        self.fmt_type_inline(ty, interner),
+                        self.format_expr_source(c, interner)
+                    )
+                } else {
+                    format!("make({})", self.fmt_type_inline(ty, interner))
+                }
+            }
+            ExprKind::Index { base, index } => format!(
+                "{}[{}]",
+                self.format_expr_source(base, interner),
+                self.format_expr_source(index, interner)
+            ),
+            ExprKind::Slice { base, low, high } => {
+                let lo = low
+                    .map(|e| self.format_expr_source(e, interner))
+                    .unwrap_or_default();
+                let hi = high
+                    .map(|e| self.format_expr_source(e, interner))
+                    .unwrap_or_default();
+                format!("{}[{lo}:{hi}]", self.format_expr_source(base, interner))
+            }
+            ExprKind::Field { base, field, .. } => format!(
+                "{}.{}",
+                self.format_expr_source(base, interner),
+                interner.resolve(field)
+            ),
+            ExprKind::TupleIndex { base, index, .. } => {
+                format!("{}.{index}", self.format_expr_source(base, interner))
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source(a, interner))
+                    .collect();
+                format!(
+                    "{}.{}({})",
+                    self.format_expr_source(receiver, interner),
+                    interner.resolve(method),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::Unary { op, operand } => format!(
+                "({}{})",
+                op.as_str(),
+                self.format_expr_source(operand, interner)
+            ),
+            ExprKind::Binary { op, lhs, rhs } => format!(
+                "({} {} {})",
+                self.format_expr_source(lhs, interner),
+                op.as_str(),
+                self.format_expr_source(rhs, interner)
+            ),
+            ExprKind::Call { callee, args } => {
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source(a, interner))
+                    .collect();
+                format!(
+                    "{}({})",
+                    self.format_expr_source(callee, interner),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source(a, interner))
+                    .collect();
+                format!("{qname}!({})", parts.join(", "))
+            }
+            ExprKind::Try(inner) => format!("{}?", self.format_expr_source(inner, interner)),
+            ExprKind::Error => "<error>".to_owned(),
+        }
+    }
+
+    fn fmt_attrs(&self, range: IdxRange<AttrId>, interner: &Interner, pad: &str, out: &mut String) {
+        for &aid in self.attr_slice(range) {
+            let name = interner.resolve(self.attrs.name()[aid.index()]);
+            let args = self.attrs.args()[aid.index()];
+            if args.is_empty() {
+                let _ = writeln!(out, "{pad}#[{name}]");
+            } else {
+                let parts: Vec<String> = self
+                    .attr_arg_slice(args)
+                    .iter()
+                    .map(|&arg_id| {
+                        let an = interner.resolve(self.attr_args.name()[arg_id.index()]);
+                        match self.attr_args.pkg()[arg_id.index()] {
+                            Some((ps, _)) => format!("{}.{an}", interner.resolve(ps)),
+                            None => an.to_owned(),
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "{pad}#[{name}({})]", parts.join(", "));
+            }
+        }
+    }
+
     fn fmt_decl(&self, id: DeclId, interner: &Interner, indent: usize, out: &mut String) {
         let pad = "  ".repeat(indent);
+        let attrs = self.decl_attrs(id);
+        if !attrs.is_empty() {
+            self.fmt_attrs(attrs, interner, &pad, out);
+        }
         match self.decl_kind(id) {
             DeclKind::Func {
                 name,
@@ -1111,6 +1682,41 @@ impl Ast {
                 let _ = writeln!(out);
                 if let Some(body_stmt) = body {
                     self.fmt_stmt(body_stmt, interner, indent + 1, out);
+                }
+            }
+            DeclKind::Macro {
+                name,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let _ = write!(out, "{pad}Macro {}(", interner.resolve(name));
+                for (i, &pid) in self.param_slice(params).iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(out, ", ");
+                    }
+                    let pname = interner.resolve(self.params.name()[pid.index()]);
+                    let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                    let _ = write!(out, "{pname} {pty}");
+                }
+                let _ = write!(out, ")");
+                if let Some(ret) = return_type {
+                    let _ = write!(out, " -> {}", self.fmt_type_inline(ret, interner));
+                }
+                let _ = writeln!(out);
+                self.fmt_stmt(body, interner, indent + 1, out);
+            }
+            DeclKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let _ = writeln!(out, "{pad}MacroCall {qname}!");
+                for &arg in self.expr_slice(args) {
+                    self.fmt_expr(arg, interner, indent + 1, out);
                 }
             }
             DeclKind::Struct {
@@ -1373,6 +1979,18 @@ impl Ast {
                 let _ = writeln!(out, "{pad}Defer");
                 self.fmt_expr(expr, interner, indent + 1, out);
             }
+            StmtKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let _ = writeln!(out, "{pad}MacroCall {qname}!");
+                for &arg in self.expr_slice(args) {
+                    self.fmt_expr(arg, interner, indent + 1, out);
+                }
+            }
             StmtKind::Return(expr) => {
                 let _ = writeln!(out, "{pad}Return");
                 if let Some(e) = expr {
@@ -1535,6 +2153,18 @@ impl Ast {
             ExprKind::Call { callee, args } => {
                 let _ = writeln!(out, "{pad}Call");
                 self.fmt_expr(callee, interner, indent + 1, out);
+                for &arg in self.expr_slice(args) {
+                    self.fmt_expr(arg, interner, indent + 1, out);
+                }
+            }
+            ExprKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let _ = writeln!(out, "{pad}MacroCall {qname}!");
                 for &arg in self.expr_slice(args) {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }

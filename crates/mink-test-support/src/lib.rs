@@ -13,6 +13,16 @@ pub fn render_ast(source: &str) -> String {
     out.format_ast()
 }
 
+pub fn render_expanded_ast(source: &str) -> String {
+    let out = mink_driver::check_source("test.mink", source);
+    assert!(
+        !out.has_errors(),
+        "unexpected compile errors:\n{}",
+        out.render_diagnostics_plain()
+    );
+    out.format_ast()
+}
+
 pub fn render_diagnostics(source: &str) -> String {
     let out = mink_driver::check_source("test.mink", source);
     assert!(
@@ -84,6 +94,21 @@ macro_rules! snapshot_ast {
     ($name:expr, $source:literal) => {{
         let source = $crate::indoc::indoc!($source);
         let rendered = $crate::format_snapshot("ast", source, &$crate::render_ast(source));
+        $crate::insta::with_settings!({
+            omit_expression => true,
+        }, {
+            $crate::insta::assert_snapshot!($name, rendered);
+        });
+    }};
+}
+
+/// Snapshots the post-macro-expansion SoA AST, embedding the dedented Mink source text.
+#[macro_export]
+macro_rules! snapshot_expanded_ast {
+    ($name:expr, $source:literal) => {{
+        let source = $crate::indoc::indoc!($source);
+        let rendered =
+            $crate::format_snapshot("expanded_ast", source, &$crate::render_expanded_ast(source));
         $crate::insta::with_settings!({
             omit_expression => true,
         }, {

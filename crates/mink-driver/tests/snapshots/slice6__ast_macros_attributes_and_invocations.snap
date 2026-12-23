@@ -1,0 +1,86 @@
+---
+source: crates/mink-driver/tests/slice6.rs
+---
+=== source ===
+package main
+
+#[derive(Clone, Eq)]
+type Point struct {
+    X int
+    Y int
+}
+
+#[derive_macro]
+macro CustomDerive(item Ast) Ast {
+    return ast_parse_decls("")
+}
+
+macro Double(x Ast) Ast {
+    s := ast_splice(x)
+    return ast_parse_expr("(" + s + " + " + s + ")")
+}
+
+macro SumAll(args []Ast) Ast {
+    return ast_parse_expr("0")
+}
+
+Make!(Answer, 42)
+
+fn Demo(a int, b int) int {
+    Swap!(a, b)
+    return Double!(a + 1) + util.Scale!(b)
+}
+
+=== ast ===
+Package main
+  #[derive(Clone, Eq)]
+  Struct Point
+    X int
+    Y int
+  #[derive_macro]
+  Macro CustomDerive(item Ast) -> Ast
+    Block
+      Return
+        Call
+          Ident(ast_parse_decls)
+          Str("")
+  Macro Double(x Ast) -> Ast
+    Block
+      ShortVarDecl s
+        Call
+          Ident(ast_splice)
+          Ident(x)
+      Return
+        Call
+          Ident(ast_parse_expr)
+          Binary(+)
+            Binary(+)
+              Binary(+)
+                Binary(+)
+                  Str("(")
+                  Ident(s)
+                Str(" + ")
+              Ident(s)
+            Str(")")
+  Macro SumAll(args []Ast) -> Ast
+    Block
+      Return
+        Call
+          Ident(ast_parse_expr)
+          Str("0")
+  MacroCall Make!
+    Ident(Answer)
+    Int(42)
+  Func Demo(a int, b int) -> int
+    Block
+      MacroCall Swap!
+        Ident(a)
+        Ident(b)
+      Return
+        Binary(+)
+          MacroCall Double!
+            Binary(+)
+              Ident(a)
+              Int(1)
+          MacroCall util.Scale!
+            Ident(b)
