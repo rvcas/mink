@@ -46,7 +46,7 @@ fn StackOnly(%0 (v): int, %1 (next): *struct#0) -> int {
   bb0:
     %2 (n) = {%0, %1}
     %3 (_t3) = &%2
-    call Node__Bump(%3, 5_int) -> bb1
-  bb1:
+    %6 (inl_Node__Bump__t2) = (*%3).0 + 5_int
+    (*%3).0 = %6
     return %2.0
 }

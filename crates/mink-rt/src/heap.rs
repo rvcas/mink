@@ -57,6 +57,7 @@ pub struct GcStats {
     pub live_bytes: u64,
     pub total_freed: u64,
     pub write_barrier_shades: u64,
+    pub next_gc_threshold: u64,
 }
 
 thread_local! {
@@ -82,7 +83,28 @@ pub(crate) static GC_LIVE_OBJECTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GC_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GC_TOTAL_FREED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GC_WB_SHADES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GC_PERCENT: AtomicUsize = AtomicUsize::new(100);
+pub(crate) static GC_MIN_THRESHOLD: AtomicUsize = AtomicUsize::new(MIN_GC_THRESHOLD);
 pub(crate) static GC_NEXT_THRESHOLD: AtomicUsize = AtomicUsize::new(MIN_GC_THRESHOLD);
+
+/// Configures Go-style GC growth target percentage (`100` = trigger GC at 2x surviving live bytes).
+pub fn set_gc_percent(percent: usize) {
+    GC_PERCENT.store(percent, Ordering::Relaxed);
+    let live = GC_LIVE_BYTES.load(Ordering::Relaxed) as usize;
+    let min_t = GC_MIN_THRESHOLD.load(Ordering::Relaxed);
+    let goal = live.saturating_mul(100 + percent) / 100;
+    GC_NEXT_THRESHOLD.store(goal.max(min_t), Ordering::Release);
+}
+
+/// Configures the minimum heap threshold in bytes before automatic GC triggers.
+pub fn set_min_gc_threshold(bytes: usize) {
+    let clamped = bytes.max(4096);
+    GC_MIN_THRESHOLD.store(clamped, Ordering::Relaxed);
+    let live = GC_LIVE_BYTES.load(Ordering::Relaxed) as usize;
+    let pct = GC_PERCENT.load(Ordering::Relaxed);
+    let goal = live.saturating_mul(100 + pct) / 100;
+    GC_NEXT_THRESHOLD.store(goal.max(clamped), Ordering::Release);
+}
 
 /// Returns a snapshot of global GC counters.
 pub fn gc_stats() -> GcStats {
@@ -92,6 +114,7 @@ pub fn gc_stats() -> GcStats {
         live_bytes: GC_LIVE_BYTES.load(Ordering::Relaxed),
         total_freed: GC_TOTAL_FREED.load(Ordering::Relaxed),
         write_barrier_shades: GC_WB_SHADES.load(Ordering::Relaxed),
+        next_gc_threshold: GC_NEXT_THRESHOLD.load(Ordering::Relaxed) as u64,
     }
 }
 

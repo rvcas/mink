@@ -18,6 +18,7 @@ pub mod sched;
 pub mod slice;
 pub mod std_rt;
 pub mod string;
+pub mod timer;
 
 use std::io::Write;
 use std::process;
@@ -33,7 +34,8 @@ pub use gc::{
     mink_rt_gc_safepoint, mink_rt_write_barrier, mink_rt_write_barrier_range,
 };
 pub use heap::{
-    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc, thread_alloc_stats,
+    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc, set_gc_percent,
+    set_min_gc_threshold, thread_alloc_stats,
 };
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
@@ -56,6 +58,7 @@ pub use std_rt::{
     mink_rt_time_after, mink_rt_time_now, set_program_args,
 };
 pub use string::{MinkString, mink_rt_str_concat, mink_rt_str_eq};
+pub use timer::{TimerStats, timer_stats};
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 

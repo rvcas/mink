@@ -9,8 +9,8 @@ use mink_ast::{Ast, ExprId, ExprKind, PatternId, StmtId, StmtKind, UnaryOp};
 use mink_types::{LocalId, Storage, TyId, TyKind};
 
 use crate::{
-    CaptureSource, FuncSig, LocalInfo, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern,
-    TypedPackage,
+    BuiltinCall, CaptureSource, FmtArgConv, FmtCallKind, FuncSig, LocalInfo, MethodDispatch,
+    ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
 };
 
 /// Runs escape analysis across all functions in `typed` and fills `local.storage`
@@ -22,17 +22,26 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
         .iter()
         .map(|f| vec![false; f.total_param_count()])
         .collect();
+    let mut param_returns: Vec<Vec<bool>> = typed
+        .functions
+        .iter()
+        .map(|f| vec![false; f.total_param_count()])
+        .collect();
 
     loop {
         let mut changed = false;
         for f_idx in 0..fn_count {
             let sig = &typed.functions[f_idx];
             let locals = &typed.func_locals[f_idx];
-            let analysis = analyze_fn(ast, typed, sig, locals, &param_escapes);
+            let analysis = analyze_fn(ast, typed, sig, locals, &param_escapes, &param_returns);
             let p_count = sig.total_param_count();
             for p in 0..p_count {
                 if analysis.escaped[p] && !param_escapes[f_idx][p] {
                     param_escapes[f_idx][p] = true;
+                    changed = true;
+                }
+                if analysis.returned[p] && !param_returns[f_idx][p] {
+                    param_returns[f_idx][p] = true;
                     changed = true;
                 }
             }
@@ -44,10 +53,18 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
 
     for f_idx in 0..fn_count {
         let sig = &typed.functions[f_idx];
-        let analysis = analyze_fn(ast, typed, sig, &typed.func_locals[f_idx], &param_escapes);
+        let analysis = analyze_fn(
+            ast,
+            typed,
+            sig,
+            &typed.func_locals[f_idx],
+            &param_escapes,
+            &param_returns,
+        );
         for (l_idx, local) in typed.func_locals[f_idx].iter_mut().enumerate() {
             let is_agg = typed.types.is_aggregate(local.ty);
-            if analysis.addr_taken[l_idx] && analysis.escaped[l_idx] {
+            let outlives_frame = analysis.escaped[l_idx] || analysis.returned[l_idx];
+            if analysis.addr_taken[l_idx] && outlives_frame {
                 local.storage = Storage::Heap;
             } else if is_agg || analysis.addr_taken[l_idx] {
                 local.storage = Storage::Stack;
@@ -61,6 +78,19 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
 struct FnEscapeResult {
     addr_taken: Vec<bool>,
     escaped: Vec<bool>,
+    returned: Vec<bool>,
+}
+
+fn propagate_flags(points_to: &[Vec<usize>], flags: &mut [bool]) {
+    let mut worklist: Vec<usize> = (0..flags.len()).filter(|&i| flags[i]).collect();
+    while let Some(u) = worklist.pop() {
+        for &src in &points_to[u] {
+            if !flags[src] {
+                flags[src] = true;
+                worklist.push(src);
+            }
+        }
+    }
 }
 
 fn analyze_fn(
@@ -69,35 +99,33 @@ fn analyze_fn(
     sig: &FuncSig,
     locals: &[LocalInfo],
     param_escapes: &[Vec<bool>],
+    param_returns: &[Vec<bool>],
 ) -> FnEscapeResult {
     let n = locals.len();
     let mut addr_taken = vec![false; n];
     let mut points_to: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut escaped = vec![false; n];
+    let mut returned = vec![false; n];
 
     let mut ctx = FnEscapeCtx {
         ast,
         typed,
         param_escapes,
+        param_returns,
         addr_taken: &mut addr_taken,
         points_to: &mut points_to,
         escaped: &mut escaped,
+        returned: &mut returned,
     };
     ctx.walk_stmt(sig.body);
 
-    let mut worklist: Vec<usize> = (0..n).filter(|&i| escaped[i]).collect();
-    while let Some(u) = worklist.pop() {
-        for &src in &points_to[u] {
-            if !escaped[src] {
-                escaped[src] = true;
-                worklist.push(src);
-            }
-        }
-    }
+    propagate_flags(&points_to, &mut escaped);
+    propagate_flags(&points_to, &mut returned);
 
     FnEscapeResult {
         addr_taken,
         escaped,
+        returned,
     }
 }
 
@@ -105,9 +133,11 @@ struct FnEscapeCtx<'a> {
     ast: &'a Ast,
     typed: &'a TypedPackage,
     param_escapes: &'a [Vec<bool>],
+    param_returns: &'a [Vec<bool>],
     addr_taken: &'a mut [bool],
     points_to: &'a mut [Vec<usize>],
     escaped: &'a mut [bool],
+    returned: &'a mut [bool],
 }
 
 impl<'a> FnEscapeCtx<'a> {
@@ -269,7 +299,7 @@ impl<'a> FnEscapeCtx<'a> {
                 if let Some(e) = expr {
                     let srcs = self.walk_expr(e);
                     for s in srcs {
-                        self.escaped[s] = true;
+                        self.returned[s] = true;
                     }
                 }
             }
@@ -330,7 +360,7 @@ impl<'a> FnEscapeCtx<'a> {
                 let srcs = self.walk_expr(inner);
                 if self.typed.expr_try[id.index()].is_some_and(|t| !t.is_option) {
                     for &s in &srcs {
-                        self.escaped[s] = true;
+                        self.returned[s] = true;
                     }
                 }
                 srcs
@@ -409,18 +439,44 @@ impl<'a> FnEscapeCtx<'a> {
                         out.extend(self.walk_expr(arg));
                     }
                     out
-                } else if self.typed.expr_builtins[id.index()].is_some() {
-                    for &arg in self.ast.expr_slice(args) {
-                        for s in self.walk_expr(arg) {
-                            self.escaped[s] = true;
+                } else if let Some(builtin) = self.typed.expr_builtins[id.index()] {
+                    match builtin {
+                        BuiltinCall::Append => {
+                            let arg_slice = self.ast.expr_slice(args);
+                            if let Some((&first, rest)) = arg_slice.split_first() {
+                                let slice_srcs = self.walk_expr(first);
+                                for &elem in rest {
+                                    for s in self.walk_expr(elem) {
+                                        self.escaped[s] = true;
+                                    }
+                                }
+                                slice_srcs
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        BuiltinCall::Len
+                        | BuiltinCall::Cap
+                        | BuiltinCall::Delete
+                        | BuiltinCall::Close
+                        | BuiltinCall::Gc
+                        | BuiltinCall::Panic
+                        | BuiltinCall::Recover
+                        | BuiltinCall::Cast(_)
+                        | BuiltinCall::MacroIntrinsic(_)
+                        | BuiltinCall::StdIntrinsic(_) => {
+                            for &arg in self.ast.expr_slice(args) {
+                                let _ = self.walk_expr(arg);
+                            }
+                            Vec::new()
                         }
                     }
-                    Vec::new()
                 } else {
                     let callee_id = match self.typed.expr_resolutions[id.index()] {
                         Some(Resolution::Func(fid)) => Some(fid),
                         _ => None,
                     };
+                    let mut ret_srcs = Vec::new();
                     for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
                         let srcs = self.walk_expr(arg);
                         let escapes = callee_id
@@ -430,9 +486,14 @@ impl<'a> FnEscapeCtx<'a> {
                             for s in srcs {
                                 self.escaped[s] = true;
                             }
+                        } else if callee_id
+                            .and_then(|fid| self.param_returns[fid.index()].get(i).copied())
+                            .unwrap_or(false)
+                        {
+                            ret_srcs.extend(srcs);
                         }
                     }
-                    Vec::new()
+                    ret_srcs
                 }
             }
             ExprKind::Closure { .. } => {
@@ -455,8 +516,44 @@ impl<'a> FnEscapeCtx<'a> {
                         out.extend(self.walk_expr(arg));
                     }
                     out
+                } else if let Some(fmt_info) = self.typed.expr_fmt_calls[id.index()].as_ref() {
+                    let arg_slice = self.ast.expr_slice(args);
+                    let conv_args = if fmt_info.kind == FmtCallKind::Sprintf {
+                        if let Some((&fmt_arg, rest)) = arg_slice.split_first() {
+                            let _ = self.walk_expr(fmt_arg);
+                            rest
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        arg_slice
+                    };
+                    for (&arg, conv) in conv_args.iter().zip(fmt_info.arg_convs.iter()) {
+                        let srcs = self.walk_expr(arg);
+                        let escapes = match conv {
+                            FmtArgConv::String
+                            | FmtArgConv::Bool
+                            | FmtArgConv::SignedInt
+                            | FmtArgConv::UnsignedInt
+                            | FmtArgConv::Float => false,
+                            FmtArgConv::StringerDirect { func, .. } => self.param_escapes
+                                [func.index()]
+                            .first()
+                            .copied()
+                            .unwrap_or(false),
+                            FmtArgConv::StringerDynamic { .. }
+                            | FmtArgConv::StringerBound { .. } => true,
+                        };
+                        if escapes {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
+                        }
+                    }
+                    Vec::new()
                 } else {
                     let info = self.typed.expr_method_calls[id.index()];
+                    let mut ret_srcs = Vec::new();
                     let (callee_id, param_offset) = match info {
                         Some(mc) => {
                             let direct_fid = match mc.dispatch {
@@ -467,6 +564,9 @@ impl<'a> FnEscapeCtx<'a> {
                             let recv_escapes = direct_fid
                                 .and_then(|fid| self.param_escapes[fid.index()].first().copied())
                                 .unwrap_or(true);
+                            let recv_returns = direct_fid
+                                .and_then(|fid| self.param_returns[fid.index()].first().copied())
+                                .unwrap_or(false);
                             let offset = match mc.receiver_mode {
                                 ReceiverMode::Static => 0,
                                 ReceiverMode::PassDirect | ReceiverMode::AutoDeref => {
@@ -475,6 +575,8 @@ impl<'a> FnEscapeCtx<'a> {
                                         for s in srcs {
                                             self.escaped[s] = true;
                                         }
+                                    } else if recv_returns {
+                                        ret_srcs.extend(srcs);
                                     }
                                     1
                                 }
@@ -488,6 +590,8 @@ impl<'a> FnEscapeCtx<'a> {
                                         for s in srcs {
                                             self.escaped[s] = true;
                                         }
+                                    } else if recv_returns {
+                                        ret_srcs.extend(srcs);
                                     }
                                     1
                                 }
@@ -510,9 +614,18 @@ impl<'a> FnEscapeCtx<'a> {
                             for s in srcs {
                                 self.escaped[s] = true;
                             }
+                        } else if callee_id
+                            .and_then(|fid| {
+                                self.param_returns[fid.index()]
+                                    .get(i + param_offset)
+                                    .copied()
+                            })
+                            .unwrap_or(false)
+                        {
+                            ret_srcs.extend(srcs);
                         }
                     }
-                    Vec::new()
+                    ret_srcs
                 }
             }
             ExprKind::Recv(inner) => {

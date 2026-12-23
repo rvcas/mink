@@ -1,0 +1,76 @@
+---
+source: crates/mink-driver/tests/slice10.rs
+---
+=== source ===
+package main
+
+fn Double(n int) int {
+    return n + n
+}
+
+fn Square(n int) int {
+    return n * n
+}
+
+fn ComputeConst() int {
+    dead := 999 * 777
+    a := Double(4)
+    b := Square(3)
+    if true && (10 > 3) {
+        return a + b
+    }
+    return dead
+}
+
+fn Identity(p *int) *int {
+    return p
+}
+
+fn ReadViaIdentity(n int) int {
+    x := n
+    q := Identity(&x)
+    return *q
+}
+
+fn EscapeViaIdentity(n int) *int {
+    x := n
+    return Identity(&x)
+}
+
+=== mir ===
+fn Double(%0 (n): int) -> int {
+  bb0:
+    %1 (_t1) = %0 + %0
+    return %1
+}
+
+fn Square(%0 (n): int) -> int {
+  bb0:
+    %1 (_t1) = %0 * %0
+    return %1
+}
+
+fn ComputeConst() -> int {
+  bb0:
+    return 17_int
+}
+
+fn Identity(%0 (p): *int) -> *int {
+  bb0:
+    return %0
+}
+
+fn ReadViaIdentity(%0 (n): int) -> int {
+  bb0:
+    %1 (x) = %0
+    %3 (_t3) = &%1
+    return (*%3)
+}
+
+fn EscapeViaIdentity(%0 (n): int) -> *int {
+  bb0:
+    %1 (x) = heap_alloc(size=8, align=8, ptr_bits=0x0)
+    %1 (x) = %0
+    %2 (_t2) = &%1
+    return %2
+}

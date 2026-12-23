@@ -18,11 +18,9 @@ fn MakePoint(x int, y int) *Point {
 ; fn MakePoint
 function u0:0(i64, i64) -> i64 system_v {
     ss0 = explicit_slot 8, align = 8
-    ss1 = explicit_slot 8, align = 8
-    ss2 = explicit_slot 48, align = 8
+    ss1 = explicit_slot 32, align = 8
     gv0 = symbol colocated userextname0
-    gv1 = symbol colocated userextname1
-    gv2 = symbol colocated userextname3
+    gv1 = symbol colocated userextname2
     sig0 = (i64) system_v
     sig1 = (i64, i64, i64) -> i64 system_v
     sig2 = () system_v
@@ -36,39 +34,28 @@ block0(v0: i64, v1: i64):
     store v3, v2  ; v3 = 0
     v4 = stack_addr.i64 ss1
     v5 = iconst.i64 0
+    v6 = iconst.i64 1
     store v5, v4  ; v5 = 0
-    v6 = stack_addr.i64 ss2
-    v7 = iconst.i64 0
-    v8 = iconst.i64 2
-    store v7, v6  ; v7 = 0
-    store v8, v6+8  ; v8 = 2
-    v9 = stack_addr.i64 ss0
-    v10 = symbol_value.i64 gv0
-    store v9, v6+16
-    store v10, v6+24
-    v11 = stack_addr.i64 ss1
-    v12 = symbol_value.i64 gv1
-    store v11, v6+32
-    store v12, v6+40
-    call fn0(v6)
-    v13 = symbol_value.i64 gv2
-    v14 = iconst.i64 16
-    v15 = iconst.i64 8
-    v16 = call fn1(v14, v15, v13)  ; v14 = 16, v15 = 8
-    v17 = stack_addr.i64 ss0
-    store v16, v17
+    store v6, v4+8  ; v6 = 1
+    v7 = stack_addr.i64 ss0
+    v8 = symbol_value.i64 gv0
+    store v7, v4+16
+    store v8, v4+24
+    call fn0(v4)
+    v9 = symbol_value.i64 gv1
+    v10 = iconst.i64 16
+    v11 = iconst.i64 8
+    v12 = call fn1(v10, v11, v9)  ; v10 = 16, v11 = 8
+    v13 = stack_addr.i64 ss0
+    store v12, v13
+    v14 = stack_addr.i64 ss0
+    v15 = load.i64 v14
+    store v0, v15
+    v16 = iconst.i64 8
+    v17 = iadd v15, v16  ; v16 = 8
+    store v1, v17
     v18 = stack_addr.i64 ss0
     v19 = load.i64 v18
-    store v0, v19
-    v20 = iconst.i64 8
-    v21 = iadd v19, v20  ; v20 = 8
-    store v1, v21
-    v22 = stack_addr.i64 ss0
-    v23 = load.i64 v22
-    v24 = stack_addr.i64 ss1
-    store v23, v24
-    v25 = stack_addr.i64 ss1
-    v26 = load.i64 v25
     call fn2()
-    return v26
+    return v19
 }

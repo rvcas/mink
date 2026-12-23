@@ -38,8 +38,6 @@ fn CheckedDiv(%0 (a): int, %1 (b): int) -> Result[int, int] {
     %3 (_t3) = enum(tag=1, 1_int)
     return %3
   bb2:
-    goto bb3
-  bb3:
     %4 (_t4) = %0 / %1
     %5 (_t5) = enum(tag=0, %4)
     return %5
@@ -49,9 +47,10 @@ fn Run(%0 (b): int, %1 (log): *int) -> Result[int, int] {
   bb0:
     %3 (_t3) = false
     %4 (_t4) = %1
-    %5 (_t5) = 9_int
     %3 (_t3) = true
-    %7 = call CheckedDiv(100_int, %0) -> bb1
+    %17 (inl_CheckedDiv_b) = %0
+    %18 (inl_CheckedDiv__t2) = %17 == 0_int
+    branch %18 ? bb11 : bb12
   bb1:
     %6 (_t6) = %7
     %8 (_t8) = tag(%6)
@@ -70,19 +69,40 @@ fn Run(%0 (b): int, %1 (log): *int) -> Result[int, int] {
     panic_leave()
     branch %3 ? bb4 : bb5
   bb4:
-    call Mark(%4, %5) -> bb5
+    %22 (inl_Mark_p) = %4
+    %24 (inl_Mark__t2) = (*%22) * 10_int
+    %25 (inl_Mark__t3) = %24 + 9_int
+    (*%22) = %25
+    goto bb5
   bb5:
     return %11
   bb6:
-    call Mark(%4, %5) -> bb7
+    %26 (inl_Mark_p) = %4
+    %28 (inl_Mark__t2) = (*%26) * 10_int
+    %29 (inl_Mark__t3) = %28 + 9_int
+    (*%26) = %29
+    goto bb7
   bb7:
     return %14
   bb8:
     branch %3 ? bb9 : bb10
   bb9:
-    call Mark(%4, %5) -> bb10
+    %30 (inl_Mark_p) = %4
+    %32 (inl_Mark__t2) = (*%30) * 10_int
+    %33 (inl_Mark__t3) = %32 + 9_int
+    (*%30) = %33
+    goto bb10
   bb10:
     panic_rethrow()
     %15 (_t15) = zero_init()
     return %15
+  bb11:
+    %19 (inl_CheckedDiv__t3) = enum(tag=1, 1_int)
+    %7 (_t7) = %19
+    goto bb1
+  bb12:
+    %20 (inl_CheckedDiv__t4) = 100_int / %17
+    %21 (inl_CheckedDiv__t5) = enum(tag=0, %20)
+    %7 (_t7) = %21
+    goto bb1
 }

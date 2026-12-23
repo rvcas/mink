@@ -43,10 +43,8 @@ fn CountEven(%0 (n): int) -> int {
   bb7:
     %8 (_t8) = %2 + 1_int
     %2 (count) = %8
-    goto bb9
+    goto bb8
   bb8:
-    goto bb9
-  bb9:
     %9 (_t9) = %1 + 1_int
     %1 (i) = %9
     goto bb1

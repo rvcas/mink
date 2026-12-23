@@ -46,12 +46,10 @@ fn SafeDiv(%0 (a): int, %1 (b): int) -> int {
     %9 (_t9) = str("div by zero")
     panic(%9)
   bb2:
-    goto bb3
-  bb3:
     %10 (_t10) = make_fn(Inc)
     %3 (f) = %10
-    %11 = call_indirect %3(%0) -> bb4
-  bb4:
+    %11 = call_indirect %3(%0) -> bb3
+  bb3:
     %12 (_t12) = cast<f64>(%11)
     %13 (_t13) = cast<f64>(%1)
     %14 (_t14) = %12 / %13
@@ -59,16 +57,16 @@ fn SafeDiv(%0 (a): int, %1 (b): int) -> int {
     %2 (res) = %15
     %16 (_t16) = %2
     panic_leave()
-    branch %5 ? bb5 : bb6
+    branch %5 ? bb4 : bb5
+  bb4:
+    call_indirect %4() -> bb5
   bb5:
-    call_indirect %4() -> bb6
-  bb6:
     return %16
+  bb6:
+    branch %5 ? bb7 : bb8
   bb7:
-    branch %5 ? bb8 : bb9
+    call_indirect %4() -> bb8
   bb8:
-    call_indirect %4() -> bb9
-  bb9:
     panic_rethrow()
     %17 (_t17) = zero_init()
     return %17
@@ -80,21 +78,16 @@ fn SafeDiv__closure_2() -> () {
     %1 (_t1) = %2
     %3 (_t3) = tag(%1)
     %4 (_t4) = %3 == 1_u32
-    branch %4 ? bb4 : bb3
+    branch %4 ? bb2 : bb3
   bb1:
     return
   bb2:
-    %5 (_t5) = -(1_int)
-    (*%0) = %5
+    (*%0) = -1_int
     goto bb1
   bb3:
     %6 (_t6) = tag(%1)
     %7 (_t7) = %6 == 0_u32
-    branch %7 ? bb5 : bb6
+    branch %7 ? bb1 : bb4
   bb4:
-    goto bb2
-  bb5:
-    goto bb1
-  bb6:
     unreachable
 }

@@ -1,5 +1,9 @@
+pub mod opt;
+
 use std::collections::HashMap;
 use std::fmt::Write;
+
+pub use opt::{OptStats, optimize_package};
 
 use mink_ast::{
     Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp,

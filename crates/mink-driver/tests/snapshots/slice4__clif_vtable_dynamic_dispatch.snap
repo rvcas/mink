@@ -57,8 +57,8 @@ block1:
 function u0:0() -> i64 system_v {
     ss0 = explicit_slot 8, align = 8
     ss1 = explicit_slot 16, align = 8
-    ss2 = explicit_slot 32, align = 8
-    ss3 = explicit_slot 16, align = 8
+    ss2 = explicit_slot 16, align = 8
+    ss3 = explicit_slot 32, align = 8
     gv0 = symbol colocated userextname0
     gv1 = symbol colocated userextname2
     gv2 = symbol colocated userextname4
@@ -68,20 +68,19 @@ function u0:0() -> i64 system_v {
     sig3 = () system_v
     fn0 = u0:5 sig0
     fn1 = u0:4 sig1
-    fn2 = colocated u0:1 sig2
-    fn3 = u0:6 sig3
+    fn2 = u0:6 sig3
 
 block0:
-    v0 = stack_addr.i64 ss1
+    v0 = stack_addr.i64 ss2
     v1 = iconst.i64 0
     store v1, v0  ; v1 = 0
     store v1, v0+8  ; v1 = 0
-    v2 = stack_addr.i64 ss2
+    v2 = stack_addr.i64 ss3
     v3 = iconst.i64 0
     v4 = iconst.i64 1
     store v3, v2  ; v3 = 0
     store v4, v2+8  ; v4 = 1
-    v5 = stack_addr.i64 ss1
+    v5 = stack_addr.i64 ss2
     v6 = symbol_value.i64 gv0
     store v5, v2+16
     store v6, v2+24
@@ -100,17 +99,21 @@ block0:
     v16 = symbol_value.i64 gv2
     store v13, v9
     store v16, v9+8
-    v17 = stack_addr.i64 ss3
+    v17 = stack_addr.i64 ss2
     v18 = stack_addr.i64 ss1
     v19 = load.i64 v18
     store v19, v17
     v20 = load.i64 v18+8
     store v20, v17+8
-    v21 = call fn2(v17)
-    v22 -> v21
+    v21 = stack_addr.i64 ss2
+    v22 = load.i64 v21
+    v23 = load.i64 v21+8
+    v24 = load.i64 v23
+    v25 = call_indirect sig2, v24(v22)
+    v26 -> v25
     jump block1
 
 block1:
-    call fn3()
-    return v22
+    call fn2()
+    return v26
 }

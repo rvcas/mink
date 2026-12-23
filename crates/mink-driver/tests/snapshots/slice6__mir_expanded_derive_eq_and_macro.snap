@@ -27,15 +27,11 @@ fn Vec2__Eq(%0 (self): *struct#0, %1 (other): *struct#0) -> bool {
   bb1:
     return false
   bb2:
-    goto bb3
-  bb3:
     %3 (_t3) = (*%0).1 != (*%1).1
-    branch %3 ? bb4 : bb5
-  bb4:
+    branch %3 ? bb3 : bb4
+  bb3:
     return false
-  bb5:
-    goto bb6
-  bb6:
+  bb4:
     return true
 }
 

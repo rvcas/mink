@@ -1082,51 +1082,453 @@ fn find_loop_headers(func: &MirFunction) -> Vec<bool> {
     is_header
 }
 
-fn func_has_gc_safepoint(func: &MirFunction, loop_headers: &[bool]) -> bool {
-    if loop_headers.iter().any(|&h| h) {
-        return true;
+fn std_intrinsic_may_safepoint(kind: StdIntrinsic) -> bool {
+    !matches!(
+        kind,
+        StdIntrinsic::TimeNow
+            | StdIntrinsic::OsExit
+            | StdIntrinsic::FmtPrint
+            | StdIntrinsic::FmtPrintln
+    )
+}
+
+fn stmt_may_safepoint(stmt: &MirStmt) -> bool {
+    match stmt {
+        MirStmt::HeapAlloc { .. }
+        | MirStmt::MapSet { .. }
+        | MirStmt::GoSpawn { .. }
+        | MirStmt::ChanSend { .. }
+        | MirStmt::ChanClose { .. }
+        | MirStmt::GcCollect => true,
+        MirStmt::StdIntrinsicVoid { kind, .. } => std_intrinsic_may_safepoint(*kind),
+        MirStmt::Assign { rvalue, .. } => match rvalue {
+            Rvalue::MakeInterface { via_ptr: false, .. }
+            | Rvalue::MakeClosure { .. }
+            | Rvalue::Recover
+            | Rvalue::StrConcat { .. }
+            | Rvalue::SliceAlloc { .. }
+            | Rvalue::SliceAppend { .. }
+            | Rvalue::MapNew { .. }
+            | Rvalue::ChanNew { .. }
+            | Rvalue::ChanRecv { .. }
+            | Rvalue::Select { .. } => true,
+            Rvalue::StdIntrinsic { kind, .. } => std_intrinsic_may_safepoint(*kind),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn term_may_safepoint(term: &Terminator, func_may_safepoint: &[bool]) -> bool {
+    match term {
+        Terminator::Call { callee, .. } => func_may_safepoint[callee.index()],
+        Terminator::CallIndirect { .. } | Terminator::VtableCall { .. } => true,
+        _ => false,
+    }
+}
+
+/// Computes, via whole-package call-graph fixed point, which functions may reach a GC
+/// safepoint or heap allocation (directly or transitively). Leaf and non-allocating call
+/// trees return `false` and skip `MinkGcFrame` setup/teardown completely.
+pub fn compute_func_may_safepoint(pkg: &MirPackage) -> Vec<bool> {
+    let n = pkg.functions.len();
+    let mut may_sp = vec![false; n];
+
+    for (i, func) in pkg.functions.iter().enumerate() {
+        let loop_headers = find_loop_headers(func);
+        let has_heap_param = func
+            .params
+            .iter()
+            .any(|&pid| func.locals[pid.index()].storage == Storage::Heap);
+        if has_heap_param || loop_headers.iter().any(|&h| h) {
+            may_sp[i] = true;
+            continue;
+        }
+        'blocks: for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if stmt_may_safepoint(stmt) {
+                    may_sp[i] = true;
+                    break 'blocks;
+                }
+            }
+            if matches!(
+                bb.term,
+                Terminator::CallIndirect { .. } | Terminator::VtableCall { .. }
+            ) {
+                may_sp[i] = true;
+                break 'blocks;
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (i, func) in pkg.functions.iter().enumerate() {
+            if may_sp[i] {
+                continue;
+            }
+            for bb in &func.blocks {
+                if let Terminator::Call { callee, .. } = &bb.term
+                    && may_sp[callee.index()]
+                {
+                    may_sp[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    may_sp
+}
+
+fn mark_operand_locals(op: &Operand, bits: &mut [bool]) {
+    if let Operand::Place(p) = op {
+        bits[p.base.index()] = true;
+        for proj in &p.projections {
+            if let Projection::Index(idx) = proj {
+                bits[idx.index()] = true;
+            }
+        }
+    }
+}
+
+fn mark_rvalue_locals(rv: &Rvalue, bits: &mut [bool]) {
+    match rv {
+        Rvalue::Use(op) | Rvalue::EnumTag(op) => mark_operand_locals(op, bits),
+        Rvalue::ZeroInit
+        | Rvalue::MakeFnValue { .. }
+        | Rvalue::Recover
+        | Rvalue::StrLit(_)
+        | Rvalue::MapNew { .. } => {}
+        Rvalue::Unary { operand, .. } | Rvalue::Cast { operand, .. } => {
+            mark_operand_locals(operand, bits);
+        }
+        Rvalue::Binary { lhs, rhs, .. }
+        | Rvalue::StrConcat { lhs, rhs }
+        | Rvalue::StrEq { lhs, rhs, .. } => {
+            mark_operand_locals(lhs, bits);
+            mark_operand_locals(rhs, bits);
+        }
+        Rvalue::AddrOf(p) => {
+            bits[p.base.index()] = true;
+            for proj in &p.projections {
+                if let Projection::Index(idx) = proj {
+                    bits[idx.index()] = true;
+                }
+            }
+        }
+        Rvalue::Aggregate(ops)
+        | Rvalue::EnumInit { fields: ops, .. }
+        | Rvalue::MakeClosure { captures: ops, .. }
+        | Rvalue::MacroIntrinsic { args: ops, .. }
+        | Rvalue::StdIntrinsic { args: ops, .. } => {
+            for o in ops {
+                mark_operand_locals(o, bits);
+            }
+        }
+        Rvalue::MakeInterface { value, .. } => mark_operand_locals(value, bits),
+        Rvalue::StrIndex { base, index } => {
+            mark_operand_locals(base, bits);
+            mark_operand_locals(index, bits);
+        }
+        Rvalue::SliceAlloc { cap, .. } | Rvalue::ChanNew { cap, .. } => {
+            mark_operand_locals(cap, bits);
+        }
+        Rvalue::SliceAppend { slice, elem, .. } => {
+            mark_operand_locals(slice, bits);
+            mark_operand_locals(elem, bits);
+        }
+        Rvalue::SliceSub {
+            base, low, high, ..
+        } => {
+            mark_operand_locals(base, bits);
+            if let Some(lo) = low {
+                mark_operand_locals(lo, bits);
+            }
+            if let Some(hi) = high {
+                mark_operand_locals(hi, bits);
+            }
+        }
+        Rvalue::Len { target, .. } | Rvalue::Cap { target, .. } => {
+            mark_operand_locals(target, bits);
+        }
+        Rvalue::MapGet { map, key, .. } => {
+            mark_operand_locals(map, bits);
+            mark_operand_locals(key, bits);
+        }
+        Rvalue::ChanRecv { chan, .. } => mark_operand_locals(chan, bits),
+        Rvalue::Select { cases, .. } => {
+            for c in cases {
+                match c {
+                    MirSelectCase::Recv { chan, .. } => mark_operand_locals(chan, bits),
+                    MirSelectCase::Send { chan, value, .. } => {
+                        mark_operand_locals(chan, bits);
+                        mark_operand_locals(value, bits);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mark_stmt_reads(stmt: &MirStmt, bits: &mut [bool]) {
+    match stmt {
+        MirStmt::HeapAlloc { .. }
+        | MirStmt::GcCollect
+        | MirStmt::PanicLeave
+        | MirStmt::PanicRethrow => {}
+        MirStmt::Assign { dst, rvalue } => {
+            if !dst.projections.is_empty() {
+                bits[dst.base.index()] = true;
+            }
+            for proj in &dst.projections {
+                if let Projection::Index(idx) = proj {
+                    bits[idx.index()] = true;
+                }
+            }
+            mark_rvalue_locals(rvalue, bits);
+        }
+        MirStmt::MapSet { map, key, val, .. } => {
+            mark_operand_locals(map, bits);
+            mark_operand_locals(key, bits);
+            mark_operand_locals(val, bits);
+        }
+        MirStmt::MapDelete { map, key, .. } => {
+            mark_operand_locals(map, bits);
+            mark_operand_locals(key, bits);
+        }
+        MirStmt::GoSpawn { target, args, .. } => {
+            match target {
+                GoTarget::Direct(_) => {}
+                GoTarget::Dynamic { receiver, .. } => mark_operand_locals(receiver, bits),
+                GoTarget::Indirect { callee, .. } => mark_operand_locals(callee, bits),
+            }
+            for a in args {
+                mark_operand_locals(a, bits);
+            }
+        }
+        MirStmt::ChanSend { chan, value, .. } => {
+            mark_operand_locals(chan, bits);
+            mark_operand_locals(value, bits);
+        }
+        MirStmt::ChanClose { chan } => mark_operand_locals(chan, bits),
+        MirStmt::MacroIntrinsicVoid { args, .. } | MirStmt::StdIntrinsicVoid { args, .. } => {
+            for a in args {
+                mark_operand_locals(a, bits);
+            }
+        }
+    }
+}
+
+fn mark_term_reads(term: &Terminator, bits: &mut [bool]) {
+    match term {
+        Terminator::Branch { cond, .. } => mark_operand_locals(cond, bits),
+        Terminator::Call { args, .. } => {
+            for a in args {
+                mark_operand_locals(a, bits);
+            }
+        }
+        Terminator::CallIndirect { callee, args, .. } => {
+            mark_operand_locals(callee, bits);
+            for a in args {
+                mark_operand_locals(a, bits);
+            }
+        }
+        Terminator::VtableCall { receiver, args, .. } => {
+            mark_operand_locals(receiver, bits);
+            for a in args {
+                mark_operand_locals(a, bits);
+            }
+        }
+        Terminator::PanicRaise { msg } => mark_operand_locals(msg, bits),
+        Terminator::Return(Some(op)) => mark_operand_locals(op, bits),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+/// Computes which locals in `func` may hold a live GC pointer across any GC safepoint.
+fn compute_locals_live_at_safepoint(
+    func: &MirFunction,
+    loop_headers: &[bool],
+    func_may_safepoint: &[bool],
+) -> Vec<bool> {
+    let n_locals = func.locals.len();
+    let n_blocks = func.blocks.len();
+    let mut root_needed = vec![false; n_locals];
+
+    let mut has_heap_param = false;
+    for &pid in &func.params {
+        if func.locals[pid.index()].storage == Storage::Heap {
+            has_heap_param = true;
+            root_needed[pid.index()] = true;
+        }
+    }
+    if has_heap_param {
+        for &pid in &func.params {
+            root_needed[pid.index()] = true;
+        }
+        for &cid in &func.captures {
+            root_needed[cid.index()] = true;
+        }
+    }
+    for (idx, local) in func.locals.iter().enumerate() {
+        if local.storage == Storage::Heap {
+            root_needed[idx] = true;
+        }
     }
     for bb in &func.blocks {
         for stmt in &bb.stmts {
-            match stmt {
-                MirStmt::HeapAlloc { .. }
-                | MirStmt::MapSet { .. }
-                | MirStmt::GoSpawn { .. }
-                | MirStmt::ChanSend { .. }
-                | MirStmt::ChanClose { .. }
-                | MirStmt::GcCollect
-                | MirStmt::StdIntrinsicVoid { .. } => return true,
-                MirStmt::Assign { rvalue, .. } => {
-                    if matches!(
-                        rvalue,
-                        Rvalue::MakeInterface { via_ptr: false, .. }
-                            | Rvalue::MakeClosure { .. }
-                            | Rvalue::Recover
-                            | Rvalue::StrConcat { .. }
-                            | Rvalue::SliceAlloc { .. }
-                            | Rvalue::SliceAppend { .. }
-                            | Rvalue::MapNew { .. }
-                            | Rvalue::ChanNew { .. }
-                            | Rvalue::ChanRecv { .. }
-                            | Rvalue::Select { .. }
-                            | Rvalue::StdIntrinsic { .. }
-                    ) {
-                        return true;
-                    }
+            if let MirStmt::Assign {
+                rvalue: Rvalue::AddrOf(p),
+                ..
+            } = stmt
+            {
+                root_needed[p.base.index()] = true;
+            }
+        }
+    }
+
+    let mut live_in = vec![vec![false; n_locals]; n_blocks];
+    let mut live_out = vec![vec![false; n_locals]; n_blocks];
+
+    loop {
+        let mut changed = false;
+        for bb_idx in (0..n_blocks).rev() {
+            let mut out = vec![false; n_locals];
+            let union_succ = |succ: usize, out: &mut [bool]| {
+                for l in 0..n_locals {
+                    out[l] |= live_in[succ][l];
+                }
+            };
+            match func.blocks[bb_idx].term {
+                Terminator::Goto(t) => union_succ(t.index(), &mut out),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    union_succ(then_bb.index(), &mut out);
+                    union_succ(else_bb.index(), &mut out);
+                }
+                Terminator::Call { next, .. }
+                | Terminator::CallIndirect { next, .. }
+                | Terminator::VtableCall { next, .. } => union_succ(next.index(), &mut out),
+                Terminator::PanicRaise { .. } | Terminator::Return(_) | Terminator::Unreachable => {
+                }
+            }
+            if let Some(unwind_bb) = func.panic_unwind_bb
+                && unwind_bb.index() != bb_idx
+            {
+                union_succ(unwind_bb.index(), &mut out);
+            }
+
+            let mut cur = out.clone();
+            match &func.blocks[bb_idx].term {
+                Terminator::Call { dst: Some(d), .. }
+                | Terminator::CallIndirect { dst: Some(d), .. }
+                | Terminator::VtableCall { dst: Some(d), .. } => {
+                    cur[d.index()] = false;
                 }
                 _ => {}
             }
+            mark_term_reads(&func.blocks[bb_idx].term, &mut cur);
+
+            for stmt in func.blocks[bb_idx].stmts.iter().rev() {
+                match stmt {
+                    MirStmt::Assign { dst, rvalue } => {
+                        if dst.projections.is_empty() {
+                            cur[dst.base.index()] = false;
+                        }
+                        if let Rvalue::Select { cases, .. } = rvalue {
+                            for c in cases {
+                                if let MirSelectCase::Recv { dst: Some(lid), .. } = c {
+                                    cur[lid.index()] = false;
+                                }
+                            }
+                        }
+                    }
+                    MirStmt::HeapAlloc { dst, .. } => {
+                        cur[dst.index()] = false;
+                    }
+                    _ => {}
+                }
+                mark_stmt_reads(stmt, &mut cur);
+            }
+
+            if out != live_out[bb_idx] || cur != live_in[bb_idx] {
+                live_out[bb_idx] = out;
+                live_in[bb_idx] = cur;
+                changed = true;
+            }
         }
-        if matches!(
-            bb.term,
-            Terminator::Call { .. }
-                | Terminator::CallIndirect { .. }
-                | Terminator::VtableCall { .. }
-        ) {
-            return true;
+        if !changed {
+            break;
         }
     }
-    false
+
+    for bb_idx in 0..n_blocks {
+        let mut cur = live_out[bb_idx].clone();
+        let term = &func.blocks[bb_idx].term;
+        match term {
+            Terminator::Call { dst: Some(d), .. }
+            | Terminator::CallIndirect { dst: Some(d), .. }
+            | Terminator::VtableCall { dst: Some(d), .. } => {
+                cur[d.index()] = false;
+            }
+            _ => {}
+        }
+        if term_may_safepoint(term, func_may_safepoint) {
+            for (l, &is_live) in cur.iter().enumerate() {
+                if is_live {
+                    root_needed[l] = true;
+                }
+            }
+            mark_term_reads(term, &mut root_needed);
+        }
+        mark_term_reads(term, &mut cur);
+
+        for stmt in func.blocks[bb_idx].stmts.iter().rev() {
+            match stmt {
+                MirStmt::Assign { dst, rvalue } => {
+                    if dst.projections.is_empty() {
+                        cur[dst.base.index()] = false;
+                    }
+                    if let Rvalue::Select { cases, .. } = rvalue {
+                        for c in cases {
+                            if let MirSelectCase::Recv { dst: Some(lid), .. } = c {
+                                cur[lid.index()] = false;
+                            }
+                        }
+                    }
+                }
+                MirStmt::HeapAlloc { dst, .. } => {
+                    cur[dst.index()] = false;
+                }
+                _ => {}
+            }
+            if stmt_may_safepoint(stmt) {
+                for (l, &is_live) in cur.iter().enumerate() {
+                    if is_live {
+                        root_needed[l] = true;
+                    }
+                }
+                mark_stmt_reads(stmt, &mut root_needed);
+            }
+            mark_stmt_reads(stmt, &mut cur);
+        }
+
+        if loop_headers[bb_idx] {
+            for (l, &is_live) in cur.iter().enumerate() {
+                if is_live {
+                    root_needed[l] = true;
+                }
+            }
+        }
+    }
+
+    root_needed
 }
 
 /// Lowers a single [`MirFunction`] (at `func_idx`) into Cranelift IR inside `ctx.func`.
@@ -1135,6 +1537,7 @@ fn func_has_gc_safepoint(func: &MirFunction, loop_headers: &[bool]) -> bool {
 pub fn lower_function<M: Module>(
     func_idx: usize,
     pkg: &mut MirPackage,
+    func_may_safepoint: &[bool],
     module: &mut M,
     func_ids: &[ClifFuncId],
     vtable_ids: &VtableIds,
@@ -1215,24 +1618,17 @@ pub fn lower_function<M: Module>(
     };
 
     let loop_headers = find_loop_headers(func);
-    let has_safepoint = func_has_gc_safepoint(func, &loop_headers);
+    let has_safepoint = func_may_safepoint[func_idx];
 
-    // Precompute layouts for all locals and determine whether this function needs a precise
-    // `MinkGcFrame` shadow-stack frame (only when it holds GC pointers across a safepoint).
+    // Precompute layouts and per-local safepoint liveness so leaf/non-allocating functions
+    // and locals not live across any safepoint skip GC shadow-stack rooting completely.
     let param_count = func.params.len();
     let local_layouts: Vec<TypeLayout> = func.locals.iter().map(|l| lctx.layout_of(l.ty)).collect();
-    let needs_gc_frame = has_safepoint
-        && func.locals.iter().enumerate().any(|(idx, local)| {
-            let is_param = idx < param_count;
-            let is_agg = lctx.types.is_aggregate(local.ty);
-            if local.storage == Storage::Heap {
-                true
-            } else if is_param && is_agg {
-                false
-            } else {
-                local_layouts[idx].ptr_bitmap != 0
-            }
-        });
+    let live_at_safepoint = if has_safepoint {
+        compute_locals_live_at_safepoint(func, &loop_headers, func_may_safepoint)
+    } else {
+        vec![false; func.locals.len()]
+    };
 
     let mut backings: Vec<LocalBacking> = Vec::with_capacity(func.locals.len());
     let mut gc_roots: Vec<(StackSlot, TypeLayout)> = Vec::new();
@@ -1247,12 +1643,13 @@ pub fn lower_function<M: Module>(
         let is_param = idx < param_count;
         let is_agg = lctx.types.is_aggregate(local.ty);
         let layout = &local_layouts[idx];
+        let root_this = has_safepoint && live_at_safepoint[idx];
 
         let backing = match local.storage {
             Storage::Heap => {
-                if needs_gc_frame || has_panic_frame {
+                if root_this || has_panic_frame {
                     let slot = create_stack_slot(&mut builder, &scalar_ptr_layout);
-                    if needs_gc_frame {
+                    if root_this {
                         gc_roots.push((slot, scalar_ptr_layout.clone()));
                     }
                     LocalBacking::HeapSlot(slot)
@@ -1272,7 +1669,7 @@ pub fn lower_function<M: Module>(
                     }
                 } else {
                     let slot = create_stack_slot(&mut builder, layout);
-                    if needs_gc_frame && layout.ptr_bitmap != 0 {
+                    if root_this && layout.ptr_bitmap != 0 {
                         gc_roots.push((slot, layout.clone()));
                     }
                     LocalBacking::Stack(slot)
@@ -1280,7 +1677,7 @@ pub fn lower_function<M: Module>(
             }
             Storage::Register => match clif_scalar_type(local.ty, lctx.types) {
                 Some(ty) => {
-                    if needs_gc_frame && layout.ptr_bitmap != 0 {
+                    if root_this && layout.ptr_bitmap != 0 {
                         let slot = create_stack_slot(&mut builder, &scalar_ptr_layout);
                         gc_roots.push((slot, scalar_ptr_layout.clone()));
                         LocalBacking::Stack(slot)

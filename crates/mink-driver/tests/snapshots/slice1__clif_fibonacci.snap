@@ -31,23 +31,20 @@ block1:
     return v3
 
 block2:
-    jump block3
-
-block3:
     v5 = iconst.i64 1
     v6 = isub.i64 v4, v5  ; v5 = 1
     v7 = call fn0(v6)
     v12 -> v7
-    jump block4
+    jump block3
 
-block4:
+block3:
     v9 = iconst.i64 2
     v10 = isub.i64 v8, v9  ; v9 = 2
     v11 = call fn1(v10)
     v13 -> v11
-    jump block5
+    jump block4
 
-block5:
+block4:
     v14 = iadd.i64 v12, v13
     return v14
 }

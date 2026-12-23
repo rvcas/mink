@@ -16,5 +16,5 @@ fn Fib(n int) int {
   ·      AST │ main 1 decls, 5 stmts, 15 exprs
   ◆ Checking │ main
   ◆ Lowering │ main (1 fn)
-  ·      MIR │ main 6 basic blocks
+  ·      MIR │ main 5 basic blocks
   ✓ Finished │ main in 14.2ms

@@ -8,9 +8,9 @@ use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
 
 use crate::lower::{
-    declare_all_fn_wrappers, declare_all_functions, declare_all_go_thunks, declare_all_vtables,
-    declare_runtime_helpers, define_all_fn_wrappers, define_all_go_thunks, define_all_vtables,
-    lower_function,
+    compute_func_may_safepoint, declare_all_fn_wrappers, declare_all_functions,
+    declare_all_go_thunks, declare_all_vtables, declare_runtime_helpers, define_all_fn_wrappers,
+    define_all_go_thunks, define_all_vtables, lower_function,
 };
 
 /// In-process Cranelift JIT compiled program sharing the exact same CLIF
@@ -73,6 +73,7 @@ impl JitProgram {
         let fn_wrappers = declare_all_fn_wrappers(pkg, &mut module, diagnostics)?;
         let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
         let rt = declare_runtime_helpers(&mut module, diagnostics)?;
+        let func_may_safepoint = compute_func_may_safepoint(pkg);
 
         let mut ctx = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
@@ -83,6 +84,7 @@ impl JitProgram {
             lower_function(
                 i,
                 pkg,
+                &func_may_safepoint,
                 &mut module,
                 &func_ids,
                 &vtable_ids,

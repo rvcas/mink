@@ -156,18 +156,31 @@ struct Processor {
     runq: Mutex<VecDeque<GPtr>>,
 }
 
-/// Global scheduler state coordinating all `P`s, the global overflow run queue, and worker `M`s.
+struct WakeState {
+    spawned: usize,
+    idle: usize,
+    peak: usize,
+    signals: u64,
+}
+
+/// Global scheduler state coordinating all `P`s, the global overflow run queue, and dynamically
+/// scaled worker `M`s that park indefinitely when idle.
 struct Scheduler {
     processors: Vec<Processor>,
     global_runq: Mutex<VecDeque<GPtr>>,
+    wake_state: Mutex<WakeState>,
     wake_cv: Condvar,
-    num_workers: usize,
+    signal_seq: AtomicU64,
+    max_workers: usize,
 }
 
 /// Snapshot of M:N scheduler metrics for diagnostics and runtime tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SchedStats {
     pub worker_threads: usize,
+    pub max_workers: usize,
+    pub peak_workers: usize,
+    pub parked_workers: usize,
     pub total_spawned: u64,
     pub total_completed: u64,
     pub total_steals: u64,
@@ -178,6 +191,9 @@ static TOTAL_SPAWNED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_STEALS: AtomicU64 = AtomicU64::new(0);
 static WORKER_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MAX_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static PEAK_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static PARKED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
 static ALL_GOROUTINES: OnceLock<Mutex<Vec<GPtr>>> = OnceLock::new();
@@ -190,38 +206,74 @@ fn all_goroutines() -> &'static Mutex<Vec<GPtr>> {
 pub fn sched_stats() -> SchedStats {
     SchedStats {
         worker_threads: WORKER_COUNT.load(Ordering::Relaxed),
+        max_workers: MAX_WORKERS.load(Ordering::Relaxed),
+        peak_workers: PEAK_WORKERS.load(Ordering::Relaxed),
+        parked_workers: PARKED_WORKERS.load(Ordering::Relaxed),
         total_spawned: TOTAL_SPAWNED.load(Ordering::Relaxed),
         total_completed: TOTAL_COMPLETED.load(Ordering::Relaxed),
         total_steals: TOTAL_STEALS.load(Ordering::Relaxed),
     }
 }
 
-/// Ensures the M:N scheduler and its fixed pool of `M` worker threads are initialized.
+/// Initializes the M:N scheduler's `P` slots lazily without eagerly spawning OS worker threads.
+/// Worker `M` threads are spawned on demand up to `max_workers` as goroutines are scheduled.
 fn get_scheduler() -> &'static Scheduler {
     SCHEDULER.get_or_init(|| {
-        let num_p = thread::available_parallelism()
+        let max_p = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(2, 4);
-        WORKER_COUNT.store(num_p, Ordering::Relaxed);
-        let processors = (0..num_p)
+            .clamp(2, 8);
+        MAX_WORKERS.store(max_p, Ordering::Relaxed);
+        let processors = (0..max_p)
             .map(|_| Processor {
                 runq: Mutex::new(VecDeque::new()),
             })
             .collect();
-        let sched = Scheduler {
+        Scheduler {
             processors,
             global_runq: Mutex::new(VecDeque::new()),
+            wake_state: Mutex::new(WakeState {
+                spawned: 0,
+                idle: 0,
+                peak: 0,
+                signals: 0,
+            }),
             wake_cv: Condvar::new(),
-            num_workers: num_p,
-        };
-        for p_idx in 0..num_p {
-            let _ = thread::Builder::new()
-                .name(format!("mink-m-{p_idx}"))
-                .spawn(move || worker_loop(p_idx));
+            signal_seq: AtomicU64::new(0),
+            max_workers: max_p,
         }
-        sched
     })
+}
+
+/// Wakes a parked `M` thread if one is idle, or dynamically spawns a new `M` thread up to
+/// `sched.max_workers` when all existing workers are busy.
+fn wake_or_spawn_worker(sched: &Scheduler) {
+    let spawn_idx = {
+        let mut st = sched.wake_state.lock().expect("wake state lock poisoned");
+        st.signals = st.signals.wrapping_add(1);
+        sched.signal_seq.store(st.signals, Ordering::Release);
+        if st.idle > 0 {
+            sched.wake_cv.notify_one();
+            None
+        } else if st.spawned < sched.max_workers {
+            let idx = st.spawned;
+            st.spawned += 1;
+            if st.spawned > st.peak {
+                st.peak = st.spawned;
+                PEAK_WORKERS.store(st.peak, Ordering::Relaxed);
+            }
+            WORKER_COUNT.store(st.spawned, Ordering::Relaxed);
+            Some(idx)
+        } else {
+            None
+        }
+    };
+
+    if let Some(p_idx) = spawn_idx {
+        let _ = thread::Builder::new()
+            .name(format!("mink-m-{p_idx}"))
+            .spawn(move || worker_loop(p_idx));
+    }
 }
 
 /// Returns `true` if the calling OS thread is currently executing inside a Mink goroutine `G`.
@@ -255,7 +307,7 @@ pub(crate) fn collect_goroutine_roots(mut visitor: impl FnMut(*mut MinkGcFrame, 
 }
 
 /// Enqueues a runnable goroutine onto the current `P`'s local run queue (when called from an `M`)
-/// or onto the global run queue (when called from an external OS thread), waking an idle `M`.
+/// or onto the global run queue (when called from an external OS thread), waking or spawning an `M`.
 pub(crate) fn schedule_goroutine(g_ptr: *mut Goroutine) {
     let sched = get_scheduler();
     // SAFETY: Caller has unique ownership of `g_ptr` transitioning into Runnable.
@@ -276,14 +328,11 @@ pub(crate) fn schedule_goroutine(g_ptr: *mut Goroutine) {
         }
     });
 
-    if pushed_local {
-        // Wake one idle worker so peer `P`s can steal work immediately if needed.
-        sched.wake_cv.notify_one();
-    } else {
+    if !pushed_local {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
         global.push_back(GPtr(g_ptr));
-        sched.wake_cv.notify_one();
     }
+    wake_or_spawn_worker(sched);
 }
 
 /// Parks the currently executing goroutine `G` off its stack, invoking `on_park(g_ptr)` on `M`'s
@@ -450,10 +499,11 @@ fn find_runnable(
     }
 
     // 3. Batch-pull from global run queue into local P.
+    let active_workers = WORKER_COUNT.load(Ordering::Acquire).max(1);
     {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
         if let Some(GPtr(first)) = global.pop_front() {
-            let share = (global.len() / sched.num_workers).clamp(0, 16);
+            let share = (global.len() / active_workers).clamp(0, 16);
             if share > 0 {
                 let mut local = sched.processors[p_idx]
                     .runq
@@ -469,8 +519,8 @@ fn find_runnable(
         }
     }
 
-    // 4. Work-steal half of another P's local run queue in pseudo-random victim order.
-    let n = sched.num_workers;
+    // 4. Work-steal half of another active P's local run queue in pseudo-random victim order.
+    let n = active_workers.min(sched.max_workers);
     if n > 1 {
         let start = (xorshift64(rng) as usize) % n;
         for step in 0..n {
@@ -530,6 +580,7 @@ fn worker_loop(p_idx: usize) {
 
     loop {
         ticks = ticks.wrapping_add(1);
+        let sig_before = sched.signal_seq.load(Ordering::Acquire);
         let next_g = TLS_MACHINE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let m = opt.as_mut().unwrap();
@@ -537,14 +588,20 @@ fn worker_loop(p_idx: usize) {
         });
 
         let Some(g_ptr) = next_g else {
-            // Park M cleanly on the scheduler condvar (M is NOT an active GC mutator while idle).
-            let global = sched.global_runq.lock().expect("global runq poisoned");
-            if global.is_empty() {
-                // Brief timed wait so we also catch work added to sibling P queues cleanly.
-                let _ = sched
-                    .wake_cv
-                    .wait_timeout(global, std::time::Duration::from_millis(2))
-                    .expect("scheduler condvar wait failed");
+            // Park M indefinitely on the scheduler condvar (0% idle CPU, NOT an active GC mutator).
+            // Checking `st.signals != sig_before` under `wake_state` eliminates lost wakeups.
+            let mut st = sched.wake_state.lock().expect("wake state lock poisoned");
+            if st.signals == sig_before {
+                st.idle += 1;
+                PARKED_WORKERS.fetch_add(1, Ordering::Relaxed);
+                while st.signals == sig_before {
+                    st = sched
+                        .wake_cv
+                        .wait(st)
+                        .expect("scheduler condvar wait failed");
+                }
+                st.idle = st.idle.saturating_sub(1);
+                PARKED_WORKERS.fetch_sub(1, Ordering::Relaxed);
             }
             continue;
         };

@@ -508,7 +508,8 @@ fn finish_pipeline(
     let fn_detail = format!("({fn_count} {fn_noun})");
     status.on_status(StatusKind::Active, "Lowering", &pkg, Some(&fn_detail));
 
-    let mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
+    let mut mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
+    let _opt_stats = mink_mir::optimize_package(&mut mir);
     let bb_count: usize = mir.functions.iter().map(|f| f.blocks.len()).sum();
     let mir_stats = format!("{bb_count} basic blocks");
     status.on_status(StatusKind::Detail, "MIR", &pkg, Some(&mir_stats));

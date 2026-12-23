@@ -12,9 +12,9 @@ use mink_mir::MirPackage;
 use mink_sema::{TyId, TyKind, TypeArena};
 
 use crate::lower::{
-    declare_all_fn_wrappers, declare_all_functions, declare_all_go_thunks, declare_all_vtables,
-    declare_runtime_helpers, define_all_fn_wrappers, define_all_go_thunks, define_all_vtables,
-    lower_function,
+    compute_func_may_safepoint, declare_all_fn_wrappers, declare_all_functions,
+    declare_all_go_thunks, declare_all_vtables, declare_runtime_helpers, define_all_fn_wrappers,
+    define_all_go_thunks, define_all_vtables, lower_function,
 };
 
 fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
@@ -69,6 +69,7 @@ pub fn emit_clif_text(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> 
     let fn_wrappers = declare_all_fn_wrappers(pkg, &mut module, diagnostics)?;
     let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
+    let func_may_safepoint = compute_func_may_safepoint(pkg);
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -82,6 +83,7 @@ pub fn emit_clif_text(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> 
         lower_function(
             i,
             pkg,
+            &func_may_safepoint,
             &mut module,
             &func_ids,
             &vtable_ids,
@@ -106,6 +108,7 @@ pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) 
     let fn_wrappers = declare_all_fn_wrappers(pkg, &mut module, diagnostics)?;
     let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
+    let func_may_safepoint = compute_func_may_safepoint(pkg);
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -115,6 +118,7 @@ pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) 
         lower_function(
             i,
             pkg,
+            &func_may_safepoint,
             &mut module,
             &func_ids,
             &vtable_ids,

@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use crate::heap::{
-    GC_ALLOC_BLACK, GC_COLLECTIONS, GC_LIVE_BYTES, GC_MARK_ACTIVE, GC_NEXT_THRESHOLD, GC_WB_SHADES,
-    GrayItem, MinkTypeDesc, global_heap, trace_bitmap,
+    GC_ALLOC_BLACK, GC_COLLECTIONS, GC_LIVE_BYTES, GC_MARK_ACTIVE, GC_MIN_THRESHOLD,
+    GC_NEXT_THRESHOLD, GC_PERCENT, GC_WB_SHADES, GrayItem, MinkTypeDesc, global_heap, trace_bitmap,
 };
 use crate::sched;
 
@@ -74,7 +74,7 @@ static GC_CYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static STW_SYNC: OnceLock<(Mutex<StwState>, Condvar)> = OnceLock::new();
 static MUTATORS: OnceLock<Mutex<Vec<Arc<MutatorState>>>> = OnceLock::new();
 static GRAY_QUEUE: OnceLock<Mutex<Vec<GrayItem>>> = OnceLock::new();
-static BG_GC_TRIGGER: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static BG_GC_TRIGGER: OnceLock<Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
 
 fn gc_cycle_lock() -> &'static Mutex<()> {
     GC_CYCLE_LOCK.get_or_init(|| Mutex::new(()))
@@ -379,22 +379,22 @@ pub(crate) fn maybe_trigger_gc_on_alloc() {
     {
         return;
     }
-    ensure_bg_gc_thread();
-    if let Some((lock, cv)) = BG_GC_TRIGGER.get() {
-        let mut pending = lock.lock().expect("bg gc trigger lock poisoned");
-        *pending = true;
-        cv.notify_one();
-    }
+    let pair = ensure_bg_gc_thread();
+    let (lock, cv) = &**pair;
+    let mut pending = lock.lock().expect("bg gc trigger lock poisoned");
+    *pending = true;
+    cv.notify_one();
 }
 
-fn ensure_bg_gc_thread() {
+fn ensure_bg_gc_thread() -> &'static Arc<(Mutex<bool>, Condvar)> {
     BG_GC_TRIGGER.get_or_init(|| {
-        let pair = (Mutex::new(false), Condvar::new());
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_pair = Arc::clone(&pair);
         let _ = thread::Builder::new()
             .name("mink-gc-bg".to_owned())
-            .spawn(|| {
+            .spawn(move || {
+                let (lock, cv) = &*bg_pair;
                 loop {
-                    let (lock, cv) = BG_GC_TRIGGER.get().expect("bg gc trigger initialized");
                     {
                         let mut pending = lock.lock().expect("bg gc trigger lock poisoned");
                         while !*pending {
@@ -407,7 +407,7 @@ fn ensure_bg_gc_thread() {
                 }
             });
         pair
-    });
+    })
 }
 
 /// Runs a full synchronous-wait concurrent tri-color mark-sweep GC cycle (`gc()`).
@@ -575,7 +575,11 @@ fn run_gc_cycle() {
     // object allocated between `end_stw()` and acquiring `HEAP` is born black and never swept.
     {
         let mut heap = global_heap().lock().expect("mink heap lock poisoned");
-        let (_freed_objs, _freed_bytes, _live_bytes) = heap.sweep_all();
+        let (_freed_objs, _freed_bytes, live_bytes) = heap.sweep_all();
+        let pct = GC_PERCENT.load(Ordering::Relaxed);
+        let min_thresh = GC_MIN_THRESHOLD.load(Ordering::Relaxed);
+        let next_goal = (live_bytes as usize).saturating_mul(100 + pct) / 100;
+        GC_NEXT_THRESHOLD.store(next_goal.max(min_thresh), Ordering::Release);
         GC_ALLOC_BLACK.store(false, Ordering::SeqCst);
     }
     GC_COLLECTIONS.fetch_add(1, Ordering::Relaxed);

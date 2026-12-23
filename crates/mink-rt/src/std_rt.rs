@@ -11,11 +11,9 @@ use std::io::{self, Write};
 use std::os::raw::c_char;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chan::{mink_rt_chan_new, mink_rt_chan_send};
-use crate::gc::{self, mink_rt_write_barrier};
+use crate::gc::mink_rt_write_barrier;
 use crate::heap::{alloc_array_bytes, mink_rt_alloc};
 use crate::mink_rt_init;
 use crate::slice::MinkSlice;
@@ -280,33 +278,10 @@ pub extern "C" fn mink_rt_time_now() -> i64 {
 }
 
 /// Returns a buffered `chan int` (cap 1) that receives `Now()` after `ms` milliseconds
-/// (`std/time.After`). Never blocks M:N scheduler worker threads.
+/// (`std/time.After`), scheduled on Mink's centralized goroutine timer wheel.
 #[unsafe(no_mangle)]
 pub extern "C" fn mink_rt_time_after(ms: i64) -> *mut u8 {
-    let ch = mink_rt_chan_new(8, 1, 0);
-    if ms <= 0 {
-        let now = mink_rt_time_now();
-        // SAFETY: `ch` is a valid cap-1 `chan int`, and `&now` points to 8 readable bytes.
-        unsafe {
-            mink_rt_chan_send(ch, &now as *const i64 as *const u8);
-        }
-        return ch;
-    }
-
-    let ch_addr = ch as usize;
-    gc::pin_external_root(ch_addr);
-    let dur = Duration::from_millis(ms as u64);
-    thread::spawn(move || {
-        thread::sleep(dur);
-        let now = mink_rt_time_now();
-        let ch_ptr = ch_addr as *mut u8;
-        // SAFETY: `ch_ptr` remained pinned as an external GC root for the sleep duration.
-        unsafe {
-            mink_rt_chan_send(ch_ptr, &now as *const i64 as *const u8);
-        }
-        gc::unpin_external_root(ch_addr);
-    });
-    ch
+    crate::timer::schedule_after(ms)
 }
 
 /// Returns process command-line arguments as a GC-managed `[]string` (`std/os.Args`).

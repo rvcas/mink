@@ -49,13 +49,12 @@ fn Measure(%0 (s): interface#0) -> int {
 
 fn Main() -> int {
   bb0:
-    %1 = call Id__int(6_int) -> bb1
-  bb1:
-    %0 (sq) = {%1}
+    %0 (sq) = {6_int}
     %2 (_t2) = make_interface(__vtable_Area__Square, %0)
-    %3 = call Measure(%2) -> bb2
-  bb2:
-    return %3
+    %5 (inl_Measure_s) = %2
+    %6 = vtable_call %5[0]() -> bb1
+  bb1:
+    return %6
 }
 
 fn Id__int(%0 (x): int) -> int {

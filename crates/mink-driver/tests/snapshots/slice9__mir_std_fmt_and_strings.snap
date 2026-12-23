@@ -51,8 +51,15 @@ fn Greet(%0 (p): struct#0) -> string {
     %8 (_t8) = str("%s:%v")
     %9 (_t9) = slice_alloc(string, cap=2_int)
     %10 (_t10) = slice_append(%9, %2)
-    %11 = call Point__String(%0) -> bb3
-  bb3:
+    %14 (inl_Point__String_self) = %0
+    %15 (inl_Point__String__t1) = str("(%d,%d)")
+    %16 (inl_Point__String__t2) = slice_alloc(string, cap=2_int)
+    %17 (inl_Point__String__t3) = __mink_fmt_int(%14.0)
+    %18 (inl_Point__String__t4) = slice_append(%16, %17)
+    %19 (inl_Point__String__t5) = __mink_fmt_int(%14.1)
+    %20 (inl_Point__String__t6) = slice_append(%18, %19)
+    %21 (inl_Point__String__t7) = __mink_fmt_sprintf(%15, %20)
+    %11 (_t11) = %21
     %12 (_t12) = slice_append(%10, %11)
     %13 (_t13) = __mink_fmt_sprintf(%8, %12)
     return %13
@@ -63,63 +70,55 @@ fn strings__Split(%0 (s): string, %1 (sep): string) -> []string {
     %8 (_t8) = slice_alloc(string, cap=0_int)
     %2 (out) = %8
     %9 (_t9) = len(%0)
-    %3 (n) = %9
     %10 (_t10) = len(%1)
-    %4 (m) = %10
-    %11 (_t11) = %4 == 0_int
+    %11 (_t11) = %10 == 0_int
     branch %11 ? bb1 : bb2
   bb1:
     %5 (i) = 0_int
-    goto bb4
-  bb2:
     goto bb3
-  bb3:
+  bb2:
     %6 (start) = 0_int
     %7 (i) = 0_int
-    goto bb8
+    goto bb6
+  bb3:
+    %12 (_t12) = %5 < %9
+    branch %12 ? bb4 : bb5
   bb4:
-    %12 (_t12) = %5 < %3
-    branch %12 ? bb5 : bb7
-  bb5:
     %13 (_t13) = %5 + 1_int
     %14 (_t14) = slice_sub(%0[%5:%13])
     %15 (_t15) = slice_append(%2, %14)
     %2 (out) = %15
-    goto bb6
-  bb6:
     %16 (_t16) = %5 + 1_int
     %5 (i) = %16
-    goto bb4
-  bb7:
+    goto bb3
+  bb5:
     return %2
-  bb8:
-    %17 (_t17) = %3 - %4
+  bb6:
+    %17 (_t17) = %9 - %10
     %18 (_t18) = %7 <= %17
-    branch %18 ? bb9 : bb10
-  bb9:
-    %19 (_t19) = %7 + %4
+    branch %18 ? bb7 : bb8
+  bb7:
+    %19 (_t19) = %7 + %10
     %20 (_t20) = slice_sub(%0[%7:%19])
     %21 (_t21) = str_eq(%20, %1)
-    branch %21 ? bb11 : bb12
-  bb10:
-    %26 (_t26) = slice_sub(%0[%6:%3])
+    branch %21 ? bb9 : bb10
+  bb8:
+    %26 (_t26) = slice_sub(%0[%6:%9])
     %27 (_t27) = slice_append(%2, %26)
     %2 (out) = %27
     return %2
-  bb11:
+  bb9:
     %22 (_t22) = slice_sub(%0[%6:%7])
     %23 (_t23) = slice_append(%2, %22)
     %2 (out) = %23
-    %24 (_t24) = %7 + %4
+    %24 (_t24) = %7 + %10
     %7 (i) = %24
-    %6 (start) = %7
-    goto bb13
-  bb12:
+    %6 (start) = %24
+    goto bb6
+  bb10:
     %25 (_t25) = %7 + 1_int
     %7 (i) = %25
-    goto bb13
-  bb13:
-    goto bb8
+    goto bb6
 }
 
 fn strings__Join(%0 (parts): []string, %1 (sep): string) -> string {
@@ -131,27 +130,22 @@ fn strings__Join(%0 (parts): []string, %1 (sep): string) -> string {
     %6 (_t6) = str("")
     return %6
   bb2:
-    goto bb3
-  bb3:
     %7 (_t7) = 0_int
     %2 (out) = %0[%7]
     %3 (i) = 1_int
-    goto bb4
-  bb4:
+    goto bb3
+  bb3:
     %8 (_t8) = len(%0)
     %9 (_t9) = %3 < %8
-    branch %9 ? bb5 : bb7
-  bb5:
+    branch %9 ? bb4 : bb5
+  bb4:
     %10 (_t10) = str_concat(%2, %1)
     %2 (out) = %10
-    %11 (_t11) = %3
-    %12 (_t12) = str_concat(%2, %0[%11])
+    %12 (_t12) = str_concat(%2, %0[%3])
     %2 (out) = %12
-    goto bb6
-  bb6:
     %13 (_t13) = %3 + 1_int
     %3 (i) = %13
-    goto bb4
-  bb7:
+    goto bb3
+  bb5:
     return %2
 }

@@ -21,14 +21,13 @@ function u0:0() -> i64 system_v {
     ss2 = explicit_slot 16, align = 8
     ss3 = explicit_slot 16, align = 8
     ss4 = explicit_slot 16, align = 8
-    ss5 = explicit_slot 96, align = 8
+    ss5 = explicit_slot 80, align = 8
     gv0 = symbol colocated userextname0
     gv1 = symbol colocated userextname1
     gv2 = symbol colocated userextname2
     gv3 = symbol colocated userextname3
-    gv4 = symbol colocated userextname4
-    gv5 = symbol colocated userextname7
-    gv6 = symbol colocated userextname9
+    gv4 = symbol colocated userextname6
+    gv5 = symbol colocated userextname8
     sig0 = (i64) system_v
     sig1 = () -> i64 system_v
     sig2 = (i64, i64) system_v
@@ -37,11 +36,11 @@ function u0:0() -> i64 system_v {
     sig5 = (i64) system_v
     sig6 = () system_v
     fn0 = u0:3 sig0
-    fn1 = colocated u0:1 sig1
-    fn2 = u0:33 sig2
+    fn1 = u0:33 sig1
+    fn2 = u0:34 sig2
     fn3 = u0:23 sig3
     fn4 = u0:23 sig4
-    fn5 = u0:34 sig5
+    fn5 = u0:35 sig5
     fn6 = u0:4 sig6
 
 block0:
@@ -61,71 +60,59 @@ block0:
     v7 = iconst.i64 0
     store v7, v6  ; v7 = 0
     store v7, v6+8  ; v7 = 0
-    v8 = stack_addr.i64 ss4
+    v8 = stack_addr.i64 ss5
     v9 = iconst.i64 0
+    v10 = iconst.i64 4
     store v9, v8  ; v9 = 0
-    store v9, v8+8  ; v9 = 0
-    v10 = stack_addr.i64 ss5
-    v11 = iconst.i64 0
-    v12 = iconst.i64 5
-    store v11, v10  ; v11 = 0
-    store v12, v10+8  ; v12 = 5
-    v13 = stack_addr.i64 ss0
-    v14 = symbol_value.i64 gv0
-    store v13, v10+16
-    store v14, v10+24
-    v15 = stack_addr.i64 ss1
-    v16 = symbol_value.i64 gv1
-    store v15, v10+32
-    store v16, v10+40
-    v17 = stack_addr.i64 ss2
-    v18 = symbol_value.i64 gv2
-    store v17, v10+48
-    store v18, v10+56
-    v19 = stack_addr.i64 ss3
-    v20 = symbol_value.i64 gv3
-    store v19, v10+64
-    store v20, v10+72
-    v21 = stack_addr.i64 ss4
-    v22 = symbol_value.i64 gv4
-    store v21, v10+80
-    store v22, v10+88
-    call fn0(v10)
-    v23 = call fn1()
-    v24 -> v23
-    jump block1
-
-block1:
-    v25 = stack_addr.i64 ss0
-    v26 = symbol_value.i64 gv5
-    v27 = iconst.i64 3
-    store v26, v25
-    store v27, v25+8  ; v27 = 3
-    v28 = stack_addr.i64 ss1
-    call fn2(v24, v28)
+    store v10, v8+8  ; v10 = 4
+    v11 = stack_addr.i64 ss0
+    v12 = symbol_value.i64 gv0
+    store v11, v8+16
+    store v12, v8+24
+    v13 = stack_addr.i64 ss1
+    v14 = symbol_value.i64 gv1
+    store v13, v8+32
+    store v14, v8+40
+    v15 = stack_addr.i64 ss2
+    v16 = symbol_value.i64 gv2
+    store v15, v8+48
+    store v16, v8+56
+    v17 = stack_addr.i64 ss3
+    v18 = symbol_value.i64 gv3
+    store v17, v8+64
+    store v18, v8+72
+    call fn0(v8)
+    v19 = call fn1()
+    v20 = stack_addr.i64 ss0
+    v21 = symbol_value.i64 gv4
+    v22 = iconst.i64 3
+    store v21, v20
+    store v22, v20+8  ; v22 = 3
+    v23 = stack_addr.i64 ss1
+    call fn2(v19, v23)
+    v24 = stack_addr.i64 ss2
+    v25 = symbol_value.i64 gv5
+    v26 = iconst.i64 1
+    store v25, v24
+    store v26, v24+8  ; v26 = 1
+    v27 = stack_addr.i64 ss3
+    v28 = stack_addr.i64 ss0
     v29 = stack_addr.i64 ss2
-    v30 = symbol_value.i64 gv6
-    v31 = iconst.i64 1
-    store v30, v29
-    store v31, v29+8  ; v31 = 1
-    v32 = stack_addr.i64 ss3
-    v33 = stack_addr.i64 ss0
-    v34 = stack_addr.i64 ss2
-    call fn3(v33, v34, v32)
-    v35 = stack_addr.i64 ss4
-    v36 = stack_addr.i64 ss3
-    v37 = stack_addr.i64 ss1
-    call fn4(v36, v37, v35)
-    v38 = stack_addr.i64 ss4
-    call fn5(v38)
+    call fn3(v28, v29, v27)
+    v30 = stack_addr.i64 ss4
+    v31 = stack_addr.i64 ss3
+    v32 = stack_addr.i64 ss1
+    call fn4(v31, v32, v30)
+    v33 = stack_addr.i64 ss4
+    call fn5(v33)
     call fn6()
-    return v24
+    return v19
 }
 
 ; fn time__Now
 function u0:0() -> i64 system_v {
     sig0 = () -> i64 system_v
-    fn0 = u0:35 sig0
+    fn0 = u0:33 sig0
 
 block0:
     v0 = call fn0()
