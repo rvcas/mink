@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use mink_ast::{Ast, ExprId, ExprKind, StmtId, StmtKind};
-use mink_sema::{MethodDispatch, Resolution, TypedPackage};
+use mink_sema::{FmtArgConv, MethodDispatch, Resolution, TypedPackage};
 use mink_span::Interner;
 use mink_types::{
     FuncId, InterfaceId, TyId,
@@ -61,6 +61,8 @@ pub struct MonoPlan {
     pub call_targets: HashMap<(MonoFuncId, ExprId), MonoFuncId>,
     /// Vtable required by an interface coercion expression inside a monomorphized function.
     pub coercion_vtables: HashMap<(MonoFuncId, ExprId), VtableId>,
+    /// Concrete `fmt.Stringer.String` method target for each formatted argument index.
+    pub fmt_stringer_targets: HashMap<(MonoFuncId, ExprId, usize), MonoFuncId>,
 }
 
 /// Computes the complete [`MonoPlan`] for `typed`, starting from all non-generic functions
@@ -77,14 +79,20 @@ pub fn monomorphize(ast: &Ast, typed: &mut TypedPackage, interner: &Interner) ->
         vtable_map: HashMap::new(),
         call_targets: HashMap::new(),
         coercion_vtables: HashMap::new(),
+        fmt_stringer_targets: HashMap::new(),
     };
 
-    // Seed with all non-generic functions in declaration order so non-generic functions
-    // preserve their exact link names and indices.
+    // Seed with all non-generic non-std functions in declaration order so user functions
+    // preserve their exact link names and indices while unused `std/*` functions stay dead.
     let fn_count = collector.typed.functions.len();
     for idx in 0..fn_count {
         let sig = &collector.typed.functions[idx];
-        if sig.type_params.is_empty() && !sig.is_closure {
+        let is_std = collector
+            .ast
+            .packages
+            .get(sig.pkg.index())
+            .is_some_and(|p| p.import_path.starts_with("std/"));
+        if sig.type_params.is_empty() && !sig.is_closure && !is_std {
             collector.ensure_func(FuncId(idx as u32), Vec::new());
         }
     }
@@ -104,6 +112,7 @@ pub fn monomorphize(ast: &Ast, typed: &mut TypedPackage, interner: &Interner) ->
         vtables: collector.vtables,
         call_targets: collector.call_targets,
         coercion_vtables: collector.coercion_vtables,
+        fmt_stringer_targets: collector.fmt_stringer_targets,
     }
 }
 
@@ -117,6 +126,7 @@ struct Collector<'a> {
     vtable_map: HashMap<(InterfaceId, TyId), VtableId>,
     call_targets: HashMap<(MonoFuncId, ExprId), MonoFuncId>,
     coercion_vtables: HashMap<(MonoFuncId, ExprId), VtableId>,
+    fmt_stringer_targets: HashMap<(MonoFuncId, ExprId, usize), MonoFuncId>,
 }
 
 impl<'a> Collector<'a> {
@@ -489,6 +499,57 @@ impl<'a> Collector<'a> {
                 let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
                 for a in arg_ids {
                     self.walk_expr(mono_id, type_args, a);
+                }
+                if let Some(fmt_info) = self.typed.expr_fmt_calls[id.index()].clone() {
+                    for (arg_idx, conv) in fmt_info.arg_convs.into_iter().enumerate() {
+                        match conv {
+                            FmtArgConv::StringerDirect {
+                                func,
+                                type_args: raw_args,
+                                ..
+                            } => {
+                                let sub_args: Vec<TyId> = raw_args
+                                    .into_iter()
+                                    .map(|t| {
+                                        substitute_ty(
+                                            &mut self.typed.types,
+                                            t,
+                                            type_args,
+                                            &self.typed.impls,
+                                        )
+                                    })
+                                    .collect();
+                                let target = self.ensure_func(func, sub_args);
+                                self.fmt_stringer_targets
+                                    .insert((mono_id, id, arg_idx), target);
+                            }
+                            FmtArgConv::StringerBound {
+                                param_ty,
+                                interface,
+                                ..
+                            } => {
+                                let concrete_recv = substitute_ty(
+                                    &mut self.typed.types,
+                                    param_ty,
+                                    type_args,
+                                    &self.typed.impls,
+                                );
+                                let (method_funcs, method_is_default, matched_args) =
+                                    self.resolve_impl_methods(interface, concrete_recv);
+                                let callee_fid = method_funcs[0];
+                                let callee_args = if method_is_default[0] {
+                                    vec![concrete_recv]
+                                } else {
+                                    matched_args
+                                };
+                                let target = self.ensure_func(callee_fid, callee_args);
+                                self.fmt_stringer_targets
+                                    .insert((mono_id, id, arg_idx), target);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
                 }
                 if !is_enum_init && let Some(mc) = mc {
                     match mc.dispatch {

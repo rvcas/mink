@@ -207,19 +207,40 @@ fn emit_c_main_wrapper(
 ) -> Option<()> {
     let call_conv = module.isa().default_call_conv();
 
-    let rt_init_sig = Signature::new(call_conv);
-    let rt_init_id = match module.declare_function("mink_rt_init", Linkage::Import, &rt_init_sig) {
+    let mut rt_init_sig = Signature::new(call_conv);
+    rt_init_sig.params.push(AbiParam::new(types::I32));
+    rt_init_sig.params.push(AbiParam::new(types::I64));
+    let rt_init_id = match module.declare_function(
+        "mink_rt_init_args",
+        Linkage::Import,
+        &rt_init_sig,
+    ) {
         Ok(id) => id,
         Err(err) => {
             diagnostics.push(
-                Diagnostic::error(format!("failed to import `mink_rt_init`: {err}"))
+                Diagnostic::error(format!("failed to import `mink_rt_init_args`: {err}"))
                     .with_code("E0304"),
             );
             return None;
         }
     };
 
+    let rt_flush_sig = Signature::new(call_conv);
+    let rt_flush_id =
+        match module.declare_function("mink_rt_flush_stdio", Linkage::Import, &rt_flush_sig) {
+            Ok(id) => id,
+            Err(err) => {
+                diagnostics.push(
+                    Diagnostic::error(format!("failed to import `mink_rt_flush_stdio`: {err}"))
+                        .with_code("E0304"),
+                );
+                return None;
+            }
+        };
+
     let mut main_sig = Signature::new(call_conv);
+    main_sig.params.push(AbiParam::new(types::I32)); // argc
+    main_sig.params.push(AbiParam::new(types::I64)); // argv
     main_sig.returns.push(AbiParam::new(types::I32));
     let c_main_id = match module.declare_function("main", Linkage::Export, &main_sig) {
         Ok(id) => id,
@@ -236,11 +257,15 @@ fn emit_c_main_wrapper(
     ctx.func.signature = main_sig;
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
 
+    let argc = builder.block_params(entry)[0];
+    let argv = builder.block_params(entry)[1];
+
     let rt_init_ref = module.declare_func_in_func(rt_init_id, builder.func);
-    builder.ins().call(rt_init_ref, &[]);
+    builder.ins().call(rt_init_ref, &[argc, argv]);
 
     let user_main_ref = module.declare_func_in_func(user_main_id, builder.func);
     let call = builder.ins().call(user_main_ref, &[]);
@@ -254,6 +279,10 @@ fn emit_c_main_wrapper(
         }
         _ => builder.ins().iconst(types::I32, 0),
     };
+
+    let rt_flush_ref = module.declare_func_in_func(rt_flush_id, builder.func);
+    builder.ins().call(rt_flush_ref, &[]);
+
     builder.ins().return_(&[exit_code]);
     builder.finalize(module.target_config());
 
@@ -265,6 +294,39 @@ fn emit_c_main_wrapper(
         return None;
     }
     Some(())
+}
+
+/// Locates `libmink_rt.a` for AOT linking, checking `MINK_RT_LIB`, directories adjacent to the
+/// running executable (including `../libmink_rt.a` for Cargo test harnesses), and workspace
+/// `target/{debug,release}/libmink_rt.a` paths.
+pub fn find_runtime_staticlib() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("MINK_RT_LIB") {
+        let p = std::path::PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate in [dir.join("libmink_rt.a"), dir.join("../libmink_rt.a")] {
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    for rel in [
+        "target/debug/libmink_rt.a",
+        "target/release/libmink_rt.a",
+        "../../target/debug/libmink_rt.a",
+        "../../target/release/libmink_rt.a",
+    ] {
+        let p = std::path::PathBuf::from(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Links emitted object bytes against `libmink_rt.a` into a native executable.

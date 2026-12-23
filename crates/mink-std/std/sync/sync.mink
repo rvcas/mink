@@ -1,0 +1,67 @@
+package sync
+
+type Mutex struct {
+    ch chan int
+}
+
+fn NewMutex() Mutex {
+    return Mutex{ch: make(chan int, 1)}
+}
+
+impl Mutex {
+    fn Lock(*self) {
+        self.ch <- 1
+    }
+
+    fn Unlock(*self) {
+        <-self.ch
+    }
+}
+
+type WaitGroup struct {
+    mu      Mutex
+    count   int
+    waiters []chan int
+}
+
+fn NewWaitGroup() WaitGroup {
+    return WaitGroup{
+        mu:      NewMutex(),
+        count:   0,
+        waiters: []chan int{},
+    }
+}
+
+impl WaitGroup {
+    fn Add(*self, delta int) {
+        self.mu.Lock()
+        self.count += delta
+        if self.count < 0 {
+            self.mu.Unlock()
+            panic("sync: negative WaitGroup counter")
+        }
+        if self.count == 0 {
+            for _, w := range self.waiters {
+                close(w)
+            }
+            self.waiters = []chan int{}
+        }
+        self.mu.Unlock()
+    }
+
+    fn Done(*self) {
+        self.Add(-1)
+    }
+
+    fn Wait(*self) {
+        self.mu.Lock()
+        if self.count == 0 {
+            self.mu.Unlock()
+            return
+        }
+        w := make(chan int, 1)
+        self.waiters = append(self.waiters, w)
+        self.mu.Unlock()
+        <-w
+    }
+}

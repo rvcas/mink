@@ -4,13 +4,14 @@ use std::fmt::Write;
 use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
 use mink_mono::{MonoFuncId, MonoPlan, VtableId};
 use mink_sema::{
-    BuiltinCall, CaptureSource, ConstValue, MethodDispatch, ReceiverMode, Resolution,
-    ResolvedPattern, TypedPackage,
+    BuiltinCall, CaptureSource, ConstValue, FmtArgConv, FmtCallInfo, FmtCallKind, MethodDispatch,
+    ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
 };
 use mink_span::Interner;
 use mink_types::{
-    EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, MacroIntrinsic, Storage, StructDef,
-    TyId, TyKind, TypeArena, TypeLayout, enum_layout_of, layout_of, subst::substitute_ty,
+    EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, MacroIntrinsic, StdIntrinsic, Storage,
+    StructDef, TyId, TyKind, TypeArena, TypeLayout, enum_layout_of, layout_of,
+    subst::substitute_ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -237,6 +238,10 @@ pub enum MirStmt {
         kind: MacroIntrinsic,
         args: Vec<Operand>,
     },
+    StdIntrinsicVoid {
+        kind: StdIntrinsic,
+        args: Vec<Operand>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +346,10 @@ pub enum Rvalue {
     },
     MacroIntrinsic {
         kind: MacroIntrinsic,
+        args: Vec<Operand>,
+    },
+    StdIntrinsic {
+        kind: StdIntrinsic,
         args: Vec<Operand>,
     },
 }
@@ -2465,6 +2474,28 @@ impl<'a> FnBuilder<'a> {
                                 Operand::Place(Place::local(dst))
                             }
                         }
+                        BuiltinCall::StdIntrinsic(kind) => {
+                            let arg_ops: Vec<Operand> =
+                                arg_ids.iter().map(|&a| self.lower_expr(a)).collect();
+                            let ret_ty = kind.return_ty(self.types);
+                            if ret_ty == TyId::UNIT {
+                                self.push_stmt(MirStmt::StdIntrinsicVoid {
+                                    kind,
+                                    args: arg_ops,
+                                });
+                                Operand::ConstInt(0, TyId::UNIT)
+                            } else {
+                                let dst = self.new_temp(ret_ty);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(dst),
+                                    rvalue: Rvalue::StdIntrinsic {
+                                        kind,
+                                        args: arg_ops,
+                                    },
+                                });
+                                Operand::Place(Place::local(dst))
+                            }
+                        }
                     };
                 }
                 if let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, id)) {
@@ -2529,6 +2560,10 @@ impl<'a> FnBuilder<'a> {
                 Operand::Place(Place::local(dst))
             }
             ExprKind::MethodCall { receiver, args, .. } => {
+                if let Some(fmt_info) = self.typed.expr_fmt_calls[id.index()].clone() {
+                    let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
+                    return self.lower_fmt_call(id, fmt_info, &arg_ids);
+                }
                 let Some(info) = self.typed.expr_method_calls[id.index()] else {
                     return Operand::ConstInt(0, TyId::INT);
                 };
@@ -2742,6 +2777,246 @@ impl<'a> FnBuilder<'a> {
             None => Operand::ConstInt(0, TyId::UNIT),
         }
     }
+
+    fn lower_fmt_call(
+        &mut self,
+        call_id: ExprId,
+        info: FmtCallInfo,
+        arg_ids: &[ExprId],
+    ) -> Operand {
+        match info.kind {
+            FmtCallKind::Print | FmtCallKind::Println => {
+                let mut joined: Option<Operand> = None;
+                let add_space = info.kind == FmtCallKind::Println;
+                for (arg_idx, (&arg_expr, conv)) in
+                    arg_ids.iter().zip(info.arg_convs.iter()).enumerate()
+                {
+                    let piece = self.lower_fmt_arg_to_string(call_id, arg_idx, arg_expr, conv);
+                    joined = match joined {
+                        None => Some(piece),
+                        Some(prev) => {
+                            let lhs = if add_space {
+                                let sp = self.new_temp(TyId::STRING);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(sp),
+                                    rvalue: Rvalue::StrLit(" ".to_string()),
+                                });
+                                let with_sp = self.new_temp(TyId::STRING);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(with_sp),
+                                    rvalue: Rvalue::StrConcat {
+                                        lhs: prev,
+                                        rhs: Operand::Place(Place::local(sp)),
+                                    },
+                                });
+                                Operand::Place(Place::local(with_sp))
+                            } else {
+                                prev
+                            };
+                            let cat = self.new_temp(TyId::STRING);
+                            self.push_stmt(MirStmt::Assign {
+                                dst: Place::local(cat),
+                                rvalue: Rvalue::StrConcat { lhs, rhs: piece },
+                            });
+                            Some(Operand::Place(Place::local(cat)))
+                        }
+                    };
+                }
+                let final_str = joined.unwrap_or_else(|| {
+                    let empty = self.new_temp(TyId::STRING);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(empty),
+                        rvalue: Rvalue::StrLit(String::new()),
+                    });
+                    Operand::Place(Place::local(empty))
+                });
+                let kind = if info.kind == FmtCallKind::Print {
+                    StdIntrinsic::FmtPrint
+                } else {
+                    StdIntrinsic::FmtPrintln
+                };
+                self.push_stmt(MirStmt::StdIntrinsicVoid {
+                    kind,
+                    args: vec![final_str],
+                });
+                Operand::ConstInt(0, TyId::UNIT)
+            }
+            FmtCallKind::Sprintf => {
+                let fmt_op = self.lower_expr(arg_ids[0]);
+                let str_slice_ty = self.types.slice_ty(TyId::STRING);
+                let mut slice_lid = self.new_temp(str_slice_ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(slice_lid),
+                    rvalue: Rvalue::SliceAlloc {
+                        elem_ty: TyId::STRING,
+                        cap: Operand::ConstInt(info.arg_convs.len() as i64, TyId::INT),
+                    },
+                });
+                for (arg_idx, (&arg_expr, conv)) in
+                    arg_ids[1..].iter().zip(info.arg_convs.iter()).enumerate()
+                {
+                    let piece = self.lower_fmt_arg_to_string(call_id, arg_idx, arg_expr, conv);
+                    let next_lid = self.new_temp(str_slice_ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(next_lid),
+                        rvalue: Rvalue::SliceAppend {
+                            slice: Operand::Place(Place::local(slice_lid)),
+                            elem: piece,
+                            elem_ty: TyId::STRING,
+                        },
+                    });
+                    slice_lid = next_lid;
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtSprintf,
+                        args: vec![fmt_op, Operand::Place(Place::local(slice_lid))],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+        }
+    }
+
+    fn lower_fmt_arg_to_string(
+        &mut self,
+        call_id: ExprId,
+        arg_idx: usize,
+        arg_expr: ExprId,
+        conv: &FmtArgConv,
+    ) -> Operand {
+        match conv {
+            FmtArgConv::String => self.lower_expr(arg_expr),
+            FmtArgConv::Bool => {
+                let cond = self.lower_expr(arg_expr);
+                let dst = self.new_temp(TyId::STRING);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                });
+                self.current = then_bb;
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StrLit("true".to_string()),
+                });
+                self.terminate(Terminator::Goto(join_bb));
+                self.current = else_bb;
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StrLit("false".to_string()),
+                });
+                self.terminate(Terminator::Goto(join_bb));
+                self.current = join_bb;
+                Operand::Place(Place::local(dst))
+            }
+            FmtArgConv::SignedInt => {
+                let src_ty = self.expr_ty(arg_expr);
+                let mut val = self.lower_expr(arg_expr);
+                if src_ty != TyId::INT && src_ty != TyId::I64 {
+                    let widened = self.new_temp(TyId::INT);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::INT,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtInt,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            FmtArgConv::UnsignedInt => {
+                let src_ty = self.expr_ty(arg_expr);
+                let mut val = self.lower_expr(arg_expr);
+                if src_ty != TyId::UINT && src_ty != TyId::U64 {
+                    let widened = self.new_temp(TyId::UINT);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::UINT,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtUint,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            FmtArgConv::Float => {
+                let src_ty = self.expr_ty(arg_expr);
+                let mut val = self.lower_expr(arg_expr);
+                if src_ty == TyId::F32 {
+                    let widened = self.new_temp(TyId::F64);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::F64,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtFloat,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            FmtArgConv::StringerDirect { receiver_mode, .. }
+            | FmtArgConv::StringerBound { receiver_mode, .. } => {
+                let callee = self.plan.fmt_stringer_targets[&(self.mono_id, call_id, arg_idx)];
+                let mut recv_ops = Vec::new();
+                self.push_method_receiver(arg_expr, callee, *receiver_mode, &mut recv_ops);
+                self.emit_call(callee, recv_ops, TyId::STRING)
+            }
+            FmtArgConv::StringerDynamic {
+                interface,
+                receiver_mode,
+            } => {
+                let recv_op = self.lower_dynamic_receiver(arg_expr, *receiver_mode);
+                let dst = self.new_temp(TyId::STRING);
+                let next = self.new_block();
+                self.terminate(Terminator::VtableCall {
+                    receiver: recv_op,
+                    interface: *interface,
+                    method_idx: 0,
+                    args: Vec::new(),
+                    dst: Some(dst),
+                    next,
+                });
+                self.current = next;
+                Operand::Place(Place::local(dst))
+            }
+        }
+    }
 }
 
 /// Formats a [`MirPackage`] deterministically for debugging and snapshot testing.
@@ -2863,6 +3138,16 @@ pub fn format_package(pkg: &MirPackage) -> String {
                         out.push_str("    panic_rethrow()\n");
                     }
                     MirStmt::MacroIntrinsicVoid { kind, args } => {
+                        let _ = write!(out, "    {}(", kind.source_name());
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            fmt_operand(a, pkg, &mut out);
+                        }
+                        out.push_str(")\n");
+                    }
+                    MirStmt::StdIntrinsicVoid { kind, args } => {
                         let _ = write!(out, "    {}(", kind.source_name());
                         for (i, a) in args.iter().enumerate() {
                             if i > 0 {
@@ -3119,6 +3404,16 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             out.push(')');
         }
         Rvalue::MacroIntrinsic { kind, args } => {
+            let _ = write!(out, "{}(", kind.source_name());
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_operand(a, pkg, out);
+            }
+            out.push(')');
+        }
+        Rvalue::StdIntrinsic { kind, args } => {
             let _ = write!(out, "{}(", kind.source_name());
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {

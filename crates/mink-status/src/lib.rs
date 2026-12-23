@@ -200,6 +200,10 @@ impl<W: Write> Reporter<W> {
         self.status(StatusKind::Active, "Linking", pkg, Some(&detail));
     }
 
+    pub fn running(&mut self, pkg: &str, detail: Option<&str>) {
+        self.status(StatusKind::Active, "Running", pkg, detail);
+    }
+
     pub fn detail(&mut self, verb: &str, subject: &str, detail: Option<&str>) {
         self.status(StatusKind::Detail, verb, subject, detail);
     }

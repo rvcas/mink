@@ -154,6 +154,24 @@ impl JitProgram {
         self.module.get_finalized_function(*id)
     }
 
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+    }
+
+    pub fn call_void(&self, name: &str) {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Caller invokes a compiled 0-arg `()` Mink function.
+        let func: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
+        func();
+    }
+
+    pub fn call_i32(&self, name: &str) -> i32 {
+        let ptr = self.fn_ptr(name);
+        // SAFETY: Caller invokes a compiled 0-arg `() -> i32` Mink function.
+        let func: extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
+        func()
+    }
+
     pub fn call_i64(&self, name: &str) -> i64 {
         let ptr = self.fn_ptr(name);
         // SAFETY: Caller invokes a compiled 0-arg `() -> i64` Mink function.

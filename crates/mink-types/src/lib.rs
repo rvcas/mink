@@ -199,6 +199,126 @@ impl MacroIntrinsic {
     }
 }
 
+/// Low-level runtime hooks exposed exclusively to built-in `std/*` packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StdIntrinsic {
+    FmtPrint,
+    FmtPrintln,
+    FmtInt,
+    FmtUint,
+    FmtFloat,
+    FmtSprintf,
+    TimeNow,
+    TimeAfter,
+    OsArgs,
+    OsExit,
+    OsGetenv,
+    OsReadFile,
+    OsWriteFile,
+    OsRemove,
+    StrToUpper,
+    StrToLower,
+}
+
+impl StdIntrinsic {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "__mink_fmt_print" => Some(Self::FmtPrint),
+            "__mink_fmt_println" => Some(Self::FmtPrintln),
+            "__mink_fmt_int" => Some(Self::FmtInt),
+            "__mink_fmt_uint" => Some(Self::FmtUint),
+            "__mink_fmt_float" => Some(Self::FmtFloat),
+            "__mink_fmt_sprintf" => Some(Self::FmtSprintf),
+            "__mink_time_now" => Some(Self::TimeNow),
+            "__mink_time_after" => Some(Self::TimeAfter),
+            "__mink_os_args" => Some(Self::OsArgs),
+            "__mink_os_exit" => Some(Self::OsExit),
+            "__mink_os_getenv" => Some(Self::OsGetenv),
+            "__mink_os_read_file" => Some(Self::OsReadFile),
+            "__mink_os_write_file" => Some(Self::OsWriteFile),
+            "__mink_os_remove" => Some(Self::OsRemove),
+            "__mink_str_to_upper" => Some(Self::StrToUpper),
+            "__mink_str_to_lower" => Some(Self::StrToLower),
+            _ => None,
+        }
+    }
+
+    pub const fn source_name(self) -> &'static str {
+        match self {
+            Self::FmtPrint => "__mink_fmt_print",
+            Self::FmtPrintln => "__mink_fmt_println",
+            Self::FmtInt => "__mink_fmt_int",
+            Self::FmtUint => "__mink_fmt_uint",
+            Self::FmtFloat => "__mink_fmt_float",
+            Self::FmtSprintf => "__mink_fmt_sprintf",
+            Self::TimeNow => "__mink_time_now",
+            Self::TimeAfter => "__mink_time_after",
+            Self::OsArgs => "__mink_os_args",
+            Self::OsExit => "__mink_os_exit",
+            Self::OsGetenv => "__mink_os_getenv",
+            Self::OsReadFile => "__mink_os_read_file",
+            Self::OsWriteFile => "__mink_os_write_file",
+            Self::OsRemove => "__mink_os_remove",
+            Self::StrToUpper => "__mink_str_to_upper",
+            Self::StrToLower => "__mink_str_to_lower",
+        }
+    }
+
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::FmtPrint => "mink_rt_fmt_print",
+            Self::FmtPrintln => "mink_rt_fmt_println",
+            Self::FmtInt => "mink_rt_fmt_int",
+            Self::FmtUint => "mink_rt_fmt_uint",
+            Self::FmtFloat => "mink_rt_fmt_float",
+            Self::FmtSprintf => "mink_rt_fmt_sprintf",
+            Self::TimeNow => "mink_rt_time_now",
+            Self::TimeAfter => "mink_rt_time_after",
+            Self::OsArgs => "mink_rt_os_args",
+            Self::OsExit => "mink_rt_os_exit",
+            Self::OsGetenv => "mink_rt_os_getenv",
+            Self::OsReadFile => "mink_rt_os_read_file",
+            Self::OsWriteFile => "mink_rt_os_write_file",
+            Self::OsRemove => "mink_rt_os_remove",
+            Self::StrToUpper => "mink_rt_str_to_upper",
+            Self::StrToLower => "mink_rt_str_to_lower",
+        }
+    }
+
+    pub fn param_tys(self, types: &mut TypeArena) -> Vec<TyId> {
+        match self {
+            Self::FmtPrint | Self::FmtPrintln | Self::StrToUpper | Self::StrToLower => {
+                vec![TyId::STRING]
+            }
+            Self::FmtInt | Self::TimeAfter | Self::OsExit => vec![TyId::INT],
+            Self::FmtUint => vec![TyId::UINT],
+            Self::FmtFloat => vec![TyId::F64],
+            Self::FmtSprintf => vec![TyId::STRING, types.slice_ty(TyId::STRING)],
+            Self::TimeNow | Self::OsArgs => Vec::new(),
+            Self::OsGetenv | Self::OsReadFile | Self::OsRemove => {
+                vec![TyId::STRING, types.ptr(TyId::STRING)]
+            }
+            Self::OsWriteFile => vec![TyId::STRING, TyId::STRING, types.ptr(TyId::STRING)],
+        }
+    }
+
+    pub fn return_ty(self, types: &mut TypeArena) -> TyId {
+        match self {
+            Self::FmtPrint | Self::FmtPrintln | Self::OsExit => TyId::UNIT,
+            Self::FmtInt
+            | Self::FmtUint
+            | Self::FmtFloat
+            | Self::FmtSprintf
+            | Self::StrToUpper
+            | Self::StrToLower => TyId::STRING,
+            Self::TimeNow | Self::OsWriteFile => TyId::INT,
+            Self::TimeAfter => types.chan_ty(TyId::INT),
+            Self::OsArgs => types.slice_ty(TyId::STRING),
+            Self::OsGetenv | Self::OsReadFile | Self::OsRemove => TyId::BOOL,
+        }
+    }
+}
+
 /// Storage class assigned to a local variable by escape analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Storage {

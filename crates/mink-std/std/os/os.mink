@@ -1,0 +1,42 @@
+package os
+
+fn Args() []string {
+    return __mink_os_args()
+}
+
+fn Exit(code int) {
+    __mink_os_exit(code)
+}
+
+fn Getenv(key string) Option[string] {
+    out := ""
+    if __mink_os_getenv(key, &out) {
+        return Some(out)
+    }
+    return None
+}
+
+fn ReadFile(path string) Result[string, string] {
+    out := ""
+    if __mink_os_read_file(path, &out) {
+        return Ok(out)
+    }
+    return Err(out)
+}
+
+fn WriteFile(path string, content string) Result[int, string] {
+    err := ""
+    n := __mink_os_write_file(path, content, &err)
+    if n >= 0 {
+        return Ok(n)
+    }
+    return Err(err)
+}
+
+fn Remove(path string) Result[int, string] {
+    err := ""
+    if __mink_os_remove(path, &err) {
+        return Ok(0)
+    }
+    return Err(err)
+}

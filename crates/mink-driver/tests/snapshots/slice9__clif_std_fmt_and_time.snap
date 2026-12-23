@@ -1,0 +1,133 @@
+---
+source: crates/mink-driver/tests/slice9.rs
+---
+=== source ===
+package main
+
+import "std/fmt"
+import "std/time"
+
+fn Tick() int {
+    t := time.Now()
+    fmt.Println("now", t)
+    return t
+}
+
+=== clif ===
+; fn Tick
+function u0:0() -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+    ss1 = explicit_slot 16, align = 8
+    ss2 = explicit_slot 16, align = 8
+    ss3 = explicit_slot 16, align = 8
+    ss4 = explicit_slot 16, align = 8
+    ss5 = explicit_slot 96, align = 8
+    gv0 = symbol colocated userextname0
+    gv1 = symbol colocated userextname1
+    gv2 = symbol colocated userextname2
+    gv3 = symbol colocated userextname3
+    gv4 = symbol colocated userextname4
+    gv5 = symbol colocated userextname7
+    gv6 = symbol colocated userextname9
+    sig0 = (i64) system_v
+    sig1 = () -> i64 system_v
+    sig2 = (i64, i64) system_v
+    sig3 = (i64, i64, i64) system_v
+    sig4 = (i64, i64, i64) system_v
+    sig5 = (i64) system_v
+    sig6 = () system_v
+    fn0 = u0:3 sig0
+    fn1 = colocated u0:1 sig1
+    fn2 = u0:33 sig2
+    fn3 = u0:23 sig3
+    fn4 = u0:23 sig4
+    fn5 = u0:34 sig5
+    fn6 = u0:4 sig6
+
+block0:
+    v0 = stack_addr.i64 ss0
+    v1 = iconst.i64 0
+    store v1, v0  ; v1 = 0
+    store v1, v0+8  ; v1 = 0
+    v2 = stack_addr.i64 ss1
+    v3 = iconst.i64 0
+    store v3, v2  ; v3 = 0
+    store v3, v2+8  ; v3 = 0
+    v4 = stack_addr.i64 ss2
+    v5 = iconst.i64 0
+    store v5, v4  ; v5 = 0
+    store v5, v4+8  ; v5 = 0
+    v6 = stack_addr.i64 ss3
+    v7 = iconst.i64 0
+    store v7, v6  ; v7 = 0
+    store v7, v6+8  ; v7 = 0
+    v8 = stack_addr.i64 ss4
+    v9 = iconst.i64 0
+    store v9, v8  ; v9 = 0
+    store v9, v8+8  ; v9 = 0
+    v10 = stack_addr.i64 ss5
+    v11 = iconst.i64 0
+    v12 = iconst.i64 5
+    store v11, v10  ; v11 = 0
+    store v12, v10+8  ; v12 = 5
+    v13 = stack_addr.i64 ss0
+    v14 = symbol_value.i64 gv0
+    store v13, v10+16
+    store v14, v10+24
+    v15 = stack_addr.i64 ss1
+    v16 = symbol_value.i64 gv1
+    store v15, v10+32
+    store v16, v10+40
+    v17 = stack_addr.i64 ss2
+    v18 = symbol_value.i64 gv2
+    store v17, v10+48
+    store v18, v10+56
+    v19 = stack_addr.i64 ss3
+    v20 = symbol_value.i64 gv3
+    store v19, v10+64
+    store v20, v10+72
+    v21 = stack_addr.i64 ss4
+    v22 = symbol_value.i64 gv4
+    store v21, v10+80
+    store v22, v10+88
+    call fn0(v10)
+    v23 = call fn1()
+    v24 -> v23
+    jump block1
+
+block1:
+    v25 = stack_addr.i64 ss0
+    v26 = symbol_value.i64 gv5
+    v27 = iconst.i64 3
+    store v26, v25
+    store v27, v25+8  ; v27 = 3
+    v28 = stack_addr.i64 ss1
+    call fn2(v24, v28)
+    v29 = stack_addr.i64 ss2
+    v30 = symbol_value.i64 gv6
+    v31 = iconst.i64 1
+    store v30, v29
+    store v31, v29+8  ; v31 = 1
+    v32 = stack_addr.i64 ss3
+    v33 = stack_addr.i64 ss0
+    v34 = stack_addr.i64 ss2
+    call fn3(v33, v34, v32)
+    v35 = stack_addr.i64 ss4
+    v36 = stack_addr.i64 ss3
+    v37 = stack_addr.i64 ss1
+    call fn4(v36, v37, v35)
+    v38 = stack_addr.i64 ss4
+    call fn5(v38)
+    call fn6()
+    return v24
+}
+
+; fn time__Now
+function u0:0() -> i64 system_v {
+    sig0 = () -> i64 system_v
+    fn0 = u0:35 sig0
+
+block0:
+    v0 = call fn0()
+    return v0
+}

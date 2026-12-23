@@ -1,4 +1,3 @@
-use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -44,7 +43,14 @@ impl Args {
         let pkg = out.package_name().to_owned();
         ctx.reporter
             .linking(&pkg, &output_path.display().to_string());
-        let rt_lib = locate_runtime_lib();
+        let Some(rt_lib) = mink_codegen::find_runtime_staticlib() else {
+            ctx.reporter.error(
+                &pkg,
+                Some("could not locate `libmink_rt.a`; build it with `cargo build -p mink-rt` or set `MINK_RT_LIB`"),
+            );
+            ctx.reporter.failed(&pkg, ctx.started.elapsed(), 1);
+            return ExitCode::FAILURE;
+        };
         if let Err(err) = mink_codegen::link_executable(&obj_bytes, &output_path, &rt_lib) {
             ctx.reporter.error(&pkg, Some(&err));
             ctx.reporter.failed(&pkg, ctx.started.elapsed(), 1);
@@ -54,16 +60,4 @@ impl Args {
         ctx.reporter.finished(&pkg, ctx.started.elapsed());
         ExitCode::SUCCESS
     }
-}
-
-fn locate_runtime_lib() -> PathBuf {
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("libmink_rt.a");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from("target/debug/libmink_rt.a")
 }

@@ -61,6 +61,8 @@ pub enum Command {
     Check(cmd::check::Args),
     /// Compile and link a Mink source file into a native binary.
     Build(cmd::build::Args),
+    /// Compile and run a Mink source file or package immediately.
+    Run(cmd::run::Args),
 }
 
 /// Shared execution context passed to every CLI subcommand.
@@ -107,6 +109,7 @@ impl Cli {
         match self.command {
             Command::Check(args) => args.exec(&mut ctx),
             Command::Build(args) => args.exec(&mut ctx),
+            Command::Run(args) => args.exec(&mut ctx),
         }
     }
 }

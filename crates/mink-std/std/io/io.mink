@@ -1,0 +1,79 @@
+package io
+
+import "std/os"
+
+type Reader interface {
+    fn Read(*self, n int) Result[string, string]
+}
+
+type Writer interface {
+    fn Write(*self, data string) Result[int, string]
+}
+
+fn WriteString(w Writer, s string) Result[int, string] {
+    return w.Write(s)
+}
+
+fn ReadAll(r Reader) Result[string, string] {
+    out := ""
+    for {
+        chunk := r.Read(1024)?
+        if len(chunk) == 0 {
+            return Ok(out)
+        }
+        out += chunk
+    }
+}
+
+fn ReadFile(path string) Result[string, string] {
+    return os.ReadFile(path)
+}
+
+fn WriteFile(path string, content string) Result[int, string] {
+    return os.WriteFile(path, content)
+}
+
+type StringReader struct {
+    data string
+    pos  int
+}
+
+fn NewStringReader(s string) StringReader {
+    return StringReader{data: s, pos: 0}
+}
+
+impl Reader for StringReader {
+    fn Read(*self, n int) Result[string, string] {
+        if self.pos >= len(self.data) || n <= 0 {
+            return Ok("")
+        }
+        end := self.pos + n
+        if end > len(self.data) {
+            end = len(self.data)
+        }
+        chunk := self.data[self.pos:end]
+        self.pos = end
+        return Ok(chunk)
+    }
+}
+
+type StringWriter struct {
+    buf string
+}
+
+fn NewStringWriter() StringWriter {
+    return StringWriter{buf: ""}
+}
+
+impl Writer for StringWriter {
+    fn Write(*self, data string) Result[int, string] {
+        self.buf += data
+        return Ok(len(data))
+    }
+}
+
+impl StringWriter {
+    fn String(self) string {
+        return self.buf
+    }
+}

@@ -1,0 +1,36 @@
+package fmt
+
+type Stringer interface {
+    fn String(self) string
+}
+
+fn Print(s string) {
+    __mink_fmt_print(s)
+}
+
+fn Println(s string) {
+    __mink_fmt_println(s)
+}
+
+fn FormatInt(n int) string {
+    return __mink_fmt_int(n)
+}
+
+fn FormatUint(n uint) string {
+    return __mink_fmt_uint(n)
+}
+
+fn FormatFloat(x f64) string {
+    return __mink_fmt_float(x)
+}
+
+fn FormatBool(b bool) string {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn Sprintf(format string, args []string) string {
+    return __mink_fmt_sprintf(format, args)
+}

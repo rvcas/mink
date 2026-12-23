@@ -779,6 +779,7 @@ dependencies = [
  "mink-sema",
  "mink-span",
  "mink-status",
+ "mink-std",
  "mink-test-support",
 ]
 
@@ -859,6 +860,10 @@ version = "0.1.0"
 
 [[package]]
 name = "mink-status"
+version = "0.1.0"
+
+[[package]]
+name = "mink-std"
 version = "0.1.0"
 
 [[package]]

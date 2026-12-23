@@ -1,0 +1,22 @@
+package time
+
+const Millisecond = 1
+const Second = 1000
+const Minute = 60000
+
+fn Now() int {
+    return __mink_time_now()
+}
+
+fn Since(start int) int {
+    return __mink_time_now() - start
+}
+
+fn After(ms int) chan int {
+    return __mink_time_after(ms)
+}
+
+fn Sleep(ms int) {
+    ch := __mink_time_after(ms)
+    <-ch
+}

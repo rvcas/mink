@@ -96,6 +96,33 @@ fn mutators_list() -> &'static Mutex<Vec<Arc<MutatorState>>> {
     MUTATORS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+static EXTERNAL_ROOTS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+
+fn external_roots_list() -> &'static Mutex<Vec<usize>> {
+    EXTERNAL_ROOTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Pins a GC-managed pointer so concurrent/STW collections retain it until unpinned
+/// (e.g., a channel held by a sleeping `time.After` background timer thread).
+pub(crate) fn pin_external_root(addr: usize) {
+    if addr >= 4096 {
+        let mut roots = external_roots_list()
+            .lock()
+            .expect("external roots lock poisoned");
+        roots.push(addr);
+    }
+}
+
+/// Unpins one occurrence of a previously pinned external GC root.
+pub(crate) fn unpin_external_root(addr: usize) {
+    let mut roots = external_roots_list()
+        .lock()
+        .expect("external roots lock poisoned");
+    if let Some(pos) = roots.iter().position(|&a| a == addr) {
+        roots.swap_remove(pos);
+    }
+}
+
 fn gray_queue() -> &'static Mutex<Vec<GrayItem>> {
     GRAY_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -499,6 +526,13 @@ fn run_gc_cycle() {
             root_ptrs.push(extra_ptr);
         }
     });
+    // Scan runtime-pinned external GC roots (e.g. active `time.After` timer channels).
+    {
+        let ext = external_roots_list()
+            .lock()
+            .expect("external roots lock poisoned");
+        root_ptrs.extend(ext.iter().copied());
+    }
 
     let mut initial_grays: Vec<GrayItem> = Vec::with_capacity(root_ptrs.len());
     {

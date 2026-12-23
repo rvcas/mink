@@ -13,6 +13,7 @@ members = [
     "crates/mink-mir",
     "crates/mink-codegen",
     "crates/mink-rt",
+    "crates/mink-std",
     "crates/mink-macro",
     "crates/mink-driver",
     "crates/mink-test-support",
@@ -37,6 +38,7 @@ mink-mono = { path = "crates/mink-mono" }
 mink-mir = { path = "crates/mink-mir" }
 mink-codegen = { path = "crates/mink-codegen" }
 mink-rt = { path = "crates/mink-rt" }
+mink-std = { path = "crates/mink-std" }
 mink-macro = { path = "crates/mink-macro" }
 mink-driver = { path = "crates/mink-driver" }
 mink-test-support = { path = "crates/mink-test-support" }

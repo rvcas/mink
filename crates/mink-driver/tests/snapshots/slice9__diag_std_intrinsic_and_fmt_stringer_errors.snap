@@ -1,0 +1,63 @@
+---
+source: crates/mink-driver/tests/slice9.rs
+---
+=== source ===
+package main
+
+import "std/fmt"
+import "std/nope"
+
+type Plain struct {
+    x int
+}
+
+fn Bad() {
+    __mink_fmt_print("forbidden")
+    p := Plain{x: 1}
+    fmt.Println(p)
+    _ := fmt.Sprintf("%v", p)
+}
+
+=== diagnostics ===
+E0260
+
+  × cannot find imported package `std/nope`
+   ╭─[test.mink:4:8]
+ 3 │ import "std/fmt"
+ 4 │ import "std/nope"
+   ·        ─────┬────
+   ·             ╰── package not found
+ 5 │ 
+   ╰────
+E0292
+
+  × standard library runtime intrinsic `__mink_fmt_print` is internal to `std/*` packages
+    ╭─[test.mink:11:5]
+ 10 │ fn Bad() {
+ 11 │     __mink_fmt_print("forbidden")
+    ·     ────────┬───────
+    ·             ╰── not accessible outside `std/*`
+ 12 │     p := Plain{x: 1}
+    ╰────
+E0293
+
+  × cannot format value of type `Plain`: does not implement `fmt.Stringer`
+    ╭─[test.mink:13:17]
+ 12 │     p := Plain{x: 1}
+ 13 │     fmt.Println(p)
+    ·                 ┬
+    ·                 ╰── expected a primitive, `string`, or `fmt.Stringer`
+ 14 │     _ := fmt.Sprintf("%v", p)
+    ╰────
+  help: implement `impl fmt.Stringer for ...` with `fn String(self) string`
+E0293
+
+  × cannot format value of type `Plain`: does not implement `fmt.Stringer`
+    ╭─[test.mink:14:28]
+ 13 │     fmt.Println(p)
+ 14 │     _ := fmt.Sprintf("%v", p)
+    ·                            ┬
+    ·                            ╰── expected a primitive, `string`, or `fmt.Stringer`
+ 15 │ }
+    ╰────
+  help: implement `impl fmt.Stringer for ...` with `fn String(self) string`

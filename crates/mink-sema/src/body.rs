@@ -10,15 +10,17 @@ use mink_ast::{
 use mink_diagnostics::Diagnostic;
 use mink_span::{PkgId, Span, Symbol, SyntaxContext};
 use mink_types::{
-    InterfaceId, LocalId, MacroIntrinsic, OwnerType, Storage, TyId, TyKind, TypeParamDef,
+    InterfaceId, LocalId, MacroIntrinsic, OwnerType, StdIntrinsic, Storage, TyId, TyKind,
+    TypeParamDef,
     subst::{match_impl_target, resolve_assoc_type, substitute_self_and_assoc, substitute_ty},
 };
 
 use crate::iface::ImplMatch;
 use crate::{
-    BuiltinCall, CaptureInfo, CaptureSource, ConstValue, EnumInitInfo, FieldAccessInfo, FuncId,
-    FuncSig, InterfaceCoercion, LocalInfo, MethodCallInfo, MethodDispatch, PackageChecker,
-    ReceiverMode, Resolution, ResolvedPattern, TryInfo, TupleIndexInfo, TypeScope, exhaust,
+    BuiltinCall, CaptureInfo, CaptureSource, ConstValue, EnumInitInfo, FieldAccessInfo, FmtArgConv,
+    FmtCallInfo, FmtCallKind, FuncId, FuncSig, InterfaceCoercion, LocalInfo, MethodCallInfo,
+    MethodDispatch, PackageChecker, ReceiverMode, Resolution, ResolvedPattern, TryInfo,
+    TupleIndexInfo, TypeScope, exhaust,
 };
 
 struct PendingBoundCheck {
@@ -3057,6 +3059,26 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             && let Some(&target_pkg) = self.pkg.pkg_imports[self.cur_pkg().index()].get(&pkg_alias)
         {
             self.pkg.expr_resolutions[receiver.index()] = Some(Resolution::Package(target_pkg));
+            if self.pkg.ast.packages[target_pkg.index()].import_path == "std/fmt" {
+                let mname = self.pkg.interner.resolve(method);
+                let fmt_kind = match mname {
+                    "Print" => Some(FmtCallKind::Print),
+                    "Println" => Some(FmtCallKind::Println),
+                    "Sprintf" => Some(FmtCallKind::Sprintf),
+                    _ => None,
+                };
+                if let Some(kind) = fmt_kind
+                    && let Some(ret_ty) = self.try_check_std_fmt_call(
+                        call_id,
+                        target_pkg,
+                        kind,
+                        &arg_ids,
+                        call_span,
+                    )
+                {
+                    return ret_ty;
+                }
+            }
             let Some(&fid) = self.pkg.func_by_name.get(&(target_pkg, method)) else {
                 let ps = self.pkg.pkg_name_str(target_pkg).to_owned();
                 let ms = self.pkg.interner.resolve(method);
@@ -4407,6 +4429,59 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             Some(BuiltinCall::MacroIntrinsic(intrinsic));
                         return intrinsic.return_ty();
                     }
+                    if let Some(intrinsic) = StdIntrinsic::from_name(name) {
+                        if !self.pkg.ast.packages[pkg.index()]
+                            .import_path
+                            .starts_with("std/")
+                        {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "standard library runtime intrinsic `{name}` is internal to `std/*` packages"
+                                ))
+                                .with_code("E0292")
+                                .with_label(callee_span, "not accessible outside `std/*`"),
+                            );
+                            for a in arg_ids {
+                                self.check_expr(a, None);
+                            }
+                            return TyId::ERROR;
+                        }
+                        let param_tys = intrinsic.param_tys(&mut self.pkg.types);
+                        if arg_ids.len() != param_tys.len() {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`{name}` expects {} argument(s), found {}",
+                                    param_tys.len(),
+                                    arg_ids.len()
+                                ))
+                                .with_code("E0207")
+                                .with_label(call_span, "wrong number of arguments"),
+                            );
+                            for a in arg_ids {
+                                self.check_expr(a, None);
+                            }
+                            return TyId::ERROR;
+                        }
+                        for (i, &arg_id) in arg_ids.iter().enumerate() {
+                            let expected_ty = param_tys[i];
+                            let actual = self.check_expr(arg_id, Some(expected_ty));
+                            if let Err((exp, got)) = self.unify(expected_ty, actual) {
+                                let aspan = self.pkg.ast.expr_span(arg_id);
+                                let exp_s = self.pkg.ty_name(exp);
+                                let got_s = self.pkg.ty_name(got);
+                                self.pkg.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "mismatched argument type for `{name}`: expected `{exp_s}`, found `{got_s}`"
+                                    ))
+                                    .with_code("E0206")
+                                    .with_label(aspan, format!("expected `{exp_s}`, found `{got_s}`")),
+                                );
+                            }
+                        }
+                        self.pkg.expr_builtins[call_id.index()] =
+                            Some(BuiltinCall::StdIntrinsic(intrinsic));
+                        return intrinsic.return_ty(&mut self.pkg.types);
+                    }
                 }
             }
         }
@@ -4675,5 +4750,187 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         }
 
         self.resolve_ty(return_ty)
+    }
+
+    fn try_check_std_fmt_call(
+        &mut self,
+        call_id: ExprId,
+        fmt_pkg: PkgId,
+        kind: FmtCallKind,
+        arg_ids: &[ExprId],
+        call_span: Span,
+    ) -> Option<TyId> {
+        let stringer_iface = self
+            .pkg
+            .interfaces
+            .iter()
+            .find(|iface| {
+                iface.pkg == fmt_pkg && self.pkg.interner.resolve(iface.name) == "Stringer"
+            })
+            .map(|iface| iface.id);
+
+        let value_args: &[ExprId] = match kind {
+            FmtCallKind::Print | FmtCallKind::Println => arg_ids,
+            FmtCallKind::Sprintf => {
+                if arg_ids.is_empty() {
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("`fmt.Sprintf` requires a format string argument")
+                            .with_code("E0215")
+                            .with_label(call_span, "expected at least 1 argument"),
+                    );
+                    return Some(TyId::ERROR);
+                }
+                let fmt_ty = self.check_expr(arg_ids[0], Some(TyId::STRING));
+                if let Err((exp, got)) = self.unify(TyId::STRING, fmt_ty) {
+                    let aspan = self.pkg.ast.expr_span(arg_ids[0]);
+                    let exp_s = self.pkg.ty_name(exp);
+                    let got_s = self.pkg.ty_name(got);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`fmt.Sprintf` format must be `{exp_s}`, found `{got_s}`"
+                        ))
+                        .with_code("E0206")
+                        .with_label(aspan, format!("expected `{exp_s}`, found `{got_s}`")),
+                    );
+                }
+                &arg_ids[1..]
+            }
+        };
+
+        let mut checked_tys = Vec::with_capacity(value_args.len());
+        for &aid in value_args {
+            let mut ty = self.check_expr(aid, None);
+            ty = self.resolve_ty(ty);
+            if matches!(self.pkg.types.kind(ty), TyKind::IntVar(_)) {
+                let _ = self.unify(ty, TyId::INT);
+                ty = TyId::INT;
+            } else if matches!(self.pkg.types.kind(ty), TyKind::FloatVar(_)) {
+                let _ = self.unify(ty, TyId::F64);
+                ty = TyId::F64;
+            }
+            checked_tys.push(ty);
+        }
+
+        // Fast-path: single `string` to `fmt.Print`/`fmt.Println` or `(string, []string)` to
+        // `fmt.Sprintf` maps directly to the normal `std/fmt` function (also enabling `defer`/`go`).
+        let direct_fn_name = match kind {
+            FmtCallKind::Print if checked_tys.len() == 1 && checked_tys[0] == TyId::STRING => {
+                Some("Print")
+            }
+            FmtCallKind::Println if checked_tys.len() == 1 && checked_tys[0] == TyId::STRING => {
+                Some("Println")
+            }
+            FmtCallKind::Sprintf
+                if checked_tys.len() == 1
+                    && matches!(
+                        self.pkg.types.kind(checked_tys[0]),
+                        TyKind::Slice(elem) if *elem == TyId::STRING
+                    ) =>
+            {
+                Some("Sprintf")
+            }
+            _ => None,
+        };
+        if let Some(fname) = direct_fn_name
+            && let Some(fid) = self
+                .pkg
+                .functions
+                .iter()
+                .find(|f| f.pkg == fmt_pkg && self.pkg.interner.resolve(f.name) == fname)
+                .map(|f| f.id)
+        {
+            self.pkg.expr_method_calls[call_id.index()] = Some(MethodCallInfo {
+                dispatch: MethodDispatch::Direct(fid),
+                receiver_mode: ReceiverMode::Static,
+            });
+            return Some(if kind == FmtCallKind::Sprintf {
+                TyId::STRING
+            } else {
+                TyId::UNIT
+            });
+        }
+
+        let mut arg_convs = Vec::with_capacity(value_args.len());
+        for (&aid, &ty) in value_args.iter().zip(checked_tys.iter()) {
+            let conv = if ty == TyId::ERROR || ty == TyId::STRING {
+                FmtArgConv::String
+            } else if ty == TyId::BOOL {
+                FmtArgConv::Bool
+            } else if self.pkg.types.is_signed_int(ty) {
+                FmtArgConv::SignedInt
+            } else if self.pkg.types.is_unsigned_int(ty) {
+                FmtArgConv::UnsignedInt
+            } else if self.pkg.types.is_float(ty) {
+                FmtArgConv::Float
+            } else if let Some(siid) = stringer_iface {
+                let (base_ty, was_ptr) = match self.pkg.types.pointee(ty) {
+                    Some(inner) => (inner, true),
+                    None => (ty, false),
+                };
+                if matches!(self.pkg.types.kind(base_ty), TyKind::Interface(iid) if *iid == siid) {
+                    FmtArgConv::StringerDynamic {
+                        interface: siid,
+                        receiver_mode: if was_ptr {
+                            ReceiverMode::AutoDeref
+                        } else {
+                            ReceiverMode::PassDirect
+                        },
+                    }
+                } else if let Some(imatch) =
+                    self.pkg
+                        .find_interface_impl(base_ty, siid, &self.func.type_params)
+                {
+                    match imatch {
+                        ImplMatch::Impl { impl_id, type_args } => {
+                            let fid = self.pkg.impls[impl_id.index()].method_funcs[0];
+                            let recv_kind = self.pkg.functions[fid.index()].receiver;
+                            let receiver_mode = match (was_ptr, recv_kind) {
+                                (true, ReceiverKind::Value(_)) => ReceiverMode::AutoDeref,
+                                (false, ReceiverKind::Ptr(_)) => ReceiverMode::AutoAddrOf,
+                                _ => ReceiverMode::PassDirect,
+                            };
+                            FmtArgConv::StringerDirect {
+                                func: fid,
+                                type_args,
+                                receiver_mode,
+                            }
+                        }
+                        ImplMatch::ParamBound => FmtArgConv::StringerBound {
+                            param_ty: base_ty,
+                            interface: siid,
+                            receiver_mode: if was_ptr {
+                                ReceiverMode::AutoDeref
+                            } else {
+                                ReceiverMode::PassDirect
+                            },
+                        },
+                    }
+                } else {
+                    let ts = self.pkg.ty_name(ty);
+                    let aspan = self.pkg.ast.expr_span(aid);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot format value of type `{ts}`: does not implement `fmt.Stringer`"
+                        ))
+                        .with_code("E0293")
+                        .with_label(aspan, "expected a primitive, `string`, or `fmt.Stringer`")
+                        .with_help(
+                            "implement `impl fmt.Stringer for ...` with `fn String(self) string`",
+                        ),
+                    );
+                    FmtArgConv::String
+                }
+            } else {
+                FmtArgConv::String
+            };
+            arg_convs.push(conv);
+        }
+
+        self.pkg.expr_fmt_calls[call_id.index()] = Some(FmtCallInfo { kind, arg_convs });
+        Some(if kind == FmtCallKind::Sprintf {
+            TyId::STRING
+        } else {
+            TyId::UNIT
+        })
     }
 }

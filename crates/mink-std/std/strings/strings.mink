@@ -1,0 +1,121 @@
+package strings
+
+fn HasPrefix(s string, prefix string) bool {
+    plen := len(prefix)
+    if plen > len(s) {
+        return false
+    }
+    return s[0:plen] == prefix
+}
+
+fn HasSuffix(s string, suffix string) bool {
+    slen := len(suffix)
+    if slen > len(s) {
+        return false
+    }
+    start := len(s) - slen
+    return s[start:] == suffix
+}
+
+fn Index(s string, substr string) int {
+    n := len(s)
+    m := len(substr)
+    if m == 0 {
+        return 0
+    }
+    if m > n {
+        return -1
+    }
+    limit := n - m
+    for i := 0; i <= limit; i += 1 {
+        if s[i:i + m] == substr {
+            return i
+        }
+    }
+    return -1
+}
+
+fn Contains(s string, substr string) bool {
+    return Index(s, substr) >= 0
+}
+
+fn Split(s string, sep string) []string {
+    out := []string{}
+    n := len(s)
+    m := len(sep)
+    if m == 0 {
+        for i := 0; i < n; i += 1 {
+            out = append(out, s[i:i + 1])
+        }
+        return out
+    }
+    start := 0
+    i := 0
+    for i <= n - m {
+        if s[i:i + m] == sep {
+            out = append(out, s[start:i])
+            i += m
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out = append(out, s[start:n])
+    return out
+}
+
+fn Join(parts []string, sep string) string {
+    if len(parts) == 0 {
+        return ""
+    }
+    out := parts[0]
+    for i := 1; i < len(parts); i += 1 {
+        out += sep
+        out += parts[i]
+    }
+    return out
+}
+
+fn isSpace(b byte) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn Trim(s string) string {
+    start := 0
+    end := len(s)
+    for start < end && isSpace(s[start]) {
+        start += 1
+    }
+    for end > start && isSpace(s[end - 1]) {
+        end -= 1
+    }
+    return s[start:end]
+}
+
+fn TrimSpace(s string) string {
+    return Trim(s)
+}
+
+fn Replace(s string, old string, replacement string) string {
+    if len(old) == 0 {
+        return s
+    }
+    parts := Split(s, old)
+    return Join(parts, replacement)
+}
+
+fn Repeat(s string, count int) string {
+    out := ""
+    for i := 0; i < count; i += 1 {
+        out += s
+    }
+    return out
+}
+
+fn ToUpper(s string) string {
+    return __mink_str_to_upper(s)
+}
+
+fn ToLower(s string) string {
+    return __mink_str_to_lower(s)
+}

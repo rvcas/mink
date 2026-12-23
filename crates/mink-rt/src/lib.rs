@@ -16,6 +16,7 @@ pub mod map;
 pub mod panic;
 pub mod sched;
 pub mod slice;
+pub mod std_rt;
 pub mod string;
 
 use std::io::Write;
@@ -47,6 +48,13 @@ pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, sched_stats};
 pub use slice::{
     MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_append,
     mink_rt_slice_bounds_check,
+};
+pub use std_rt::{
+    capture_stdout_during, clear_program_args, mink_rt_flush_stdio, mink_rt_fmt_float,
+    mink_rt_fmt_int, mink_rt_fmt_print, mink_rt_fmt_println, mink_rt_fmt_sprintf,
+    mink_rt_fmt_uint, mink_rt_init_args, mink_rt_os_args, mink_rt_os_exit, mink_rt_os_getenv,
+    mink_rt_os_read_file, mink_rt_os_remove, mink_rt_os_write_file, mink_rt_str_to_lower,
+    mink_rt_str_to_upper, mink_rt_time_after, mink_rt_time_now, set_program_args,
 };
 pub use string::{MinkString, mink_rt_str_concat, mink_rt_str_eq};
 
@@ -80,6 +88,8 @@ pub unsafe extern "C" fn mink_rt_panic(msg_ptr: *const u8, msg_len: usize) -> ! 
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("mink_rt_init", mink_rt_init as *const u8),
+        ("mink_rt_init_args", mink_rt_init_args as *const u8),
+        ("mink_rt_flush_stdio", mink_rt_flush_stdio as *const u8),
         ("mink_rt_panic", mink_rt_panic as *const u8),
         ("mink_rt_panic_enter", mink_rt_panic_enter as *const u8),
         ("mink_rt_panic_leave", mink_rt_panic_leave as *const u8),
@@ -107,6 +117,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_select", mink_rt_select as *const u8),
         ("mink_rt_str_eq", mink_rt_str_eq as *const u8),
         ("mink_rt_str_concat", mink_rt_str_concat as *const u8),
+        ("mink_rt_str_to_upper", mink_rt_str_to_upper as *const u8),
+        ("mink_rt_str_to_lower", mink_rt_str_to_lower as *const u8),
         ("mink_rt_slice_alloc", mink_rt_slice_alloc as *const u8),
         ("mink_rt_slice_append", mink_rt_slice_append as *const u8),
         ("mink_rt_bounds_check", mink_rt_bounds_check as *const u8),
@@ -119,5 +131,19 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_map_set", mink_rt_map_set as *const u8),
         ("mink_rt_map_get", mink_rt_map_get as *const u8),
         ("mink_rt_map_delete", mink_rt_map_delete as *const u8),
+        ("mink_rt_fmt_print", mink_rt_fmt_print as *const u8),
+        ("mink_rt_fmt_println", mink_rt_fmt_println as *const u8),
+        ("mink_rt_fmt_int", mink_rt_fmt_int as *const u8),
+        ("mink_rt_fmt_uint", mink_rt_fmt_uint as *const u8),
+        ("mink_rt_fmt_float", mink_rt_fmt_float as *const u8),
+        ("mink_rt_fmt_sprintf", mink_rt_fmt_sprintf as *const u8),
+        ("mink_rt_time_now", mink_rt_time_now as *const u8),
+        ("mink_rt_time_after", mink_rt_time_after as *const u8),
+        ("mink_rt_os_args", mink_rt_os_args as *const u8),
+        ("mink_rt_os_exit", mink_rt_os_exit as *const u8),
+        ("mink_rt_os_getenv", mink_rt_os_getenv as *const u8),
+        ("mink_rt_os_read_file", mink_rt_os_read_file as *const u8),
+        ("mink_rt_os_write_file", mink_rt_os_write_file as *const u8),
+        ("mink_rt_os_remove", mink_rt_os_remove as *const u8),
     ]
 }

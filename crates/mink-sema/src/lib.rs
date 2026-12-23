@@ -86,6 +86,43 @@ pub enum BuiltinCall {
     Recover,
     Cast(TyId),
     MacroIntrinsic(MacroIntrinsic),
+    StdIntrinsic(StdIntrinsic),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmtCallKind {
+    Print,
+    Println,
+    Sprintf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FmtArgConv {
+    String,
+    Bool,
+    SignedInt,
+    UnsignedInt,
+    Float,
+    StringerDirect {
+        func: FuncId,
+        type_args: Vec<TyId>,
+        receiver_mode: ReceiverMode,
+    },
+    StringerDynamic {
+        interface: InterfaceId,
+        receiver_mode: ReceiverMode,
+    },
+    StringerBound {
+        param_ty: TyId,
+        interface: InterfaceId,
+        receiver_mode: ReceiverMode,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FmtCallInfo {
+    pub kind: FmtCallKind,
+    pub arg_convs: Vec<FmtArgConv>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +271,7 @@ pub struct TypedPackage {
     pub expr_try: Vec<Option<TryInfo>>,
     pub expr_const_values: Vec<Option<ConstValue>>,
     pub expr_closures: Vec<Option<FuncId>>,
+    pub expr_fmt_calls: Vec<Option<FmtCallInfo>>,
     pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
     pub stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
@@ -342,6 +380,7 @@ pub fn check_package_with_mode(
         expr_try: vec![None; ast.exprs.len()],
         expr_const_values: vec![None; ast.exprs.len()],
         expr_closures: vec![None; ast.exprs.len()],
+        expr_fmt_calls: vec![None; ast.exprs.len()],
         pattern_resolutions: vec![None; ast.patterns.len()],
         stmt_locals: vec![None; ast.stmts.len()],
         stmt_for_range_locals: vec![None; ast.stmts.len()],
@@ -384,6 +423,7 @@ pub fn check_package_with_mode(
         expr_try: checker.expr_try,
         expr_const_values: checker.expr_const_values,
         expr_closures: checker.expr_closures,
+        expr_fmt_calls: checker.expr_fmt_calls,
         pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
         stmt_for_range_locals: checker.stmt_for_range_locals,
@@ -450,6 +490,7 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) expr_try: Vec<Option<TryInfo>>,
     pub(crate) expr_const_values: Vec<Option<ConstValue>>,
     pub(crate) expr_closures: Vec<Option<FuncId>>,
+    pub(crate) expr_fmt_calls: Vec<Option<FmtCallInfo>>,
     pub(crate) pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub(crate) stmt_locals: Vec<Option<LocalId>>,
     pub(crate) stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,

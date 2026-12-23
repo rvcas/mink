@@ -15,7 +15,8 @@ mink-sema.workspace = true
 mink-mono.workspace = true
 mink-mir.workspace = true
 mink-codegen.workspace = true
+mink-rt.workspace = true
+mink-std.workspace = true
 
 [dev-dependencies]
 mink-test-support.workspace = true
-mink-rt.workspace = true
