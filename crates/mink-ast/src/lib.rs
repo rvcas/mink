@@ -21,6 +21,9 @@ macro_rules! define_id {
 
 define_id!(DeclId);
 define_id!(ParamId);
+define_id!(TypeParamId);
+define_id!(AssocTypeDeclId);
+define_id!(AssocTypeBindId);
 define_id!(FieldId);
 define_id!(FieldInitId);
 define_id!(VariantId);
@@ -135,7 +138,7 @@ impl BinaryOp {
     }
 }
 
-/// Method receiver on an `impl` function (`self` or `*self`).
+/// Method receiver on an `impl` or `interface` function (`self` or `*self`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiverKind {
     None,
@@ -143,29 +146,70 @@ pub enum ReceiverKind {
     Ptr(Span),
 }
 
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct TypeParamNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub bounds: IdxRange<TypeId>,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct AssocTypeDeclNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct AssocTypeBindNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    pub ty: TypeId,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclKind {
     Func {
         name: Symbol,
         name_span: Span,
+        type_params: IdxRange<TypeParamId>,
         receiver: ReceiverKind,
         params: IdxRange<ParamId>,
         return_type: Option<TypeId>,
-        body: StmtId,
+        /// `None` for required methods inside a `type ... interface { ... }` block.
+        body: Option<StmtId>,
     },
     Struct {
         name: Symbol,
         name_span: Span,
+        type_params: IdxRange<TypeParamId>,
         fields: IdxRange<FieldId>,
     },
     Enum {
         name: Symbol,
         name_span: Span,
+        type_params: IdxRange<TypeParamId>,
         variants: IdxRange<VariantId>,
     },
+    Interface {
+        name: Symbol,
+        name_span: Span,
+        assoc_types: IdxRange<AssocTypeDeclId>,
+        methods: IdxRange<DeclId>,
+    },
     Impl {
-        target_name: Symbol,
-        target_span: Span,
+        type_params: IdxRange<TypeParamId>,
+        interface: Option<TypeId>,
+        target_type: TypeId,
+        assoc_bindings: IdxRange<AssocTypeBindId>,
         methods: IdxRange<DeclId>,
     },
     Error,
@@ -224,9 +268,7 @@ pub enum PatternKind {
     Wildcard,
     IntLit(i64),
     BoolLit(bool),
-    /// Bare identifier (either a variable binding or an unqualified unit variant such as `None`).
     Ident(Symbol),
-    /// Variant pattern such as `Some(x)`, `Shape.Circle(r)`, `Shape.Empty`, `Ok(v)`.
     Variant {
         enum_name: Option<Symbol>,
         variant_name: Symbol,
@@ -256,6 +298,12 @@ pub struct MatchArmNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
     Named(Symbol),
+    SelfType,
+    Assoc {
+        base: TypeId,
+        name: Symbol,
+        name_span: Span,
+    },
     Generic {
         name: Symbol,
         args: IdxRange<TypeId>,
@@ -322,10 +370,16 @@ pub enum ExprKind {
     BoolLit(bool),
     Ident(Symbol),
     SelfValue,
+    /// Explicit generic instantiation on an expression: `Id[int]` or `Either[int, bool]`.
+    GenericInst {
+        base: ExprId,
+        args: IdxRange<TypeId>,
+    },
     Tuple(IdxRange<ExprId>),
     StructLit {
         name: Symbol,
         name_span: Span,
+        type_args: IdxRange<TypeId>,
         fields: IdxRange<FieldInitId>,
     },
     Field {
@@ -378,6 +432,9 @@ pub struct Ast {
 
     pub decls: Soa<DeclNode>,
     pub params: Soa<ParamNode>,
+    pub type_params: Soa<TypeParamNode>,
+    pub assoc_type_decls: Soa<AssocTypeDeclNode>,
+    pub assoc_type_binds: Soa<AssocTypeBindNode>,
     pub fields: Soa<FieldNode>,
     pub field_inits: Soa<FieldInitNode>,
     pub variants: Soa<VariantNode>,
@@ -390,6 +447,9 @@ pub struct Ast {
     pub top_level: Vec<DeclId>,
     pub decl_lists: Vec<DeclId>,
     pub param_lists: Vec<ParamId>,
+    pub type_param_lists: Vec<TypeParamId>,
+    pub assoc_type_decl_lists: Vec<AssocTypeDeclId>,
+    pub assoc_type_bind_lists: Vec<AssocTypeBindId>,
     pub field_lists: Vec<FieldId>,
     pub field_init_lists: Vec<FieldInitId>,
     pub variant_lists: Vec<VariantId>,
@@ -425,6 +485,61 @@ impl Ast {
     ) -> ParamId {
         let id = ParamId(self.params.len() as u32);
         self.params.push(ParamNode {
+            name,
+            name_span,
+            ty,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_type_param(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        bounds: IdxRange<TypeId>,
+        span: Span,
+        context: SyntaxContext,
+    ) -> TypeParamId {
+        let id = TypeParamId(self.type_params.len() as u32);
+        self.type_params.push(TypeParamNode {
+            name,
+            name_span,
+            bounds,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_assoc_type_decl(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        span: Span,
+        context: SyntaxContext,
+    ) -> AssocTypeDeclId {
+        let id = AssocTypeDeclId(self.assoc_type_decls.len() as u32);
+        self.assoc_type_decls.push(AssocTypeDeclNode {
+            name,
+            name_span,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_assoc_type_bind(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        ty: TypeId,
+        span: Span,
+        context: SyntaxContext,
+    ) -> AssocTypeBindId {
+        let id = AssocTypeBindId(self.assoc_type_binds.len() as u32);
+        self.assoc_type_binds.push(AssocTypeBindNode {
             name,
             name_span,
             ty,
@@ -565,6 +680,30 @@ impl Ast {
         IdxRange::new(start, items.len() as u32)
     }
 
+    pub fn push_type_param_list(&mut self, items: &[TypeParamId]) -> IdxRange<TypeParamId> {
+        let start = self.type_param_lists.len() as u32;
+        self.type_param_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_assoc_type_decl_list(
+        &mut self,
+        items: &[AssocTypeDeclId],
+    ) -> IdxRange<AssocTypeDeclId> {
+        let start = self.assoc_type_decl_lists.len() as u32;
+        self.assoc_type_decl_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_assoc_type_bind_list(
+        &mut self,
+        items: &[AssocTypeBindId],
+    ) -> IdxRange<AssocTypeBindId> {
+        let start = self.assoc_type_bind_lists.len() as u32;
+        self.assoc_type_bind_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
     pub fn push_field_list(&mut self, items: &[FieldId]) -> IdxRange<FieldId> {
         let start = self.field_lists.len() as u32;
         self.field_lists.extend_from_slice(items);
@@ -674,6 +813,21 @@ impl Ast {
     }
 
     #[inline]
+    pub fn type_param_slice(&self, range: IdxRange<TypeParamId>) -> &[TypeParamId] {
+        &self.type_param_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn assoc_type_decl_slice(&self, range: IdxRange<AssocTypeDeclId>) -> &[AssocTypeDeclId] {
+        &self.assoc_type_decl_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn assoc_type_bind_slice(&self, range: IdxRange<AssocTypeBindId>) -> &[AssocTypeBindId] {
+        &self.assoc_type_bind_lists[range.as_range()]
+    }
+
+    #[inline]
     pub fn field_slice(&self, range: IdxRange<FieldId>) -> &[FieldId] {
         &self.field_lists[range.as_range()]
     }
@@ -730,18 +884,45 @@ impl Ast {
         out
     }
 
+    fn fmt_type_params_inline(&self, range: IdxRange<TypeParamId>, interner: &Interner) -> String {
+        if range.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = self
+            .type_param_slice(range)
+            .iter()
+            .map(|&tpid| {
+                let name = interner.resolve(self.type_params.name()[tpid.index()]);
+                let bounds = self.type_params.bounds()[tpid.index()];
+                if bounds.is_empty() {
+                    name.to_owned()
+                } else {
+                    let bs: Vec<String> = self
+                        .type_slice(bounds)
+                        .iter()
+                        .map(|&b| self.fmt_type_inline(b, interner))
+                        .collect();
+                    format!("{name} {}", bs.join(" + "))
+                }
+            })
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
+
     fn fmt_decl(&self, id: DeclId, interner: &Interner, indent: usize, out: &mut String) {
         let pad = "  ".repeat(indent);
         match self.decl_kind(id) {
             DeclKind::Func {
                 name,
+                type_params,
                 receiver,
                 params,
                 return_type,
                 body,
                 ..
             } => {
-                let _ = write!(out, "{pad}Func {}(", interner.resolve(name));
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = write!(out, "{pad}Func {}{tps}(", interner.resolve(name));
                 let mut wrote_any = false;
                 match receiver {
                     ReceiverKind::None => {}
@@ -768,10 +949,18 @@ impl Ast {
                     let _ = write!(out, " -> {}", self.fmt_type_inline(ret, interner));
                 }
                 let _ = writeln!(out);
-                self.fmt_stmt(body, interner, indent + 1, out);
+                if let Some(body_stmt) = body {
+                    self.fmt_stmt(body_stmt, interner, indent + 1, out);
+                }
             }
-            DeclKind::Struct { name, fields, .. } => {
-                let _ = writeln!(out, "{pad}Struct {}", interner.resolve(name));
+            DeclKind::Struct {
+                name,
+                type_params,
+                fields,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = writeln!(out, "{pad}Struct {}{tps}", interner.resolve(name));
                 let field_pad = "  ".repeat(indent + 1);
                 for &fid in self.field_slice(fields) {
                     let fname = interner.resolve(self.fields.name()[fid.index()]);
@@ -779,8 +968,14 @@ impl Ast {
                     let _ = writeln!(out, "{field_pad}{fname} {fty}");
                 }
             }
-            DeclKind::Enum { name, variants, .. } => {
-                let _ = writeln!(out, "{pad}Enum {}", interner.resolve(name));
+            DeclKind::Enum {
+                name,
+                type_params,
+                variants,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = writeln!(out, "{pad}Enum {}{tps}", interner.resolve(name));
                 let var_pad = "  ".repeat(indent + 1);
                 for &vid in self.variant_slice(variants) {
                     let vname = interner.resolve(self.variants.name()[vid.index()]);
@@ -797,12 +992,43 @@ impl Ast {
                     }
                 }
             }
-            DeclKind::Impl {
-                target_name,
+            DeclKind::Interface {
+                name,
+                assoc_types,
                 methods,
                 ..
             } => {
-                let _ = writeln!(out, "{pad}Impl {}", interner.resolve(target_name));
+                let _ = writeln!(out, "{pad}Interface {}", interner.resolve(name));
+                let member_pad = "  ".repeat(indent + 1);
+                for &aid in self.assoc_type_decl_slice(assoc_types) {
+                    let aname = interner.resolve(self.assoc_type_decls.name()[aid.index()]);
+                    let _ = writeln!(out, "{member_pad}AssocType {aname}");
+                }
+                for &mid in self.decl_slice(methods) {
+                    self.fmt_decl(mid, interner, indent + 1, out);
+                }
+            }
+            DeclKind::Impl {
+                type_params,
+                interface,
+                target_type,
+                assoc_bindings,
+                methods,
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let target = self.fmt_type_inline(target_type, interner);
+                if let Some(iface) = interface {
+                    let iface_s = self.fmt_type_inline(iface, interner);
+                    let _ = writeln!(out, "{pad}Impl{tps} {iface_s} for {target}");
+                } else {
+                    let _ = writeln!(out, "{pad}Impl{tps} {target}");
+                }
+                let member_pad = "  ".repeat(indent + 1);
+                for &bid in self.assoc_type_bind_slice(assoc_bindings) {
+                    let bname = interner.resolve(self.assoc_type_binds.name()[bid.index()]);
+                    let bty = self.fmt_type_inline(self.assoc_type_binds.ty()[bid.index()], interner);
+                    let _ = writeln!(out, "{member_pad}AssocType {bname} = {bty}");
+                }
                 for &mid in self.decl_slice(methods) {
                     self.fmt_decl(mid, interner, indent + 1, out);
                 }
@@ -816,6 +1042,14 @@ impl Ast {
     fn fmt_type_inline(&self, id: TypeId, interner: &Interner) -> String {
         match self.type_kind(id) {
             TypeKind::Named(sym) => interner.resolve(sym).to_owned(),
+            TypeKind::SelfType => "Self".to_owned(),
+            TypeKind::Assoc { base, name, .. } => {
+                format!(
+                    "{}.{}",
+                    self.fmt_type_inline(base, interner),
+                    interner.resolve(name)
+                )
+            }
             TypeKind::Generic { name, args } => {
                 let parts: Vec<String> = self
                     .type_slice(args)
@@ -967,14 +1201,42 @@ impl Ast {
             ExprKind::SelfValue => {
                 let _ = writeln!(out, "{pad}Self");
             }
+            ExprKind::GenericInst { base, args } => {
+                let parts: Vec<String> = self
+                    .type_slice(args)
+                    .iter()
+                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .collect();
+                let _ = writeln!(out, "{pad}GenericInst[{}]", parts.join(", "));
+                self.fmt_expr(base, interner, indent + 1, out);
+            }
             ExprKind::Tuple(elems) => {
                 let _ = writeln!(out, "{pad}Tuple");
                 for &elem in self.expr_slice(elems) {
                     self.fmt_expr(elem, interner, indent + 1, out);
                 }
             }
-            ExprKind::StructLit { name, fields, .. } => {
-                let _ = writeln!(out, "{pad}StructLit {}", interner.resolve(name));
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+                ..
+            } => {
+                if type_args.is_empty() {
+                    let _ = writeln!(out, "{pad}StructLit {}", interner.resolve(name));
+                } else {
+                    let parts: Vec<String> = self
+                        .type_slice(type_args)
+                        .iter()
+                        .map(|&t| self.fmt_type_inline(t, interner))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "{pad}StructLit {}[{}]",
+                        interner.resolve(name),
+                        parts.join(", ")
+                    );
+                }
                 let field_pad = "  ".repeat(indent + 1);
                 for &fid in self.field_init_slice(fields) {
                     let fname = interner.resolve(self.field_inits.name()[fid.index()]);

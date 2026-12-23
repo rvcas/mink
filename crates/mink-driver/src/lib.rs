@@ -54,7 +54,7 @@ impl CompileOutput {
     }
 
     pub fn emit_clif_text(&mut self) -> Option<String> {
-        let mir = self.mir.as_ref()?;
+        let mir = self.mir.as_mut()?;
         mink_codegen::emit_clif_text(mir, &mut self.diagnostics)
     }
 
@@ -67,7 +67,7 @@ impl CompileOutput {
         status: &mut dyn StatusObserver,
     ) -> Option<Vec<u8>> {
         let pkg = self.package_name().to_owned();
-        let mir = self.mir.as_ref()?;
+        let mir = self.mir.as_mut()?;
         status.on_status(StatusKind::Active, "Codegen", &pkg, Some("(cranelift)"));
         let bytes = mink_codegen::compile_to_object(mir, &mut self.diagnostics)?;
         let size_detail = format!("{} bytes (.o)", bytes.len());
@@ -76,7 +76,7 @@ impl CompileOutput {
     }
 
     pub fn compile_jit(&mut self) -> Option<JitProgram> {
-        let mir = self.mir.as_ref()?;
+        let mir = self.mir.as_mut()?;
         JitProgram::compile(mir, &mut self.diagnostics)
     }
 }
@@ -99,7 +99,7 @@ pub fn parse_source(filename: &str, source: &str) -> CompileOutput {
     }
 }
 
-/// Runs the full frontend + middle-end pipeline: lex -> parse -> sema -> MIR.
+/// Runs the full frontend + middle-end pipeline: lex -> parse -> sema -> mono -> MIR.
 pub fn check_source(filename: &str, source: &str) -> CompileOutput {
     check_source_with_status(filename, source, &mut NullObserver)
 }
@@ -130,19 +130,20 @@ pub fn check_source_with_status(
     }
 
     status.on_status(StatusKind::Active, "Checking", &pkg, None);
-    let typed = mink_sema::check_package(&out.ast, &out.interner, &mut out.diagnostics);
+    let mut typed = mink_sema::check_package(&out.ast, &mut out.interner, &mut out.diagnostics);
     if out.diagnostics.has_errors() {
         out.typed = Some(typed);
         status.on_failed(&pkg, started.elapsed(), out.error_count());
         return out;
     }
 
-    let fn_count = typed.functions.len();
+    let plan = mink_mono::monomorphize(&out.ast, &mut typed, &out.interner);
+    let fn_count = plan.functions.len();
     let fn_noun = if fn_count == 1 { "fn" } else { "fns" };
     let fn_detail = format!("({fn_count} {fn_noun})");
     status.on_status(StatusKind::Active, "Lowering", &pkg, Some(&fn_detail));
 
-    let mir = mink_mir::lower_package(&out.ast, &typed, &out.interner);
+    let mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
     let bb_count: usize = mir.functions.iter().map(|f| f.blocks.len()).sum();
     let mir_stats = format!("{bb_count} basic blocks");
     status.on_status(StatusKind::Detail, "MIR", &pkg, Some(&mir_stats));

@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
-use mink_sema::{
-    EnumDef, EnumLayout, FuncId, LocalId, ReceiverMode, Resolution, ResolvedPattern, Storage,
-    StructDef, TyId, TypeArena, TypeLayout, TypedPackage, enum_layout_of, layout_of,
-};
+use mink_mono::{MonoFuncId, MonoPlan, VtableId};
+use mink_sema::{MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage};
 use mink_span::Interner;
+use mink_types::{
+    EnumDef, EnumLayout, InterfaceDef, InterfaceId, LocalId, Storage, StructDef, TyId, TyKind,
+    TypeArena, TypeLayout, enum_layout_of, layout_of, subst::substitute_ty,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockId(pub u32);
@@ -19,59 +21,87 @@ impl BlockId {
 }
 
 #[derive(Debug, Clone)]
+pub struct MirVtable {
+    pub id: VtableId,
+    pub name: String,
+    pub interface: InterfaceId,
+    pub concrete_ty: TyId,
+    pub methods: Vec<MonoFuncId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MirPackage {
     pub types: TypeArena,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub interfaces: Vec<InterfaceDef>,
+    pub vtables: Vec<MirVtable>,
     pub functions: Vec<MirFunction>,
 }
 
 impl MirPackage {
-    pub fn layout_of(&self, ty: TyId) -> TypeLayout {
-        layout_of(ty, &self.types, &self.structs, &self.enums)
+    pub fn layout_of(&mut self, ty: TyId) -> TypeLayout {
+        layout_of(ty, &mut self.types, &self.structs, &self.enums)
     }
 
-    pub fn enum_layout_of(&self, ty: TyId) -> EnumLayout {
-        enum_layout_of(ty, &self.types, &self.structs, &self.enums)
+    pub fn enum_layout_of(&mut self, ty: TyId) -> EnumLayout {
+        enum_layout_of(ty, &mut self.types, &self.structs, &self.enums)
     }
 
     pub fn format_ty(&self, ty: TyId) -> String {
         match self.types.kind(ty) {
-            mink_sema::TyKind::Unit => "()".to_owned(),
-            mink_sema::TyKind::Bool => "bool".to_owned(),
-            mink_sema::TyKind::Int => "int".to_owned(),
-            mink_sema::TyKind::Uint => "uint".to_owned(),
-            mink_sema::TyKind::I8 => "i8".to_owned(),
-            mink_sema::TyKind::I16 => "i16".to_owned(),
-            mink_sema::TyKind::I32 => "i32".to_owned(),
-            mink_sema::TyKind::I64 => "i64".to_owned(),
-            mink_sema::TyKind::U8 => "u8".to_owned(),
-            mink_sema::TyKind::U16 => "u16".to_owned(),
-            mink_sema::TyKind::U32 => "u32".to_owned(),
-            mink_sema::TyKind::U64 => "u64".to_owned(),
-            mink_sema::TyKind::F32 => "f32".to_owned(),
-            mink_sema::TyKind::F64 => "f64".to_owned(),
-            mink_sema::TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
-            mink_sema::TyKind::Struct(sid) => format!("struct#{}", sid.0),
-            mink_sema::TyKind::Enum(eid) => format!("enum#{}", eid.0),
-            mink_sema::TyKind::Option(inner) => format!("Option[{}]", self.format_ty(*inner)),
-            mink_sema::TyKind::Result(ok, err) => {
+            TyKind::Unit => "()".to_owned(),
+            TyKind::Bool => "bool".to_owned(),
+            TyKind::Int => "int".to_owned(),
+            TyKind::Uint => "uint".to_owned(),
+            TyKind::I8 => "i8".to_owned(),
+            TyKind::I16 => "i16".to_owned(),
+            TyKind::I32 => "i32".to_owned(),
+            TyKind::I64 => "i64".to_owned(),
+            TyKind::U8 => "u8".to_owned(),
+            TyKind::U16 => "u16".to_owned(),
+            TyKind::U32 => "u32".to_owned(),
+            TyKind::U64 => "u64".to_owned(),
+            TyKind::F32 => "f32".to_owned(),
+            TyKind::F64 => "f64".to_owned(),
+            TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
+            TyKind::Struct(sid, args) => {
+                if args.is_empty() {
+                    format!("struct#{}", sid.0)
+                } else {
+                    let parts: Vec<String> = args.iter().map(|&a| self.format_ty(a)).collect();
+                    format!("struct#{}[{}]", sid.0, parts.join(", "))
+                }
+            }
+            TyKind::Enum(eid, args) => {
+                if args.is_empty() {
+                    format!("enum#{}", eid.0)
+                } else {
+                    let parts: Vec<String> = args.iter().map(|&a| self.format_ty(a)).collect();
+                    format!("enum#{}[{}]", eid.0, parts.join(", "))
+                }
+            }
+            TyKind::Interface(iid) => format!("interface#{}", iid.0),
+            TyKind::Option(inner) => format!("Option[{}]", self.format_ty(*inner)),
+            TyKind::Result(ok, err) => {
                 format!("Result[{}, {}]", self.format_ty(*ok), self.format_ty(*err))
             }
-            mink_sema::TyKind::Tuple(elems) => {
+            TyKind::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|&e| self.format_ty(e)).collect();
                 format!("({})", parts.join(", "))
             }
-            mink_sema::TyKind::IntVar(_) => "{integer}".to_owned(),
-            mink_sema::TyKind::TypeVar(_) => "_".to_owned(),
-            mink_sema::TyKind::Error => "<error>".to_owned(),
+            TyKind::Param(idx, _) => format!("P{idx}"),
+            TyKind::Assoc { base, .. } => format!("{}.Assoc", self.format_ty(*base)),
+            TyKind::IntVar(_) => "{integer}".to_owned(),
+            TyKind::TypeVar(_) => "_".to_owned(),
+            TyKind::Error => "<error>".to_owned(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct MirFunction {
-    pub id: FuncId,
+    pub id: MonoFuncId,
     pub name: String,
     pub params: Vec<LocalId>,
     pub locals: Vec<MirLocal>,
@@ -140,6 +170,14 @@ pub enum Rvalue {
         fields: Vec<Operand>,
     },
     EnumTag(Operand),
+    /// Packs a concrete value (heap-boxed when `!via_ptr`) or pointer (`via_ptr`) together
+    /// with its static vtable pointer into a 16-byte interface fat pointer.
+    MakeInterface {
+        vtable: VtableId,
+        value: Operand,
+        value_ty: TyId,
+        via_ptr: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -158,7 +196,16 @@ pub enum Terminator {
         else_bb: BlockId,
     },
     Call {
-        callee: FuncId,
+        callee: MonoFuncId,
+        args: Vec<Operand>,
+        dst: Option<LocalId>,
+        next: BlockId,
+    },
+    /// Dynamic fat-pointer interface method call through the receiver's vtable.
+    VtableCall {
+        receiver: Operand,
+        interface: InterfaceId,
+        method_idx: u32,
         args: Vec<Operand>,
         dst: Option<LocalId>,
         next: BlockId,
@@ -167,17 +214,48 @@ pub enum Terminator {
     Unreachable,
 }
 
+enum DeferTarget {
+    Direct(MonoFuncId),
+    Dynamic {
+        interface: InterfaceId,
+        method_idx: u32,
+    },
+}
+
 struct DeferSlot {
     active_flag: LocalId,
-    callee: FuncId,
+    target: DeferTarget,
     arg_locals: Vec<LocalId>,
 }
 
-/// Lowers a typechecked Mink package into a typed CFG mid-level IR.
-pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> MirPackage {
-    let mut functions = Vec::with_capacity(typed.functions.len());
-    for sig in &typed.functions {
+/// Lowers a monomorphized Mink package into a fully concrete, typed CFG mid-level IR.
+pub fn lower_package(
+    ast: &Ast,
+    typed: &TypedPackage,
+    plan: &MonoPlan,
+    interner: &Interner,
+) -> MirPackage {
+    let mut types = typed.types.clone();
+
+    let vtables: Vec<MirVtable> = plan
+        .vtables
+        .iter()
+        .map(|v| MirVtable {
+            id: v.id,
+            name: v.name.clone(),
+            interface: v.interface,
+            concrete_ty: v.concrete_ty,
+            methods: v.methods.clone(),
+        })
+        .collect();
+
+    let mut functions = Vec::with_capacity(plan.functions.len());
+    for mono in &plan.functions {
+        let sig = &typed.functions[mono.orig_func.index()];
         let has_recv = !matches!(sig.receiver, ReceiverKind::None);
+        let concrete_return_ty =
+            substitute_ty(&mut types, sig.return_ty, &mono.type_args, &typed.impls);
+
         let mut locals: Vec<MirLocal> = typed.func_locals[sig.id.index()]
             .iter()
             .enumerate()
@@ -187,25 +265,40 @@ pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> Mi
                 } else {
                     interner.resolve(l.name).to_owned()
                 };
+                let concrete_ty = substitute_ty(&mut types, l.ty, &mono.type_args, &typed.impls);
+                let storage = match l.storage {
+                    Storage::Heap => Storage::Heap,
+                    Storage::Stack => Storage::Stack,
+                    Storage::Register => {
+                        if types.is_aggregate(concrete_ty) {
+                            Storage::Stack
+                        } else {
+                            Storage::Register
+                        }
+                    }
+                };
                 MirLocal {
                     id: l.id,
                     name,
-                    ty: l.ty,
-                    storage: l.storage,
+                    ty: concrete_ty,
+                    storage,
                 }
             })
             .collect();
         let param_count = sig.total_param_count();
         let params: Vec<LocalId> = (0..param_count).map(|i| LocalId(i as u32)).collect();
 
-        // Pre-collect any `defer` statements so their active flags live in entry bb0.
         let mut defer_stmts = Vec::new();
         collect_defer_stmts(ast, sig.body, &mut defer_stmts);
 
         let mut builder = FnBuilder {
             ast,
             typed,
-            return_ty: sig.return_ty,
+            plan,
+            mono_id: mono.id,
+            type_args: &mono.type_args,
+            types: &mut types,
+            return_ty: concrete_return_ty,
             locals: &mut locals,
             blocks: Vec::new(),
             current: BlockId(0),
@@ -222,7 +315,7 @@ pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> Mi
         builder.lower_stmt(sig.body);
 
         if !builder.is_terminated(builder.current) {
-            if sig.return_ty == TyId::UNIT {
+            if concrete_return_ty == TyId::UNIT {
                 builder.emit_return(None);
             } else {
                 builder.terminate(Terminator::Unreachable);
@@ -231,19 +324,21 @@ pub fn lower_package(ast: &Ast, typed: &TypedPackage, interner: &Interner) -> Mi
 
         let blocks = builder.blocks;
         functions.push(MirFunction {
-            id: sig.id,
-            name: sig.link_name.clone(),
+            id: mono.id,
+            name: mono.link_name.clone(),
             params,
             locals,
-            return_ty: sig.return_ty,
+            return_ty: concrete_return_ty,
             blocks,
         });
     }
 
     MirPackage {
-        types: typed.types.clone(),
+        types,
         structs: typed.structs.clone(),
         enums: typed.enums.clone(),
+        interfaces: typed.interfaces.clone(),
+        vtables,
         functions,
     }
 }
@@ -287,6 +382,10 @@ struct LoopTargets {
 struct FnBuilder<'a> {
     ast: &'a Ast,
     typed: &'a TypedPackage,
+    plan: &'a MonoPlan,
+    mono_id: MonoFuncId,
+    type_args: &'a [TyId],
+    types: &'a mut TypeArena,
     return_ty: TyId,
     locals: &'a mut Vec<MirLocal>,
     blocks: Vec<BasicBlock>,
@@ -297,6 +396,18 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
+    fn sub_ty(&mut self, ty: TyId) -> TyId {
+        if self.type_args.is_empty() {
+            ty
+        } else {
+            substitute_ty(self.types, ty, self.type_args, &self.typed.impls)
+        }
+    }
+
+    fn expr_ty(&mut self, id: ExprId) -> TyId {
+        self.sub_ty(self.typed.expr_types[id.index()])
+    }
+
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(BasicBlock {
@@ -307,7 +418,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn new_temp(&mut self, ty: TyId) -> LocalId {
-        let storage = if self.typed.types.is_aggregate(ty) {
+        let storage = if self.types.is_aggregate(ty) {
             Storage::Stack
         } else {
             Storage::Register
@@ -326,15 +437,66 @@ impl<'a> FnBuilder<'a> {
         let StmtKind::Defer { expr } = self.ast.stmt_kind(stmt_id) else {
             return;
         };
-        let callee = match self.ast.expr_kind(expr) {
-            ExprKind::Call { .. } => match self.typed.expr_resolutions[expr.index()] {
-                Some(Resolution::Func(fid)) => fid,
-                _ => return,
-            },
-            ExprKind::MethodCall { .. } => match self.typed.expr_method_calls[expr.index()] {
-                Some(mc) => mc.func_id,
-                None => return,
-            },
+
+        let (target, param_tys): (DeferTarget, Vec<TyId>) = match self.ast.expr_kind(expr) {
+            ExprKind::Call { .. } => {
+                let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, expr)) else {
+                    return;
+                };
+                let mono = &self.plan.functions[callee_mono.index()];
+                let sig = &self.typed.functions[mono.orig_func.index()];
+                let param_count = sig.total_param_count();
+                let tys = self.typed.func_locals[sig.id.index()]
+                    .iter()
+                    .take(param_count)
+                    .map(|p| substitute_ty(self.types, p.ty, &mono.type_args, &self.typed.impls))
+                    .collect();
+                (DeferTarget::Direct(callee_mono), tys)
+            }
+            ExprKind::MethodCall { .. } => {
+                let Some(mc) = self.typed.expr_method_calls[expr.index()] else {
+                    return;
+                };
+                match mc.dispatch {
+                    MethodDispatch::Direct(_) | MethodDispatch::InterfaceBound { .. } => {
+                        let Some(&callee_mono) = self.plan.call_targets.get(&(self.mono_id, expr))
+                        else {
+                            return;
+                        };
+                        let mono = &self.plan.functions[callee_mono.index()];
+                        let sig = &self.typed.functions[mono.orig_func.index()];
+                        let param_count = sig.total_param_count();
+                        let tys = self.typed.func_locals[sig.id.index()]
+                            .iter()
+                            .take(param_count)
+                            .map(|p| {
+                                substitute_ty(self.types, p.ty, &mono.type_args, &self.typed.impls)
+                            })
+                            .collect();
+                        (DeferTarget::Direct(callee_mono), tys)
+                    }
+                    MethodDispatch::Dynamic {
+                        interface,
+                        method_idx,
+                    } => {
+                        let iface_ty = self.types.interface_ty(interface);
+                        let im = &self.typed.interfaces[interface.index()].methods
+                            [method_idx as usize];
+                        let mut tys = Vec::with_capacity(1 + im.params.len());
+                        tys.push(iface_ty);
+                        for &(_, pty, _) in &im.params {
+                            tys.push(pty);
+                        }
+                        (
+                            DeferTarget::Dynamic {
+                                interface,
+                                method_idx,
+                            },
+                            tys,
+                        )
+                    }
+                }
+            }
             _ => return,
         };
 
@@ -344,17 +506,15 @@ impl<'a> FnBuilder<'a> {
             rvalue: Rvalue::Use(Operand::ConstBool(false)),
         });
 
-        let callee_locals = &self.typed.func_locals[callee.index()];
-        let param_count = self.typed.functions[callee.index()].total_param_count();
-        let mut arg_locals = Vec::with_capacity(param_count);
-        for p in callee_locals.iter().take(param_count) {
-            arg_locals.push(self.new_temp(p.ty));
+        let mut arg_locals = Vec::with_capacity(param_tys.len());
+        for pty in param_tys {
+            arg_locals.push(self.new_temp(pty));
         }
 
         let slot_idx = self.defers.len();
         self.defers.push(DeferSlot {
             active_flag,
-            callee,
+            target,
             arg_locals,
         });
         self.defer_stmt_to_slot.insert(stmt_id, slot_idx);
@@ -376,14 +536,12 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Emits active `defer` calls in LIFO order before returning `val`.
     fn emit_return(&mut self, val: Option<Operand>) {
         if self.defers.is_empty() {
             self.terminate(Terminator::Return(val));
             return;
         }
 
-        // Evaluate and stash the return value BEFORE running deferred calls.
         let saved_ret = val.map(|op| {
             let tmp = self.new_temp(self.return_ty);
             self.push_stmt(MirStmt::Assign {
@@ -395,7 +553,6 @@ impl<'a> FnBuilder<'a> {
 
         for idx in (0..self.defers.len()).rev() {
             let flag = self.defers[idx].active_flag;
-            let callee = self.defers[idx].callee;
             let args: Vec<Operand> = self.defers[idx]
                 .arg_locals
                 .iter()
@@ -412,12 +569,32 @@ impl<'a> FnBuilder<'a> {
             });
 
             self.current = run_bb;
-            self.terminate(Terminator::Call {
-                callee,
-                args,
-                dst: None,
-                next: next_bb,
-            });
+            match self.defers[idx].target {
+                DeferTarget::Direct(callee) => {
+                    self.terminate(Terminator::Call {
+                        callee,
+                        args,
+                        dst: None,
+                        next: next_bb,
+                    });
+                }
+                DeferTarget::Dynamic {
+                    interface,
+                    method_idx,
+                } => {
+                    let mut it = args.into_iter();
+                    let receiver = it.next().expect("dynamic defer missing receiver");
+                    let rest: Vec<Operand> = it.collect();
+                    self.terminate(Terminator::VtableCall {
+                        receiver,
+                        interface,
+                        method_idx,
+                        args: rest,
+                        dst: None,
+                        next: next_bb,
+                    });
+                }
+            }
 
             self.current = next_bb;
         }
@@ -443,7 +620,7 @@ impl<'a> FnBuilder<'a> {
                     if self.locals[dst.index()].storage == Storage::Heap {
                         let ty = self.locals[dst.index()].ty;
                         let layout =
-                            layout_of(ty, &self.typed.types, &self.typed.structs, &self.typed.enums);
+                            layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
                         self.push_stmt(MirStmt::HeapAlloc { dst, layout });
                     }
                     self.lower_expr_into(init, Place::local(dst));
@@ -460,7 +637,6 @@ impl<'a> FnBuilder<'a> {
                 let Some(&slot_idx) = self.defer_stmt_to_slot.get(&id) else {
                     return;
                 };
-                // Evaluate call arguments right now and save into the defer slot locals.
                 let arg_ops = self.lower_call_args_for_defer(expr);
                 let arg_locals = self.defers[slot_idx].arg_locals.clone();
                 let flag = self.defers[slot_idx].active_flag;
@@ -508,7 +684,7 @@ impl<'a> FnBuilder<'a> {
                 self.current = merge_bb;
             }
             StmtKind::Match { scrutinee, arms } => {
-                let scrutinee_ty = self.typed.expr_types[scrutinee.index()];
+                let scrutinee_ty = self.expr_ty(scrutinee);
                 let scrutinee_local = self.new_temp(scrutinee_ty);
                 self.lower_expr_into(scrutinee, Place::local(scrutinee_local));
                 let scrutinee_place = Place::local(scrutinee_local);
@@ -535,7 +711,6 @@ impl<'a> FnBuilder<'a> {
                     self.current = next_bb;
                 }
 
-                // Exhaustive match cannot fall off the end; mark fallthrough unreachable.
                 if !self.is_terminated(self.current) {
                     self.terminate(Terminator::Unreachable);
                 }
@@ -618,7 +793,7 @@ impl<'a> FnBuilder<'a> {
             ResolvedPattern::Binding(lid) => {
                 if self.locals[lid.index()].storage == Storage::Heap {
                     let layout =
-                        layout_of(ty, &self.typed.types, &self.typed.structs, &self.typed.enums);
+                        layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
                     self.push_stmt(MirStmt::HeapAlloc { dst: lid, layout });
                 }
                 self.push_stmt(MirStmt::Assign {
@@ -695,7 +870,6 @@ impl<'a> FnBuilder<'a> {
                 });
 
                 let field_tys = self
-                    .typed
                     .types
                     .variant_payloads(ty, &self.typed.enums)
                     .and_then(|mut v| {
@@ -740,7 +914,22 @@ impl<'a> FnBuilder<'a> {
             ExprKind::MethodCall { receiver, args, .. } => {
                 let mut arg_ops = Vec::new();
                 if let Some(info) = self.typed.expr_method_calls[expr.index()] {
-                    self.push_method_receiver(receiver, info.func_id, info.receiver_mode, &mut arg_ops);
+                    match info.dispatch {
+                        MethodDispatch::Direct(_) | MethodDispatch::InterfaceBound { .. } => {
+                            let callee = self.plan.call_targets[&(self.mono_id, expr)];
+                            self.push_method_receiver(
+                                receiver,
+                                callee,
+                                info.receiver_mode,
+                                &mut arg_ops,
+                            );
+                        }
+                        MethodDispatch::Dynamic { .. } => {
+                            let recv_op =
+                                self.lower_dynamic_receiver(receiver, info.receiver_mode);
+                            arg_ops.push(recv_op);
+                        }
+                    }
                 }
                 for &a in self.ast.expr_slice(args) {
                     arg_ops.push(self.lower_expr(a));
@@ -752,6 +941,23 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn lower_expr_into(&mut self, expr: ExprId, dst: Place) {
+        if let Some(&vtable) = self.plan.coercion_vtables.get(&(self.mono_id, expr))
+            && let Some(coercion) = self.typed.expr_interface_coercions[expr.index()]
+        {
+            let raw = self.lower_expr_raw(expr);
+            let value_ty = self.sub_ty(coercion.concrete_ty);
+            self.push_stmt(MirStmt::Assign {
+                dst,
+                rvalue: Rvalue::MakeInterface {
+                    vtable,
+                    value: raw,
+                    value_ty,
+                    via_ptr: coercion.via_ptr,
+                },
+            });
+            return;
+        }
+
         if let Some(enum_init) = self.typed.expr_enum_inits[expr.index()] {
             let fields = self.lower_enum_init_fields(expr);
             self.push_stmt(MirStmt::Assign {
@@ -784,7 +990,7 @@ impl<'a> FnBuilder<'a> {
                 });
             }
             _ => {
-                let val = self.lower_expr(expr);
+                let val = self.lower_expr_raw(expr);
                 self.push_stmt(MirStmt::Assign {
                     dst,
                     rvalue: Rvalue::Use(val),
@@ -862,7 +1068,7 @@ impl<'a> FnBuilder<'a> {
                 place
             }
             _ => {
-                let ty = self.typed.expr_types[id.index()];
+                let ty = self.expr_ty(id);
                 let op = self.lower_expr(id);
                 let tmp = self.new_temp(ty);
                 self.push_stmt(MirStmt::Assign {
@@ -884,7 +1090,7 @@ impl<'a> FnBuilder<'a> {
                 op: UnaryOp::Deref, ..
             } => self.lower_place(id),
             _ => {
-                let ty = self.typed.expr_types[id.index()];
+                let ty = self.expr_ty(id);
                 let op = self.lower_expr(id);
                 let tmp = self.new_temp(ty);
                 self.push_stmt(MirStmt::Assign {
@@ -899,7 +1105,7 @@ impl<'a> FnBuilder<'a> {
     fn push_method_receiver(
         &mut self,
         receiver: ExprId,
-        callee: FuncId,
+        callee: MonoFuncId,
         mode: ReceiverMode,
         arg_ops: &mut Vec<Operand>,
     ) {
@@ -915,7 +1121,10 @@ impl<'a> FnBuilder<'a> {
             }
             ReceiverMode::AutoAddrOf => {
                 let place = self.lower_place(receiver);
-                let recv_ty = self.typed.func_locals[callee.index()][0].ty;
+                let mono = &self.plan.functions[callee.index()];
+                let raw_recv_ty = self.typed.func_locals[mono.orig_func.index()][0].ty;
+                let recv_ty =
+                    substitute_ty(self.types, raw_recv_ty, &mono.type_args, &self.typed.impls);
                 let tmp = self.new_temp(recv_ty);
                 self.push_stmt(MirStmt::Assign {
                     dst: Place::local(tmp),
@@ -926,8 +1135,41 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn lower_dynamic_receiver(&mut self, receiver: ExprId, mode: ReceiverMode) -> Operand {
+        match mode {
+            ReceiverMode::AutoDeref => {
+                let mut place = self.lower_place_or_temp(receiver);
+                place.projections.push(Projection::Deref);
+                Operand::Place(place)
+            }
+            _ => self.lower_expr(receiver),
+        }
+    }
+
     fn lower_expr(&mut self, id: ExprId) -> Operand {
-        let ty = self.typed.expr_types[id.index()];
+        let raw = self.lower_expr_raw(id);
+        if let Some(&vtable) = self.plan.coercion_vtables.get(&(self.mono_id, id))
+            && let Some(coercion) = self.typed.expr_interface_coercions[id.index()]
+        {
+            let iface_ty = self.types.interface_ty(coercion.interface);
+            let value_ty = self.sub_ty(coercion.concrete_ty);
+            let dst = self.new_temp(iface_ty);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(dst),
+                rvalue: Rvalue::MakeInterface {
+                    vtable,
+                    value: raw,
+                    value_ty,
+                    via_ptr: coercion.via_ptr,
+                },
+            });
+            return Operand::Place(Place::local(dst));
+        }
+        raw
+    }
+
+    fn lower_expr_raw(&mut self, id: ExprId) -> Operand {
+        let ty = self.expr_ty(id);
 
         if let Some(enum_init) = self.typed.expr_enum_inits[id.index()] {
             let fields = self.lower_enum_init_fields(id);
@@ -951,6 +1193,7 @@ impl<'a> FnBuilder<'a> {
                     _ => Operand::ConstInt(0, TyId::INT),
                 }
             }
+            ExprKind::GenericInst { base, .. } => self.lower_expr_raw(base),
             ExprKind::Tuple(elems) => {
                 let ops: Vec<Operand> = self
                     .ast
@@ -1012,7 +1255,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Try(inner) => {
                 let info = self.typed.expr_try[id.index()].expect("try info missing");
-                let inner_ty = self.typed.expr_types[inner.index()];
+                let inner_ty = self.expr_ty(inner);
                 let tmp = self.new_temp(inner_ty);
                 self.lower_expr_into(inner, Place::local(tmp));
                 let tmp_place = Place::local(tmp);
@@ -1023,7 +1266,8 @@ impl<'a> FnBuilder<'a> {
                     rvalue: Rvalue::EnumTag(Operand::Place(tmp_place.clone())),
                 });
 
-                let (ok_variant, err_variant) = if info.is_option { (1u32, 0u32) } else { (0u32, 1u32) };
+                let (ok_variant, err_variant) =
+                    if info.is_option { (1u32, 0u32) } else { (0u32, 1u32) };
                 let is_ok = self.new_temp(TyId::BOOL);
                 self.push_stmt(MirStmt::Assign {
                     dst: Place::local(is_ok),
@@ -1043,7 +1287,6 @@ impl<'a> FnBuilder<'a> {
                     else_bb: err_bb,
                 });
 
-                // Early return path: construct None / Err(e) of enclosing return type and run defers!
                 self.current = err_bb;
                 let err_ret = self.new_temp(self.return_ty);
                 let err_fields = if info.is_option {
@@ -1065,7 +1308,6 @@ impl<'a> FnBuilder<'a> {
                 });
                 self.emit_return(Some(Operand::Place(Place::local(err_ret))));
 
-                // Happy path: extract unwrapped payload from ok_variant.
                 self.current = ok_bb;
                 let mut ok_place = tmp_place;
                 ok_place.projections.push(Projection::VariantField {
@@ -1159,9 +1401,8 @@ impl<'a> FnBuilder<'a> {
                 Operand::Place(Place::local(dst))
             }
             ExprKind::Call { args, .. } => {
-                let callee = match self.typed.expr_resolutions[id.index()] {
-                    Some(Resolution::Func(fid)) => fid,
-                    _ => return Operand::ConstInt(0, TyId::INT),
+                let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, id)) else {
+                    return Operand::ConstInt(0, TyId::INT);
                 };
                 let arg_ops: Vec<Operand> = self
                     .ast
@@ -1175,18 +1416,59 @@ impl<'a> FnBuilder<'a> {
                 let Some(info) = self.typed.expr_method_calls[id.index()] else {
                     return Operand::ConstInt(0, TyId::INT);
                 };
-                let mut arg_ops = Vec::new();
-                self.push_method_receiver(receiver, info.func_id, info.receiver_mode, &mut arg_ops);
-                for &a in self.ast.expr_slice(args) {
-                    arg_ops.push(self.lower_expr(a));
+                match info.dispatch {
+                    MethodDispatch::Direct(_) | MethodDispatch::InterfaceBound { .. } => {
+                        let callee = self.plan.call_targets[&(self.mono_id, id)];
+                        let mut arg_ops = Vec::new();
+                        self.push_method_receiver(
+                            receiver,
+                            callee,
+                            info.receiver_mode,
+                            &mut arg_ops,
+                        );
+                        for &a in self.ast.expr_slice(args) {
+                            arg_ops.push(self.lower_expr(a));
+                        }
+                        self.emit_call(callee, arg_ops, ty)
+                    }
+                    MethodDispatch::Dynamic {
+                        interface,
+                        method_idx,
+                    } => {
+                        let recv_op = self.lower_dynamic_receiver(receiver, info.receiver_mode);
+                        let arg_ops: Vec<Operand> = self
+                            .ast
+                            .expr_slice(args)
+                            .iter()
+                            .map(|&a| self.lower_expr(a))
+                            .collect();
+                        let dst = if ty == TyId::UNIT {
+                            None
+                        } else {
+                            Some(self.new_temp(ty))
+                        };
+                        let next = self.new_block();
+                        self.terminate(Terminator::VtableCall {
+                            receiver: recv_op,
+                            interface,
+                            method_idx,
+                            args: arg_ops,
+                            dst,
+                            next,
+                        });
+                        self.current = next;
+                        match dst {
+                            Some(lid) => Operand::Place(Place::local(lid)),
+                            None => Operand::ConstInt(0, TyId::UNIT),
+                        }
+                    }
                 }
-                self.emit_call(info.func_id, arg_ops, ty)
             }
             ExprKind::Error => Operand::ConstInt(0, TyId::ERROR),
         }
     }
 
-    fn emit_call(&mut self, callee: FuncId, args: Vec<Operand>, ret_ty: TyId) -> Operand {
+    fn emit_call(&mut self, callee: MonoFuncId, args: Vec<Operand>, ret_ty: TyId) -> Operand {
         let dst = if ret_ty == TyId::UNIT {
             None
         } else {
@@ -1210,6 +1492,18 @@ impl<'a> FnBuilder<'a> {
 /// Formats a [`MirPackage`] deterministically for debugging and snapshot testing.
 pub fn format_package(pkg: &MirPackage) -> String {
     let mut out = String::new();
+    for vt in &pkg.vtables {
+        let method_names: Vec<&str> = vt
+            .methods
+            .iter()
+            .map(|&m| pkg.functions[m.index()].name.as_str())
+            .collect();
+        let _ = writeln!(out, "vtable {} = [{}]", vt.name, method_names.join(", "));
+    }
+    if !pkg.vtables.is_empty() && !pkg.functions.is_empty() {
+        out.push('\n');
+    }
+
     for (i, func) in pkg.functions.iter().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -1339,6 +1633,21 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(op, pkg, out);
             out.push(')');
         }
+        Rvalue::MakeInterface {
+            vtable,
+            value,
+            via_ptr,
+            ..
+        } => {
+            let kind = if *via_ptr {
+                "make_interface_ptr"
+            } else {
+                "make_interface"
+            };
+            let _ = write!(out, "{kind}({}, ", pkg.vtables[vtable.index()].name);
+            fmt_operand(value, pkg, out);
+            out.push(')');
+        }
     }
 }
 
@@ -1366,6 +1675,28 @@ fn fmt_terminator(term: &Terminator, pkg: &MirPackage, out: &mut String) {
                 let _ = write!(out, "%{} = ", d.0);
             }
             let _ = write!(out, "call {}(", pkg.functions[callee.index()].name);
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_operand(arg, pkg, out);
+            }
+            let _ = write!(out, ") -> bb{}", next.0);
+        }
+        Terminator::VtableCall {
+            receiver,
+            method_idx,
+            args,
+            dst,
+            next,
+            ..
+        } => {
+            if let Some(d) = dst {
+                let _ = write!(out, "%{} = ", d.0);
+            }
+            out.push_str("vtable_call ");
+            fmt_operand(receiver, pkg, out);
+            let _ = write!(out, "[{method_idx}](");
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");

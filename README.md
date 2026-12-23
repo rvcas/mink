@@ -16,9 +16,11 @@ It combines Go's simplicity, syntax, and concurrency/GC runtime model with:
 - `mink-lexer` — lexer with Go-style automatic semicolon insertion (ASI)
 - `mink-ast` — Data-Oriented Design Struct-of-Arrays (SoA) AST
 - `mink-parser` — recursive-descent + Pratt parser with error recovery
-- `mink-sema` — name resolution and local Hindley-Milner / bidirectional type checking
+- `mink-types` — interned type arena, generic substitution, interface definitions, and C/Go memory layouts + GC pointer bitmaps
+- `mink-sema` — name resolution, interface/impl verification, local Hindley-Milner / bidirectional type checking, exhaustiveness, and escape analysis
+- `mink-mono` — worklist-driven monomorphization and dynamic interface vtable collection
 - `mink-mir` — typed CFG mid-level IR
-- `mink-codegen` — shared Cranelift CLIF lowering for both AOT (`cranelift-object`) and in-process JIT (`cranelift-jit`)
+- `mink-codegen` — shared Cranelift CLIF lowering (with vtable trampolines) for both AOT (`cranelift-object`) and in-process JIT (`cranelift-jit`)
 - `mink-rt` — linkable Rust runtime
 - `mink-driver` — end-to-end compiler pipeline driver
 - `mink-test-support` — custom `indoc` + `insta` snapshot macros embedding Mink source text

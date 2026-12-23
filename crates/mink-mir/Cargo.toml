@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 mink-span.workspace = true
 mink-ast.workspace = true
+mink-types.workspace = true
 mink-sema.workspace = true
+mink-mono.workspace = true

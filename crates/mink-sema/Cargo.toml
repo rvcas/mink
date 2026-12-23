@@ -8,3 +8,4 @@ license.workspace = true
 mink-span.workspace = true
 mink-diagnostics.workspace = true
 mink-ast.workspace = true
+mink-types.workspace = true

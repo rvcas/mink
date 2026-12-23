@@ -1,7 +1,7 @@
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_span::{Interner, Span};
 
-use crate::ty::{EnumDef, EnumId, OwnerType, StructDef, StructId, TyId, TyKind, TypeArena};
+use crate::{EnumDef, EnumId, OwnerType, StructDef, StructId, TyId, TyKind, TypeArena};
 
 /// Concrete memory layout and GC pointer bitmap for a Mink type.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -143,7 +143,7 @@ fn visit_value_ty(
     diagnostics: &mut DiagnosticBag,
 ) {
     match types.kind(ty) {
-        TyKind::Struct(target) => match struct_state[target.index()] {
+        TyKind::Struct(target, _) => match struct_state[target.index()] {
             VisitState::Visiting => {
                 report_cycle(
                     owner,
@@ -169,7 +169,7 @@ fn visit_value_ty(
             }
             VisitState::Done => {}
         },
-        TyKind::Enum(target) => match enum_state[target.index()] {
+        TyKind::Enum(target, _) => match enum_state[target.index()] {
             VisitState::Visiting => {
                 report_cycle(
                     owner,
@@ -251,7 +251,6 @@ fn visit_value_ty(
                 );
             }
         }
-        // Pointers break value cycles cleanly.
         _ => {}
     }
 }
@@ -296,20 +295,22 @@ const fn align_up(offset: u32, align: u32) -> u32 {
     }
 }
 
-/// Computes the deterministic C/Go-aligned [`TypeLayout`] for any resolved `ty`.
+/// Computes the deterministic C/Go-aligned [`TypeLayout`] for any concrete `ty`.
 pub fn layout_of(
     ty: TyId,
-    types: &TypeArena,
+    types: &mut TypeArena,
     structs: &[StructDef],
     enums: &[EnumDef],
 ) -> TypeLayout {
-    match types.kind(ty) {
-        TyKind::Unit | TyKind::Error | TyKind::TypeVar(_) => TypeLayout {
-            size: 0,
-            align: 1,
-            field_offsets: Vec::new(),
-            ptr_bitmap: 0,
-        },
+    match types.kind(ty).clone() {
+        TyKind::Unit | TyKind::Error | TyKind::TypeVar(_) | TyKind::Param(_, _) | TyKind::Assoc { .. } => {
+            TypeLayout {
+                size: 0,
+                align: 1,
+                field_offsets: Vec::new(),
+                ptr_bitmap: 0,
+            }
+        }
         TyKind::Bool | TyKind::I8 | TyKind::U8 => TypeLayout {
             size: 1,
             align: 1,
@@ -342,12 +343,19 @@ pub fn layout_of(
             field_offsets: Vec::new(),
             ptr_bitmap: 1,
         },
-        TyKind::Struct(sid) => {
-            let fields: Vec<TyId> = structs[sid.index()].fields.iter().map(|f| f.ty).collect();
+        // Fat pointer: (data_ptr: *u8 @ 0, vtable_ptr: *Vtable @ 8). Word 0 is a GC pointer.
+        TyKind::Interface(_) => TypeLayout {
+            size: 16,
+            align: 8,
+            field_offsets: vec![0, 8],
+            ptr_bitmap: 1,
+        },
+        TyKind::Struct(_, _) => {
+            let fields = types.struct_field_types(ty, structs).unwrap_or_default();
             layout_aggregate(&fields, types, structs, enums)
         }
-        TyKind::Tuple(elems) => layout_aggregate(elems, types, structs, enums),
-        TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) => {
+        TyKind::Tuple(elems) => layout_aggregate(&elems, types, structs, enums),
+        TyKind::Enum(_, _) | TyKind::Option(_) | TyKind::Result(_, _) => {
             let el = enum_layout_of(ty, types, structs, enums);
             TypeLayout {
                 size: el.size,
@@ -362,7 +370,7 @@ pub fn layout_of(
 /// Computes the tagged-union [`EnumLayout`] for `Enum`, `Option[T]`, or `Result[T, E]`.
 pub fn enum_layout_of(
     ty: TyId,
-    types: &TypeArena,
+    types: &mut TypeArena,
     structs: &[StructDef],
     enums: &[EnumDef],
 ) -> EnumLayout {
@@ -375,7 +383,6 @@ pub fn enum_layout_of(
     let max_payload_align = variant_layouts.iter().map(|l| l.align).max().unwrap_or(1);
     let max_payload_size = variant_layouts.iter().map(|l| l.size).max().unwrap_or(0);
 
-    // Discriminant tag (`u32`) at offset 0.
     let total_align = max_payload_align.max(4);
     let payload_offset = if max_payload_size == 0 {
         4
@@ -416,7 +423,7 @@ pub fn enum_layout_of(
 
 fn layout_aggregate(
     fields: &[TyId],
-    types: &TypeArena,
+    types: &mut TypeArena,
     structs: &[StructDef],
     enums: &[EnumDef],
 ) -> TypeLayout {

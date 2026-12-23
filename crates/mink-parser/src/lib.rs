@@ -1,6 +1,6 @@
 use mink_ast::{
     Ast, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, ParamId, PatternId, PatternKind,
-    ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, UnaryOp,
+    ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, TypeParamId, UnaryOp,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_lexer::{Token, TokenKind};
@@ -42,8 +42,6 @@ struct Parser<'a> {
     kinds: &'a [TokenKind],
     spans: &'a [Span],
     pos: usize,
-    /// Disabled while parsing `if`/`for`/`match` headers so `Ident { ... }`
-    /// parses as a block rather than a struct literal (Go's exact rule).
     allow_struct_lit: bool,
     underscore: Symbol,
     ast: Ast,
@@ -96,7 +94,7 @@ impl<'a> Parser<'a> {
 
     fn parse_decl(&mut self) -> DeclId {
         match self.peek() {
-            TokenKind::Fn => self.parse_fn_decl(false),
+            TokenKind::Fn => self.parse_fn_decl(false, false),
             TokenKind::Type => self.parse_type_decl(),
             TokenKind::Impl => self.parse_impl_decl(),
             other => {
@@ -114,6 +112,66 @@ impl<'a> Parser<'a> {
                     .push_decl(DeclKind::Error, span, SyntaxContext::ROOT)
             }
         }
+    }
+
+    fn parse_opt_type_params(&mut self) -> IdxRange<TypeParamId> {
+        if !self.eat(TokenKind::LBracket) {
+            return IdxRange::EMPTY;
+        }
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
+            let (name, name_span) = match self.peek() {
+                TokenKind::Ident(sym) => {
+                    let sp = self.bump_span();
+                    (sym, sp)
+                }
+                other => {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "expected type parameter name, found {}",
+                            other.description()
+                        ))
+                        .with_code("E0122")
+                        .with_label(span, "expected identifier"),
+                    );
+                    self.recover_until(&[TokenKind::Comma, TokenKind::RBracket]);
+                    if self.eat(TokenKind::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let mut bounds = Vec::new();
+            let mut end_span = name_span;
+            if !self.at(TokenKind::Comma) && !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
+                loop {
+                    let b = self.parse_type();
+                    end_span = self.ast.type_span(b);
+                    bounds.push(b);
+                    if !self.eat(TokenKind::Plus) {
+                        break;
+                    }
+                }
+            }
+
+            let bound_range = self.ast.push_type_list(&bounds);
+            let tpid = self.ast.push_type_param(
+                name,
+                name_span,
+                bound_range,
+                name_span.merge(end_span),
+                SyntaxContext::ROOT,
+            );
+            params.push(tpid);
+
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBracket, "expected `]` after type parameters");
+        self.ast.push_type_param_list(&params)
     }
 
     fn parse_type_decl(&mut self) -> DeclId {
@@ -141,18 +199,21 @@ impl<'a> Parser<'a> {
             }
         };
 
+        let type_params = self.parse_opt_type_params();
+
         match self.peek() {
-            TokenKind::Struct => self.parse_struct_body(start, name, name_span),
-            TokenKind::Enum => self.parse_enum_body(start, name, name_span),
+            TokenKind::Struct => self.parse_struct_body(start, name, name_span, type_params),
+            TokenKind::Enum => self.parse_enum_body(start, name, name_span, type_params),
+            TokenKind::Interface => self.parse_interface_body(start, name, name_span),
             other => {
                 let span = self.current_span();
                 self.diagnostics.push(
                     Diagnostic::error(format!(
-                        "expected `struct` or `enum` after type name, found {}",
+                        "expected `struct`, `enum`, or `interface` after type name, found {}",
                         other.description()
                     ))
                     .with_code("E0114")
-                    .with_label(span, "expected `struct` or `enum`"),
+                    .with_label(span, "expected `struct`, `enum`, or `interface`"),
                 );
                 self.recover_top_level();
                 self.ast
@@ -161,7 +222,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_struct_body(&mut self, start: Span, name: Symbol, name_span: Span) -> DeclId {
+    fn parse_struct_body(
+        &mut self,
+        start: Span,
+        name: Symbol,
+        name_span: Span,
+        type_params: IdxRange<TypeParamId>,
+    ) -> DeclId {
         self.bump_span(); // `struct`
         let lbrace = self.current_span();
         if !self.expect(TokenKind::LBrace, "expected `{` to start struct body") {
@@ -230,6 +297,7 @@ impl<'a> Parser<'a> {
             DeclKind::Struct {
                 name,
                 name_span,
+                type_params,
                 fields: field_range,
             },
             start.merge(end),
@@ -237,7 +305,13 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn parse_enum_body(&mut self, start: Span, name: Symbol, name_span: Span) -> DeclId {
+    fn parse_enum_body(
+        &mut self,
+        start: Span,
+        name: Symbol,
+        name_span: Span,
+        type_params: IdxRange<TypeParamId>,
+    ) -> DeclId {
         self.bump_span(); // `enum`
         let lbrace = self.current_span();
         if !self.expect(TokenKind::LBrace, "expected `{` to start enum body") {
@@ -329,7 +403,101 @@ impl<'a> Parser<'a> {
             DeclKind::Enum {
                 name,
                 name_span,
+                type_params,
                 variants: range,
+            },
+            start.merge(end),
+            SyntaxContext::ROOT,
+        )
+    }
+
+    fn parse_interface_body(&mut self, start: Span, name: Symbol, name_span: Span) -> DeclId {
+        self.bump_span(); // `interface`
+        let lbrace = self.current_span();
+        if !self.expect(TokenKind::LBrace, "expected `{` to start interface body") {
+            self.recover_top_level();
+            return self
+                .ast
+                .push_decl(DeclKind::Error, start.merge(lbrace), SyntaxContext::ROOT);
+        }
+
+        let mut assoc_types = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            self.skip_semis();
+            if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                break;
+            }
+            match self.peek() {
+                TokenKind::Type => {
+                    let tstart = self.bump_span();
+                    match self.peek() {
+                        TokenKind::Ident(aname) => {
+                            let aspan = self.bump_span();
+                            let aid = self.ast.push_assoc_type_decl(
+                                aname,
+                                aspan,
+                                tstart.merge(aspan),
+                                SyntaxContext::ROOT,
+                            );
+                            assoc_types.push(aid);
+                            self.expect_stmt_end();
+                        }
+                        other => {
+                            let span = self.current_span();
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "expected associated type name after `type`, found {}",
+                                    other.description()
+                                ))
+                                .with_code("E0123")
+                                .with_label(span, "expected identifier"),
+                            );
+                            self.recover_until(&[TokenKind::Semi, TokenKind::RBrace]);
+                            self.eat(TokenKind::Semi);
+                        }
+                    }
+                }
+                TokenKind::Fn => {
+                    methods.push(self.parse_fn_decl(true, true));
+                }
+                other => {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "expected `type` or `fn` inside `interface`, found {}",
+                            other.description()
+                        ))
+                        .with_code("E0124")
+                        .with_label(span, "only associated types and methods allowed in `interface`"),
+                    );
+                    self.recover_until(&[TokenKind::Type, TokenKind::Fn, TokenKind::RBrace]);
+                }
+            }
+        }
+
+        let end = if self.at(TokenKind::RBrace) {
+            self.bump_span()
+        } else {
+            let eof = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("unclosed interface declaration")
+                    .with_code("E0107")
+                    .with_label(eof, "expected `}` before end of file")
+                    .with_secondary_label(lbrace, "interface opened here"),
+            );
+            eof
+        };
+        self.skip_semis();
+
+        let assoc_range = self.ast.push_assoc_type_decl_list(&assoc_types);
+        let method_range = self.ast.push_decl_list(&methods);
+        self.ast.push_decl(
+            DeclKind::Interface {
+                name,
+                name_span,
+                assoc_types: assoc_range,
+                methods: method_range,
             },
             start.merge(end),
             SyntaxContext::ROOT,
@@ -338,27 +506,14 @@ impl<'a> Parser<'a> {
 
     fn parse_impl_decl(&mut self) -> DeclId {
         let start = self.bump_span(); // `impl`
+        let type_params = self.parse_opt_type_params();
 
-        let (target_name, target_span) = match self.peek() {
-            TokenKind::Ident(sym) => {
-                let span = self.bump_span();
-                (sym, span)
-            }
-            other => {
-                let span = self.current_span();
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "expected type name after `impl`, found {}",
-                        other.description()
-                    ))
-                    .with_code("E0115")
-                    .with_label(span, "expected a type name"),
-                );
-                self.recover_top_level();
-                return self
-                    .ast
-                    .push_decl(DeclKind::Error, start.merge(span), SyntaxContext::ROOT);
-            }
+        let first_type = self.parse_type();
+        let (interface, target_type) = if self.eat(TokenKind::For) {
+            let target = self.parse_type();
+            (Some(first_type), target)
+        } else {
+            (None, first_type)
         };
 
         let lbrace = self.current_span();
@@ -369,25 +524,62 @@ impl<'a> Parser<'a> {
                 .push_decl(DeclKind::Error, start.merge(lbrace), SyntaxContext::ROOT);
         }
 
+        let mut assoc_bindings = Vec::new();
         let mut methods = Vec::new();
         loop {
             self.skip_semis();
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 break;
             }
-            if self.at(TokenKind::Fn) {
-                methods.push(self.parse_fn_decl(true));
-            } else {
-                let span = self.current_span();
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "expected method `fn` inside `impl` block, found {}",
-                        self.peek().description()
-                    ))
-                    .with_code("E0116")
-                    .with_label(span, "only `fn` declarations are allowed in `impl`"),
-                );
-                self.recover_until(&[TokenKind::Fn, TokenKind::RBrace]);
+            match self.peek() {
+                TokenKind::Type => {
+                    let tstart = self.bump_span();
+                    match self.peek() {
+                        TokenKind::Ident(bname) => {
+                            let bspan = self.bump_span();
+                            self.expect(TokenKind::Eq, "expected `=` in associated type binding");
+                            let bty = self.parse_type();
+                            let bty_span = self.ast.type_span(bty);
+                            let bid = self.ast.push_assoc_type_bind(
+                                bname,
+                                bspan,
+                                bty,
+                                tstart.merge(bty_span),
+                                SyntaxContext::ROOT,
+                            );
+                            assoc_bindings.push(bid);
+                            self.expect_stmt_end();
+                        }
+                        other => {
+                            let span = self.current_span();
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "expected associated type name, found {}",
+                                    other.description()
+                                ))
+                                .with_code("E0123")
+                                .with_label(span, "expected identifier"),
+                            );
+                            self.recover_until(&[TokenKind::Semi, TokenKind::RBrace]);
+                            self.eat(TokenKind::Semi);
+                        }
+                    }
+                }
+                TokenKind::Fn => {
+                    methods.push(self.parse_fn_decl(true, false));
+                }
+                other => {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "expected method `fn` or `type` binding inside `impl` block, found {}",
+                            other.description()
+                        ))
+                        .with_code("E0116")
+                        .with_label(span, "unexpected item in `impl`"),
+                    );
+                    self.recover_until(&[TokenKind::Fn, TokenKind::Type, TokenKind::RBrace]);
+                }
             }
         }
 
@@ -405,19 +597,22 @@ impl<'a> Parser<'a> {
         };
         self.skip_semis();
 
-        let range = self.ast.push_decl_list(&methods);
+        let assoc_range = self.ast.push_assoc_type_bind_list(&assoc_bindings);
+        let method_range = self.ast.push_decl_list(&methods);
         self.ast.push_decl(
             DeclKind::Impl {
-                target_name,
-                target_span,
-                methods: range,
+                type_params,
+                interface,
+                target_type,
+                assoc_bindings: assoc_range,
+                methods: method_range,
             },
             start.merge(end),
             SyntaxContext::ROOT,
         )
     }
 
-    fn parse_fn_decl(&mut self, allow_receiver: bool) -> DeclId {
+    fn parse_fn_decl(&mut self, allow_receiver: bool, allow_bodyless: bool) -> DeclId {
         let start = self.bump_span(); // `fn`
 
         let (name, name_span) = match self.peek() {
@@ -442,23 +637,37 @@ impl<'a> Parser<'a> {
             }
         };
 
+        let type_params = self.parse_opt_type_params();
         let (receiver, params) = self.parse_param_list(allow_receiver);
 
-        let return_type =
-            if self.at(TokenKind::LBrace) || self.at(TokenKind::Semi) || self.at(TokenKind::Eof) {
-                None
-            } else {
-                Some(self.parse_type())
-            };
+        let return_type = if self.at(TokenKind::LBrace)
+            || self.at(TokenKind::Semi)
+            || self.at(TokenKind::RBrace)
+            || self.at(TokenKind::Eof)
+        {
+            None
+        } else {
+            Some(self.parse_type())
+        };
 
-        let body = self.parse_block();
-        let end = self.ast.stmt_span(body);
-        self.skip_semis();
+        let (body, end) = if allow_bodyless && !self.at(TokenKind::LBrace) {
+            let end_sp = return_type
+                .map(|t| self.ast.type_span(t))
+                .unwrap_or(name_span);
+            self.expect_stmt_end();
+            (None, end_sp)
+        } else {
+            let block = self.parse_block();
+            let block_end = self.ast.stmt_span(block);
+            self.skip_semis();
+            (Some(block), block_end)
+        };
 
         self.ast.push_decl(
             DeclKind::Func {
                 name,
                 name_span,
+                type_params,
                 receiver,
                 params,
                 return_type,
@@ -569,13 +778,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> TypeId {
-        match self.peek() {
+        let mut ty = match self.peek() {
             TokenKind::Star => {
                 let start = self.bump_span();
                 let inner = self.parse_type();
                 let end = self.ast.type_span(inner);
-                self.ast
-                    .push_type(TypeKind::Ptr(inner), start.merge(end), SyntaxContext::ROOT)
+                return self
+                    .ast
+                    .push_type(TypeKind::Ptr(inner), start.merge(end), SyntaxContext::ROOT);
             }
             TokenKind::LParen => {
                 let start = self.bump_span();
@@ -601,8 +811,14 @@ impl<'a> Parser<'a> {
                     return elems[0];
                 }
                 let range = self.ast.push_type_list(&elems);
+                return self
+                    .ast
+                    .push_type(TypeKind::Tuple(range), start.merge(end), SyntaxContext::ROOT);
+            }
+            TokenKind::SelfUpper => {
+                let span = self.bump_span();
                 self.ast
-                    .push_type(TypeKind::Tuple(range), start.merge(end), SyntaxContext::ROOT)
+                    .push_type(TypeKind::SelfType, span, SyntaxContext::ROOT)
             }
             TokenKind::Ident(sym) => {
                 let start = self.bump_span();
@@ -649,10 +865,44 @@ impl<'a> Parser<'a> {
                     .with_code("E0106")
                     .with_label(span, "expected a type"),
                 );
-                self.ast
-                    .push_type(TypeKind::Error, span, SyntaxContext::ROOT)
+                return self
+                    .ast
+                    .push_type(TypeKind::Error, span, SyntaxContext::ROOT);
+            }
+        };
+
+        // Associated type projection: `Self.Scalar`, `T.Item`
+        while self.eat(TokenKind::Dot) {
+            let base_span = self.ast.type_span(ty);
+            match self.peek() {
+                TokenKind::Ident(assoc_name) => {
+                    let nspan = self.bump_span();
+                    ty = self.ast.push_type(
+                        TypeKind::Assoc {
+                            base: ty,
+                            name: assoc_name,
+                            name_span: nspan,
+                        },
+                        base_span.merge(nspan),
+                        SyntaxContext::ROOT,
+                    );
+                }
+                other => {
+                    let span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "expected associated type name after `.`, found {}",
+                            other.description()
+                        ))
+                        .with_code("E0123")
+                        .with_label(span, "expected identifier"),
+                    );
+                    break;
+                }
             }
         }
+
+        ty
     }
 
     fn parse_block(&mut self) -> StmtId {
@@ -901,7 +1151,6 @@ impl<'a> Parser<'a> {
                         .push_pattern(PatternKind::Wildcard, start, SyntaxContext::ROOT);
                 }
 
-                // Qualified variant pattern: `Enum.Variant` or `Enum.Variant(a, b)`
                 if self.eat(TokenKind::Dot) {
                     let (vname, vspan) = match self.peek() {
                         TokenKind::Ident(vsym) => {
@@ -942,7 +1191,6 @@ impl<'a> Parser<'a> {
                     );
                 }
 
-                // Unqualified payload variant pattern: `Some(x)`, `Ok(v)`, `Err(e)`
                 if self.at(TokenKind::LParen) {
                     let (args, end) = self.parse_pattern_args();
                     return self.ast.push_pattern(
@@ -957,7 +1205,6 @@ impl<'a> Parser<'a> {
                     );
                 }
 
-                // Bare identifier: binding or unqualified unit variant (`None`).
                 self.ast
                     .push_pattern(PatternKind::Ident(sym), start, SyntaxContext::ROOT)
             }
@@ -1064,6 +1311,20 @@ impl<'a> Parser<'a> {
                     lhs = self.parse_member(lhs);
                     continue;
                 }
+                TokenKind::LBracket => {
+                    // Explicit generic type arguments on an expression: `Id[int](x)` or `Either[int, bool].Left(1)`
+                    let start = self.ast.expr_span(lhs);
+                    let (type_args, end) = self.parse_type_arg_list();
+                    lhs = self.ast.push_expr(
+                        ExprKind::GenericInst {
+                            base: lhs,
+                            args: type_args,
+                        },
+                        start.merge(end),
+                        SyntaxContext::ROOT,
+                    );
+                    continue;
+                }
                 TokenKind::Question => {
                     let q_span = self.bump_span();
                     let span = self.ast.expr_span(lhs).merge(q_span);
@@ -1095,6 +1356,29 @@ impl<'a> Parser<'a> {
         lhs
     }
 
+    fn parse_type_arg_list(&mut self) -> (IdxRange<TypeId>, Span) {
+        self.bump_span(); // `[`
+        let mut args = Vec::new();
+        while !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
+            args.push(self.parse_type());
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = if self.at(TokenKind::RBracket) {
+            self.bump_span()
+        } else {
+            let span = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("expected `]` after type arguments")
+                    .with_code("E0111")
+                    .with_label(span, "expected `]`"),
+            );
+            span
+        };
+        (self.ast.push_type_list(&args), end)
+    }
+
     fn parse_prefix(&mut self) -> ExprId {
         match self.peek() {
             TokenKind::Int(val) => {
@@ -1120,7 +1404,27 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(sym) => {
                 let name_span = self.bump_span();
                 if self.allow_struct_lit && self.at(TokenKind::LBrace) {
-                    self.parse_struct_lit(sym, name_span)
+                    self.parse_struct_lit(sym, name_span, IdxRange::EMPTY)
+                } else if self.at(TokenKind::LBracket) {
+                    // Could be `Box[int]{Val: 1}`, `Id[int](1)`, or `Either[int, bool].Left(1)`.
+                    let (type_args, end) = self.parse_type_arg_list();
+                    if self.allow_struct_lit && self.at(TokenKind::LBrace) {
+                        self.parse_struct_lit(sym, name_span, type_args)
+                    } else {
+                        let base = self.ast.push_expr(
+                            ExprKind::Ident(sym),
+                            name_span,
+                            SyntaxContext::ROOT,
+                        );
+                        self.ast.push_expr(
+                            ExprKind::GenericInst {
+                                base,
+                                args: type_args,
+                            },
+                            name_span.merge(end),
+                            SyntaxContext::ROOT,
+                        )
+                    }
                 } else {
                     self.ast
                         .push_expr(ExprKind::Ident(sym), name_span, SyntaxContext::ROOT)
@@ -1209,7 +1513,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_struct_lit(&mut self, name: Symbol, name_span: Span) -> ExprId {
+    fn parse_struct_lit(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        type_args: IdxRange<TypeId>,
+    ) -> ExprId {
         let lbrace = self.bump_span(); // `{`
         let prev = self.allow_struct_lit;
         self.allow_struct_lit = true;
@@ -1278,6 +1587,7 @@ impl<'a> Parser<'a> {
             ExprKind::StructLit {
                 name,
                 name_span,
+                type_args,
                 fields: range,
             },
             name_span.merge(end),

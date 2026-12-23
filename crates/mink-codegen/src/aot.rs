@@ -11,7 +11,10 @@ use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
 use mink_sema::{TyId, TyKind, TypeArena};
 
-use crate::lower::{declare_all_functions, declare_runtime_helpers, lower_function};
+use crate::lower::{
+    declare_all_functions, declare_all_vtables, declare_runtime_helpers, define_all_vtables,
+    lower_function,
+};
 
 fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
     let mut flag_builder = settings::builder();
@@ -58,22 +61,32 @@ fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
 }
 
 /// Lowers `pkg` into deterministic Cranelift CLIF IR text for inspection and snapshot testing.
-pub fn emit_clif_text(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Option<String> {
+pub fn emit_clif_text(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> Option<String> {
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+    let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut out = String::new();
 
-    for (i, func) in pkg.functions.iter().enumerate() {
+    for i in 0..pkg.functions.len() {
         if i > 0 {
             out.push('\n');
         }
         ctx.clear();
-        lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
-        let _ = writeln!(out, "; fn {}", func.name);
+        lower_function(
+            i,
+            pkg,
+            &mut module,
+            &func_ids,
+            &vtable_ids,
+            &rt,
+            &mut ctx,
+            &mut fb_ctx,
+        );
+        let _ = writeln!(out, "; fn {}", pkg.functions[i].name);
         let _ = write!(out, "{}", ctx.func.display());
     }
 
@@ -81,25 +94,48 @@ pub fn emit_clif_text(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Opti
 }
 
 /// Compiles `pkg` into a native relocatable object file (`.o` bytes) via `cranelift-object`.
-pub fn compile_to_object(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Vec<u8>> {
+pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Vec<u8>> {
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+    let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
 
-    for (i, func) in pkg.functions.iter().enumerate() {
+    for i in 0..pkg.functions.len() {
         ctx.clear();
-        lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
+        lower_function(
+            i,
+            pkg,
+            &mut module,
+            &func_ids,
+            &vtable_ids,
+            &rt,
+            &mut ctx,
+            &mut fb_ctx,
+        );
         if let Err(err) = module.define_function(func_ids[i], &mut ctx) {
             diagnostics.push(
-                Diagnostic::error(format!("Cranelift AOT failed on `{}`: {err}", func.name))
-                    .with_code("E0302"),
+                Diagnostic::error(format!(
+                    "Cranelift AOT failed on `{}`: {err}",
+                    pkg.functions[i].name
+                ))
+                .with_code("E0302"),
             );
             return None;
         }
     }
+
+    define_all_vtables(
+        pkg,
+        &mut module,
+        &func_ids,
+        &vtable_ids,
+        &mut ctx,
+        &mut fb_ctx,
+        diagnostics,
+    )?;
 
     if let Some((idx, main_fn)) = pkg
         .functions

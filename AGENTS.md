@@ -1,10 +1,10 @@
 # Mink Engineering & Compiler Conventions
 
 ## Architecture Rules
-- **Workspace crates:** Keep passes separated into logical, focused crates (`mink-span`, `mink-diagnostics`, `mink-status`, `mink-lexer`, `mink-ast`, `mink-parser`, `mink-sema`, `mink-mir`, `mink-codegen`, `mink-rt`, `mink-driver`, `mink-test-support`, `mink-cli`). Split crates before any single crate grows overly large.
+- **Workspace crates:** Keep passes separated into logical, focused crates (`mink-span`, `mink-diagnostics`, `mink-status`, `mink-lexer`, `mink-ast`, `mink-parser`, `mink-types`, `mink-sema`, `mink-mono`, `mink-mir`, `mink-codegen`, `mink-rt`, `mink-driver`, `mink-test-support`, `mink-cli`). Split crates before any single crate grows overly large.
 - **Data-Oriented Design (SoA AST):** `mink-ast` stores AST nodes in parallel Struct-of-Arrays tables indexed by compact `u32` handle newtypes (`ExprId`, `StmtId`, `DeclId`, `TypeId`, `ParamId`) and contiguous `IdxRange` slices into flat pools. Avoid pointer-chasing (`Box<Expr>`) trees.
 - **Shared Diagnostics (`mink-diagnostics`):** All passes emit `miette`-backed `Diagnostic` values directly into a `DiagnosticBag`. Never define per-pass error enums for lexer, parser, or typechecker errors.
-- **End-to-End Slices:** Develop features vertically through the full pipeline (lex → parse → sema → MIR → Cranelift CLIF / AOT / JIT → runtime) so the whole compiler stays coherent at every step.
+- **End-to-End Slices:** Develop features vertically through the full pipeline (lex → parse → sema → mono → MIR → Cranelift CLIF / AOT / JIT → runtime) so the whole compiler stays coherent at every step.
 
 ## Testing Rules
 - **Never write tests that invoke the `mink` binary or spawn compiled output executables.**

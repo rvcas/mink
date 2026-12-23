@@ -7,7 +7,9 @@ members = [
     "crates/mink-lexer",
     "crates/mink-ast",
     "crates/mink-parser",
+    "crates/mink-types",
     "crates/mink-sema",
+    "crates/mink-mono",
     "crates/mink-mir",
     "crates/mink-codegen",
     "crates/mink-rt",
@@ -28,7 +30,9 @@ mink-status = { path = "crates/mink-status" }
 mink-lexer = { path = "crates/mink-lexer" }
 mink-ast = { path = "crates/mink-ast" }
 mink-parser = { path = "crates/mink-parser" }
+mink-types = { path = "crates/mink-types" }
 mink-sema = { path = "crates/mink-sema" }
+mink-mono = { path = "crates/mink-mono" }
 mink-mir = { path = "crates/mink-mir" }
 mink-codegen = { path = "crates/mink-codegen" }
 mink-rt = { path = "crates/mink-rt" }

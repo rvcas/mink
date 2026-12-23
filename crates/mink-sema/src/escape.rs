@@ -6,16 +6,11 @@
 //! - [`Storage::Heap`] — local whose address may outlive the frame (allocated via `mink_rt_alloc`)
 
 use mink_ast::{Ast, ExprId, ExprKind, PatternId, StmtId, StmtKind, UnaryOp};
+use mink_types::{LocalId, Storage, TyId, TyKind};
 
-use crate::{FuncSig, LocalId, LocalInfo, ReceiverMode, Resolution, ResolvedPattern, TypedPackage};
-
-/// Storage class assigned to a local variable by escape analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Storage {
-    Register,
-    Stack,
-    Heap,
-}
+use crate::{
+    FuncSig, LocalInfo, MethodDispatch, ReceiverMode, Resolution, ResolvedPattern, TypedPackage,
+};
 
 /// Runs escape analysis across all functions in `typed` and fills `local.storage`
 /// for every local variable.
@@ -203,10 +198,12 @@ impl<'a> FnEscapeCtx<'a> {
 
     fn walk_expr(&mut self, id: ExprId) -> Vec<usize> {
         let ty = self.typed.expr_types[id.index()];
-        let can_hold_ptr = self.ty_can_hold_ptr(ty);
+        let has_iface_coercion = self.typed.expr_interface_coercions[id.index()].is_some();
+        let can_hold_ptr = has_iface_coercion || self.ty_can_hold_ptr(ty);
 
         let srcs = match self.ast.expr_kind(id) {
             ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Error => Vec::new(),
+            ExprKind::GenericInst { base, .. } => self.walk_expr(base),
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 if let Some(Resolution::Local(lid)) = self.typed.expr_resolutions[id.index()] {
                     vec![lid.index()]
@@ -227,8 +224,6 @@ impl<'a> FnEscapeCtx<'a> {
             }
             ExprKind::Unary { operand, .. } => self.walk_expr(operand),
             ExprKind::Try(inner) => {
-                // On Err(e), `e` returns directly from the enclosing function, so any
-                // pointer contained in `inner` can escape via `?`.
                 let srcs = self.walk_expr(inner);
                 if self.typed.expr_try[id.index()].is_some_and(|t| !t.is_option) {
                     for &s in &srcs {
@@ -261,8 +256,6 @@ impl<'a> FnEscapeCtx<'a> {
                 out
             }
             ExprKind::Call { args, .. } => {
-                // Enum/Option/Result constructors (Some/Ok/Err) embed their arg pointers
-                // into the returned tagged union value rather than calling a function.
                 if self.typed.expr_enum_inits[id.index()].is_some() {
                     let mut out = Vec::new();
                     for &arg in self.ast.expr_slice(args) {
@@ -299,15 +292,19 @@ impl<'a> FnEscapeCtx<'a> {
                     let info = self.typed.expr_method_calls[id.index()];
                     let (callee_id, param_offset) = match info {
                         Some(mc) => {
+                            let direct_fid = match mc.dispatch {
+                                MethodDispatch::Direct(fid) => Some(fid),
+                                MethodDispatch::InterfaceBound { .. }
+                                | MethodDispatch::Dynamic { .. } => None,
+                            };
+                            let recv_escapes = direct_fid
+                                .and_then(|fid| self.param_escapes[fid.index()].first().copied())
+                                .unwrap_or(true);
                             let offset = match mc.receiver_mode {
                                 ReceiverMode::Static => 0,
                                 ReceiverMode::PassDirect | ReceiverMode::AutoDeref => {
                                     let srcs = self.walk_expr(receiver);
-                                    if self.param_escapes[mc.func_id.index()]
-                                        .first()
-                                        .copied()
-                                        .unwrap_or(true)
-                                    {
+                                    if recv_escapes {
                                         for s in srcs {
                                             self.escaped[s] = true;
                                         }
@@ -320,11 +317,7 @@ impl<'a> FnEscapeCtx<'a> {
                                         self.addr_taken[root.index()] = true;
                                         srcs.push(root.index());
                                     }
-                                    if self.param_escapes[mc.func_id.index()]
-                                        .first()
-                                        .copied()
-                                        .unwrap_or(true)
-                                    {
+                                    if recv_escapes {
                                         for s in srcs {
                                             self.escaped[s] = true;
                                         }
@@ -332,7 +325,7 @@ impl<'a> FnEscapeCtx<'a> {
                                     1
                                 }
                             };
-                            (Some(mc.func_id), offset)
+                            (direct_fid, offset)
                         }
                         None => (None, 0),
                     };
@@ -357,25 +350,44 @@ impl<'a> FnEscapeCtx<'a> {
             }
         };
 
+        // Boxing a value into an interface allocates a heap copy; passing a pointer into an
+        // interface fat pointer retains that pointer inside the fat pointer.
+        if let Some(coercion) = self.typed.expr_interface_coercions[id.index()]
+            && !coercion.via_ptr
+        {
+            for &s in &srcs {
+                self.escaped[s] = true;
+            }
+        }
+
         if can_hold_ptr { srcs } else { Vec::new() }
     }
 
-    fn ty_can_hold_ptr(&self, ty: crate::TyId) -> bool {
+    fn ty_can_hold_ptr(&self, ty: TyId) -> bool {
         match self.typed.types.kind(ty) {
-            crate::TyKind::Ptr(_) => true,
-            crate::TyKind::Struct(sid) => self.typed.structs[sid.index()]
-                .fields
-                .iter()
-                .any(|f| self.ty_can_hold_ptr(f.ty)),
-            crate::TyKind::Enum(eid) => self.typed.enums[eid.index()]
-                .variants
-                .iter()
-                .any(|v| v.fields.iter().any(|&f| self.ty_can_hold_ptr(f))),
-            crate::TyKind::Option(inner) => self.ty_can_hold_ptr(*inner),
-            crate::TyKind::Result(ok, err) => {
+            TyKind::Ptr(_)
+            | TyKind::Interface(_)
+            | TyKind::Param(_, _)
+            | TyKind::Assoc { .. } => true,
+            TyKind::Struct(sid, args) => {
+                args.iter().any(|&a| self.ty_can_hold_ptr(a))
+                    || self.typed.structs[sid.index()]
+                        .fields
+                        .iter()
+                        .any(|f| self.ty_can_hold_ptr(f.ty))
+            }
+            TyKind::Enum(eid, args) => {
+                args.iter().any(|&a| self.ty_can_hold_ptr(a))
+                    || self.typed.enums[eid.index()]
+                        .variants
+                        .iter()
+                        .any(|v| v.fields.iter().any(|&f| self.ty_can_hold_ptr(f)))
+            }
+            TyKind::Option(inner) => self.ty_can_hold_ptr(*inner),
+            TyKind::Result(ok, err) => {
                 self.ty_can_hold_ptr(*ok) || self.ty_can_hold_ptr(*err)
             }
-            crate::TyKind::Tuple(elems) => elems.iter().any(|&e| self.ty_can_hold_ptr(e)),
+            TyKind::Tuple(elems) => elems.iter().any(|&e| self.ty_can_hold_ptr(e)),
             _ => false,
         }
     }

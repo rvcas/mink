@@ -1,0 +1,64 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Area interface {
+    fn Area(*self) int
+}
+
+type Square struct {
+    Side int
+}
+
+impl Area for Square {
+    fn Area(*self) int {
+        return self.Side * self.Side
+    }
+}
+
+fn Id[T](x T) T {
+    return x
+}
+
+fn Measure(s Area) int {
+    return s.Area()
+}
+
+fn Main() int {
+    sq := Square{Side: Id(6)}
+    return Measure(sq)
+}
+
+=== mir ===
+vtable __vtable_Area__Square = [Square__Area]
+
+fn Square__Area(%0 (self): *struct#0) -> int {
+  bb0:
+    %1 (_t1) = (*%0).0 * (*%0).0
+    return %1
+}
+
+fn Measure(%0 (s): interface#0) -> int {
+  bb0:
+    %1 = vtable_call %0[0]() -> bb1
+  bb1:
+    return %1
+}
+
+fn Main() -> int {
+  bb0:
+    %1 = call Id__int(6_int) -> bb1
+  bb1:
+    %0 (sq) = {%1}
+    %2 (_t2) = make_interface(__vtable_Area__Square, %0)
+    %3 = call Measure(%2) -> bb2
+  bb2:
+    return %3
+}
+
+fn Id__int(%0 (x): int) -> int {
+  bb0:
+    return %0
+}

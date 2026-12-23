@@ -1,0 +1,39 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Ord interface {
+    fn Less(*self, other Self) bool
+}
+
+type Tag struct {
+    Id int
+}
+
+fn Max[T Ord](a T, b T) T {
+    if a.Less(b) {
+        return b
+    }
+    return a
+}
+
+fn Bad() Tag {
+    a := Tag{Id: 1}
+    b := Tag{Id: 2}
+    return Max(a, b)
+}
+
+=== diagnostics ===
+E0256
+
+  × type `Tag` does not implement interface `Ord`
+    ╭─[test.mink:21:12]
+ 20 │     b := Tag{Id: 2}
+ 21 │     return Max(a, b)
+    ·            ────┬────
+    ·                ╰── required by interface bound `Ord`
+ 22 │ }
+    ╰────
+  help: implement `Ord` with `impl Ord for Tag { ... }`

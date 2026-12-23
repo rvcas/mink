@@ -1,0 +1,59 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Box[T] struct {
+    Val T
+}
+
+type Either[A, B] enum {
+    Left(A)
+    Right(B)
+}
+
+type Metric interface {
+    type Scalar
+    fn Measure(*self) Self.Scalar
+    fn Double(*self) int {
+        return 0
+    }
+}
+
+impl Metric for int {
+    type Scalar = int
+    fn Measure(*self) int {
+        return *self
+    }
+}
+
+fn Id[T](x T) T {
+    return x
+}
+
+=== ast ===
+Package main
+  Struct Box[T]
+    Val T
+  Enum Either[A, B]
+    Left(A)
+    Right(B)
+  Interface Metric
+    AssocType Scalar
+    Func Measure(*self) -> Self.Scalar
+    Func Double(*self) -> int
+      Block
+        Return
+          Int(0)
+  Impl Metric for int
+    AssocType Scalar = int
+    Func Measure(*self) -> int
+      Block
+        Return
+          Unary(*)
+            Self
+  Func Id[T](x T) -> T
+    Block
+      Return
+        Ident(x)

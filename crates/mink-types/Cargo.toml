@@ -1,0 +1,10 @@
+[package]
+name = "mink-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-span.workspace = true
+mink-diagnostics.workspace = true
+mink-ast.workspace = true

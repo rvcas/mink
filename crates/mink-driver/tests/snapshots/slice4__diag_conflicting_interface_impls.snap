@@ -1,0 +1,45 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Area interface {
+    fn Area(*self) int
+}
+
+type Circle struct {
+    R int
+}
+
+impl Area for Circle {
+    fn Area(*self) int {
+        return self.R * self.R
+    }
+}
+
+impl Area for Circle {
+    fn Area(*self) int {
+        return self.R
+    }
+}
+
+=== diagnostics ===
+E0253
+
+  × conflicting implementations of interface `Area` for `Circle`
+    ╭─[test.mink:17:15]
+ 10 │ 
+ 11 │ impl Area for Circle {
+    ·               ───┬──
+    ·                  ╰── previous implementation here
+ 12 │     fn Area(*self) int {
+ 13 │         return self.R * self.R
+ 14 │     }
+ 15 │ }
+ 16 │ 
+ 17 │ impl Area for Circle {
+    ·               ───┬──
+    ·                  ╰── conflicting implementation here
+ 18 │     fn Area(*self) int {
+    ╰────

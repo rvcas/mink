@@ -750,8 +750,10 @@ dependencies = [
  "mink-ast",
  "mink-diagnostics",
  "mink-mir",
+ "mink-mono",
  "mink-rt",
  "mink-sema",
+ "mink-types",
 ]
 
 [[package]]
@@ -770,6 +772,7 @@ dependencies = [
  "mink-codegen",
  "mink-diagnostics",
  "mink-mir",
+ "mink-mono",
  "mink-parser",
  "mink-rt",
  "mink-sema",
@@ -792,8 +795,20 @@ name = "mink-mir"
 version = "0.1.0"
 dependencies = [
  "mink-ast",
+ "mink-mono",
  "mink-sema",
  "mink-span",
+ "mink-types",
+]
+
+[[package]]
+name = "mink-mono"
+version = "0.1.0"
+dependencies = [
+ "mink-ast",
+ "mink-sema",
+ "mink-span",
+ "mink-types",
 ]
 
 [[package]]
@@ -818,6 +833,7 @@ dependencies = [
  "mink-ast",
  "mink-diagnostics",
  "mink-span",
+ "mink-types",
 ]
 
 [[package]]
@@ -837,6 +853,15 @@ dependencies = [
  "mink-codegen",
  "mink-driver",
  "mink-status",
+]
+
+[[package]]
+name = "mink-types"
+version = "0.1.0"
+dependencies = [
+ "mink-ast",
+ "mink-diagnostics",
+ "mink-span",
 ]
 
 [[package]]

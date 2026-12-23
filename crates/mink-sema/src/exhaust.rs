@@ -27,7 +27,7 @@ pub fn check_exhaustiveness(
     let arm_ids = ast.match_arm_slice(arms);
     let mut has_wildcard = false;
     let mut covered_variants: Vec<bool> = match *types.kind(scrutinee_ty) {
-        TyKind::Enum(eid) => vec![false; enums[eid.index()].variants.len()],
+        TyKind::Enum(eid, _) => vec![false; enums[eid.index()].variants.len()],
         TyKind::Option(_) | TyKind::Result(_, _) => vec![false; 2],
         _ => Vec::new(),
     };
@@ -70,7 +70,7 @@ pub fn check_exhaustiveness(
     }
 
     match *types.kind(scrutinee_ty) {
-        TyKind::Enum(eid) => {
+        TyKind::Enum(eid, _) => {
             let def = &enums[eid.index()];
             let enum_name = interner.resolve(def.name);
             let missing: Vec<String> = def

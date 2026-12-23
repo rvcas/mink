@@ -1,0 +1,46 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Ord interface {
+    fn Less(*self, other Self) bool
+}
+
+type Metric interface {
+    type Unit
+    fn Measure(*self) Self.Unit
+}
+
+fn BadOrd(a Ord) bool {
+    return true
+}
+
+fn BadMetric(m Metric) int {
+    return 0
+}
+
+=== diagnostics ===
+E0255
+
+  × interface `Ord` cannot be used as a dynamic value type
+    ╭─[test.mink:12:13]
+ 11 │ 
+ 12 │ fn BadOrd(a Ord) bool {
+    ·             ─┬─
+    ·              ╰── method `Less` mentions `Self` in its signature
+ 13 │     return true
+    ╰────
+  help: use a generic type parameter `[T Ord]` for static dispatch instead
+E0255
+
+  × interface `Metric` cannot be used as a dynamic value type
+    ╭─[test.mink:16:16]
+ 15 │ 
+ 16 │ fn BadMetric(m Metric) int {
+    ·                ───┬──
+    ·                   ╰── method `Measure` uses associated type `Unit`
+ 17 │     return 0
+    ╰────
+  help: use a generic type parameter `[T Metric]` for static dispatch instead

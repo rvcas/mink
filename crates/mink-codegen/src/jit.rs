@@ -7,7 +7,10 @@ use cranelift_module::{FuncId as ClifFuncId, Module};
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::MirPackage;
 
-use crate::lower::{declare_all_functions, declare_runtime_helpers, lower_function};
+use crate::lower::{
+    declare_all_functions, declare_all_vtables, declare_runtime_helpers, define_all_vtables,
+    lower_function,
+};
 
 /// In-process Cranelift JIT compiled program sharing the exact same CLIF
 /// lowering as the AOT backend. Used for in-process end-to-end execution tests
@@ -18,7 +21,7 @@ pub struct JitProgram {
 }
 
 impl JitProgram {
-    pub fn compile(pkg: &MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Self> {
+    pub fn compile(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> Option<Self> {
         mink_rt::mink_rt_init();
 
         let mut flag_builder = settings::builder();
@@ -54,24 +57,47 @@ impl JitProgram {
 
         let mut module = JITModule::new(jit_builder);
         let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
+        let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
         let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
         let mut ctx = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut functions = HashMap::with_capacity(pkg.functions.len());
 
-        for (i, func) in pkg.functions.iter().enumerate() {
+        for i in 0..pkg.functions.len() {
             ctx.clear();
-            lower_function(func, pkg, &mut module, &func_ids, &rt, &mut ctx, &mut fb_ctx);
+            lower_function(
+                i,
+                pkg,
+                &mut module,
+                &func_ids,
+                &vtable_ids,
+                &rt,
+                &mut ctx,
+                &mut fb_ctx,
+            );
             if let Err(err) = module.define_function(func_ids[i], &mut ctx) {
                 diagnostics.push(
-                    Diagnostic::error(format!("Cranelift JIT failed on `{}`: {err}", func.name))
-                        .with_code("E0311"),
+                    Diagnostic::error(format!(
+                        "Cranelift JIT failed on `{}`: {err}",
+                        pkg.functions[i].name
+                    ))
+                    .with_code("E0311"),
                 );
                 return None;
             }
-            functions.insert(func.name.clone(), func_ids[i]);
+            functions.insert(pkg.functions[i].name.clone(), func_ids[i]);
         }
+
+        define_all_vtables(
+            pkg,
+            &mut module,
+            &func_ids,
+            &vtable_ids,
+            &mut ctx,
+            &mut fb_ctx,
+            diagnostics,
+        )?;
 
         if let Err(err) = module.finalize_definitions() {
             diagnostics.push(

@@ -1,0 +1,53 @@
+---
+source: crates/mink-driver/tests/slice4.rs
+---
+=== source ===
+package main
+
+type Metric interface {
+    type Unit
+    fn Measure(*self) Self.Unit
+}
+
+type Meter struct {
+    N int
+}
+
+impl Metric for Meter {
+}
+
+=== diagnostics ===
+E0251
+
+  × missing associated type `Unit` in implementation of `Metric` for `Meter`
+   ╭─[test.mink:4:10]
+ 3 │ type Metric interface {
+ 4 │     type Unit
+   ·          ──┬─
+   ·            ╰── required by interface here
+ 5 │     fn Measure(*self) Self.Unit
+   ╰────
+    ╭─[test.mink:12:17]
+ 11 │ 
+ 12 │ impl Metric for Meter {
+    ·                 ──┬──
+    ·                   ╰── missing `type Unit = ...`
+ 13 │ }
+    ╰────
+E0250
+
+  × missing method `Measure` in implementation of `Metric` for `Meter`
+   ╭─[test.mink:5:8]
+ 4 │     type Unit
+ 5 │     fn Measure(*self) Self.Unit
+   ·        ───┬───
+   ·           ╰── required by interface here
+ 6 │ }
+   ╰────
+    ╭─[test.mink:12:17]
+ 11 │ 
+ 12 │ impl Metric for Meter {
+    ·                 ──┬──
+    ·                   ╰── missing `Measure`
+ 13 │ }
+    ╰────
