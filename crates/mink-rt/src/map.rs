@@ -1,11 +1,15 @@
-//! Runtime hash map backing Mink's `map[K]V` (8-byte reference handle).
+//! GC-managed hash map backing Mink's `map[K]V` (8-byte reference handle).
 //!
-//! Supports arbitrary value layouts (`val_size` bytes) and both fixed-width byte keys
-//! (`KEY_KIND_BYTES = 0`: ints, uints, bool) and UTF-8 string keys (`KEY_KIND_STRING = 1`).
+//! Supports arbitrary value layouts (`val_size` bytes), both fixed-width byte keys
+//! (`KEY_KIND_BYTES = 0`: ints, uints, bool) and UTF-8 string keys (`KEY_KIND_STRING = 1`),
+//! exact GC tracing of string keys & pointer-bearing values, hybrid write barriers,
+//! and automatic reclamation when unreachable.
 
 use std::ptr;
 use std::slice;
 
+use crate::gc::{maybe_trigger_gc_on_alloc, mink_rt_write_barrier_range};
+use crate::heap::{CustomGcObj, global_heap, trace_bitmap};
 use crate::string::MinkString;
 
 pub const KEY_KIND_BYTES: i64 = 0;
@@ -22,6 +26,7 @@ struct MinkMap {
     key_size: usize,
     val_size: usize,
     key_kind: i64,
+    val_ptr_bitmap: u64,
     len: usize,
     used: usize, // occupied + tombstones
     cap: usize,
@@ -31,12 +36,13 @@ struct MinkMap {
 }
 
 impl MinkMap {
-    fn new(key_size: usize, val_size: usize, key_kind: i64) -> Self {
+    fn new(key_size: usize, val_size: usize, key_kind: i64, val_ptr_bitmap: u64) -> Self {
         let cap = 8usize;
         Self {
             key_size,
             val_size,
             key_kind,
+            val_ptr_bitmap,
             len: 0,
             used: 0,
             cap,
@@ -44,6 +50,10 @@ impl MinkMap {
             keys: vec![0u8; cap * key_size.max(1)],
             vals: vec![0u8; cap * val_size.max(1)],
         }
+    }
+
+    fn key_ptr_bitmap(&self) -> u64 {
+        if self.key_kind == KEY_KIND_STRING { 1 } else { 0 }
     }
 
     unsafe fn key_bytes<'a>(&self, key_ptr: *const u8) -> &'a [u8] {
@@ -126,6 +136,8 @@ impl MinkMap {
         if (self.used + 1) * 10 >= self.cap * 7 {
             unsafe { self.grow() };
         }
+        let k_bitmap = self.key_ptr_bitmap();
+        let v_bitmap = self.val_ptr_bitmap;
         let mask = self.cap - 1;
         let mut idx = (unsafe { self.hash_key(key_ptr) } as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
@@ -140,18 +152,14 @@ impl MinkMap {
                     self.len += 1;
                     unsafe {
                         if self.key_size > 0 {
-                            ptr::copy_nonoverlapping(
-                                key_ptr,
-                                self.slot_key_mut_ptr(target),
-                                self.key_size,
-                            );
+                            let dst_k = self.slot_key_mut_ptr(target);
+                            mink_rt_write_barrier_range(ptr::null(), key_ptr, self.key_size, k_bitmap);
+                            ptr::copy_nonoverlapping(key_ptr, dst_k, self.key_size);
                         }
                         if self.val_size > 0 {
-                            ptr::copy_nonoverlapping(
-                                val_ptr,
-                                self.slot_val_mut_ptr(target),
-                                self.val_size,
-                            );
+                            let dst_v = self.slot_val_mut_ptr(target);
+                            mink_rt_write_barrier_range(ptr::null(), val_ptr, self.val_size, v_bitmap);
+                            ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
                         }
                     }
                     return;
@@ -160,11 +168,9 @@ impl MinkMap {
                     if unsafe { self.keys_equal(self.slot_key_ptr(idx), key_ptr) } {
                         unsafe {
                             if self.val_size > 0 {
-                                ptr::copy_nonoverlapping(
-                                    val_ptr,
-                                    self.slot_val_mut_ptr(idx),
-                                    self.val_size,
-                                );
+                                let dst_v = self.slot_val_mut_ptr(idx);
+                                mink_rt_write_barrier_range(dst_v, val_ptr, self.val_size, v_bitmap);
+                                ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
                             }
                         }
                         return;
@@ -195,10 +201,59 @@ impl MinkMap {
 
     unsafe fn delete(&mut self, key_ptr: *const u8) {
         if let Some(slot) = unsafe { self.find_slot(key_ptr) } {
+            // Yuasa snapshot barrier before clearing deleted key/value pointers.
+            let k_bitmap = self.key_ptr_bitmap();
+            let v_bitmap = self.val_ptr_bitmap;
+            unsafe {
+                if k_bitmap != 0 {
+                    mink_rt_write_barrier_range(
+                        self.slot_key_ptr(slot),
+                        ptr::null(),
+                        self.key_size,
+                        k_bitmap,
+                    );
+                }
+                if v_bitmap != 0 {
+                    mink_rt_write_barrier_range(
+                        self.slot_val_ptr(slot),
+                        ptr::null(),
+                        self.val_size,
+                        v_bitmap,
+                    );
+                }
+            }
             self.states[slot] = SlotState::Tombstone;
             self.len -= 1;
         }
     }
+
+    fn trace(&self, out_ptrs: &mut Vec<usize>) {
+        let k_bitmap = self.key_ptr_bitmap();
+        let v_bitmap = self.val_ptr_bitmap;
+        if k_bitmap == 0 && v_bitmap == 0 {
+            return;
+        }
+        for (i, &state) in self.states.iter().enumerate() {
+            if state != SlotState::Occupied {
+                continue;
+            }
+            if k_bitmap != 0 {
+                trace_bitmap(self.slot_key_ptr(i) as usize, self.key_size, k_bitmap, out_ptrs);
+            }
+            if v_bitmap != 0 {
+                trace_bitmap(self.slot_val_ptr(i) as usize, self.val_size, v_bitmap, out_ptrs);
+            }
+        }
+    }
+}
+
+unsafe fn trace_mink_map(ptr: *mut u8, out_ptrs: &mut Vec<usize>) {
+    let m = unsafe { &*(ptr as *const MinkMap) };
+    m.trace(out_ptrs);
+}
+
+unsafe fn drop_mink_map(ptr: *mut u8) {
+    let _ = unsafe { Box::from_raw(ptr as *mut MinkMap) };
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -210,15 +265,31 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Allocates a new empty Mink map handle.
+/// Allocates a new empty GC-managed Mink map handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn mink_rt_map_new(key_size: i64, val_size: i64, key_kind: i64) -> *mut u8 {
-    let map = Box::new(MinkMap::new(
-        key_size.max(0) as usize,
-        val_size.max(0) as usize,
-        key_kind,
-    ));
-    Box::into_raw(map) as *mut u8
+pub extern "C" fn mink_rt_map_new(
+    key_size: i64,
+    val_size: i64,
+    key_kind: i64,
+    val_ptr_bitmap: u64,
+) -> *mut u8 {
+    maybe_trigger_gc_on_alloc();
+    let ksize = key_size.max(0) as usize;
+    let vsize = val_size.max(0) as usize;
+    let map = Box::new(MinkMap::new(ksize, vsize, key_kind, val_ptr_bitmap));
+    let raw = Box::into_raw(map) as *mut u8;
+    let approx = std::mem::size_of::<MinkMap>() + 8 * (ksize.max(1) + vsize.max(1) + 1);
+    {
+        let mut heap = global_heap().lock().expect("mink heap lock poisoned");
+        heap.register_custom(CustomGcObj {
+            ptr: raw,
+            approx_bytes: approx,
+            marked: false,
+            trace_fn: trace_mink_map,
+            drop_fn: drop_mink_map,
+        });
+    }
+    raw
 }
 
 /// Returns the number of live entries in `map`.

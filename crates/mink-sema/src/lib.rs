@@ -30,6 +30,8 @@ pub enum BuiltinCall {
     Cap,
     Append,
     Delete,
+    Close,
+    Gc,
     MacroIntrinsic(MacroIntrinsic),
 }
 
@@ -177,6 +179,7 @@ pub struct TypedPackage {
     pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
     pub stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
+    pub select_arm_locals: Vec<Option<LocalId>>,
 }
 
 /// Runs name resolution, cross-package import & casing visibility checks, local
@@ -280,6 +283,7 @@ pub fn check_package_with_mode(
         pattern_resolutions: vec![None; ast.patterns.len()],
         stmt_locals: vec![None; ast.stmts.len()],
         stmt_for_range_locals: vec![None; ast.stmts.len()],
+        select_arm_locals: vec![None; ast.select_arms.len()],
     };
     checker.collect_types();
     checker.resolve_interfaces();
@@ -317,6 +321,7 @@ pub fn check_package_with_mode(
         pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
         stmt_for_range_locals: checker.stmt_for_range_locals,
+        select_arm_locals: checker.select_arm_locals,
     };
 
     if !checker.diagnostics.has_errors() {
@@ -378,6 +383,7 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub(crate) stmt_locals: Vec<Option<LocalId>>,
     pub(crate) stmt_for_range_locals: Vec<Option<(Option<LocalId>, Option<LocalId>)>>,
+    pub(crate) select_arm_locals: Vec<Option<LocalId>>,
 }
 
 impl<'a> PackageChecker<'a> {
@@ -1302,6 +1308,14 @@ impl<'a> PackageChecker<'a> {
                         );
                     }
                     self.types.map_ty(key_ty, val_ty)
+                }
+            }
+            TypeKind::Chan(elem) => {
+                let elem_ty = self.resolve_type(elem, scope);
+                if elem_ty == TyId::ERROR {
+                    TyId::ERROR
+                } else {
+                    self.types.chan_ty(elem_ty)
                 }
             }
             TypeKind::Ptr(inner) => {

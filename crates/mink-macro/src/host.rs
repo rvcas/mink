@@ -202,6 +202,7 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
                 ExprKind::Call { .. } => "call",
                 ExprKind::GenericInst { .. } => "generic_inst",
                 ExprKind::MacroCall { .. } => "macro_call",
+                ExprKind::Recv(_) => "recv",
                 ExprKind::Try(_) => "try",
                 ExprKind::Error => "error",
             }

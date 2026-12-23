@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use mink_ast::{
     Ast, AttrId, BinaryOp, DeclId, DeclKind, ExprId, ExprKind, IdxRange, PackageUnit, ParamId,
-    PatternId, PatternKind, ReceiverKind, StmtId, StmtKind, TypeId, TypeKind, TypeParamId, UnaryOp,
+    PatternId, PatternKind, ReceiverKind, SelectArmKind, StmtId, StmtKind, TypeId, TypeKind,
+    TypeParamId, UnaryOp,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_lexer::{Token, TokenKind};
@@ -1309,6 +1310,14 @@ impl<'a> Parser<'a> {
                     self.default_ctx,
                 );
             }
+            TokenKind::Chan => {
+                let start = self.bump_span();
+                let elem = self.parse_type();
+                let end = self.ast.type_span(elem);
+                return self
+                    .ast
+                    .push_type(TypeKind::Chan(elem), start.merge(end), self.default_ctx);
+            }
             TokenKind::LParen => {
                 let start = self.bump_span();
                 let mut elems = Vec::new();
@@ -1484,7 +1493,9 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
+            TokenKind::Select => self.parse_select_stmt(),
             TokenKind::For => self.parse_for_stmt(),
+            TokenKind::Go => self.parse_go_stmt(),
             TokenKind::Defer => self.parse_defer_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Break => {
@@ -1536,6 +1547,15 @@ impl<'a> Parser<'a> {
                     self.expect_stmt_end();
                     self.ast.push_stmt(
                         StmtKind::Assign { target: lhs, value },
+                        span,
+                        self.default_ctx,
+                    )
+                } else if self.eat(TokenKind::LArrow) {
+                    let value = self.parse_expr(0);
+                    let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
+                    self.expect_stmt_end();
+                    self.ast.push_stmt(
+                        StmtKind::Send { chan: lhs, value },
                         span,
                         self.default_ctx,
                     )
@@ -1899,6 +1919,27 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // Also support `for range expr { ... }` with no bindings.
+        if self.eat(TokenKind::Range) {
+            let prev = self.allow_struct_lit;
+            self.allow_struct_lit = false;
+            let iter = self.parse_expr(0);
+            self.allow_struct_lit = prev;
+            let body = self.parse_block();
+            let end = self.ast.stmt_span(body);
+            self.skip_semis();
+            return self.ast.push_stmt(
+                StmtKind::ForRange {
+                    index_name: None,
+                    value_name: None,
+                    iter,
+                    body,
+                },
+                start.merge(end),
+                self.default_ctx,
+            );
+        }
+
         let cond = if self.at(TokenKind::LBrace) {
             None
         } else {
@@ -1917,6 +1958,121 @@ impl<'a> Parser<'a> {
             start.merge(end),
             self.default_ctx,
         )
+    }
+
+    fn parse_select_stmt(&mut self) -> StmtId {
+        let start = self.bump_span(); // `select`
+        let lbrace = self.current_span();
+        if !self.expect(TokenKind::LBrace, "expected `{` to start `select` block") {
+            return self
+                .ast
+                .push_stmt(StmtKind::Error, start.merge(lbrace), self.default_ctx);
+        }
+
+        let mut arms = Vec::new();
+        loop {
+            self.skip_semis();
+            if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                break;
+            }
+            let arm_start = self.current_span();
+            let kind = match self.peek() {
+                TokenKind::Ident(sym)
+                    if self.interner.resolve(sym) == "default"
+                        && self.peek_nth(1) == TokenKind::FatArrow =>
+                {
+                    self.bump_span();
+                    SelectArmKind::Default
+                }
+                TokenKind::Ident(sym) if self.peek_nth(1) == TokenKind::ColonEq => {
+                    let bspan = self.bump_span();
+                    self.bump_span(); // `:=`
+                    self.expect(
+                        TokenKind::LArrow,
+                        "expected `<-` after `:=` in `select` receive arm",
+                    );
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let chan = self.parse_expr(0);
+                    self.allow_struct_lit = prev;
+                    let binding = if sym == self.underscore {
+                        None
+                    } else {
+                        Some((sym, bspan))
+                    };
+                    SelectArmKind::Recv { binding, chan }
+                }
+                TokenKind::LArrow => {
+                    self.bump_span(); // `<-`
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let chan = self.parse_expr(0);
+                    self.allow_struct_lit = prev;
+                    SelectArmKind::Recv {
+                        binding: None,
+                        chan,
+                    }
+                }
+                _ => {
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let chan = self.parse_expr(0);
+                    self.allow_struct_lit = prev;
+                    self.expect(
+                        TokenKind::LArrow,
+                        "expected `<-` for send arm in `select`",
+                    );
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let value = self.parse_expr(0);
+                    self.allow_struct_lit = prev;
+                    SelectArmKind::Send { chan, value }
+                }
+            };
+
+            self.expect(TokenKind::FatArrow, "expected `=>` after `select` arm");
+            let body = self.parse_block();
+            let body_span = self.ast.stmt_span(body);
+            let aid = self.ast.push_select_arm(
+                kind,
+                body,
+                arm_start.merge(body_span),
+                self.default_ctx,
+            );
+            arms.push(aid);
+            let _ = self.eat(TokenKind::Comma);
+            self.skip_semis();
+        }
+
+        let end = if self.at(TokenKind::RBrace) {
+            self.bump_span()
+        } else {
+            let eof = self.current_span();
+            self.diagnostics.push(
+                Diagnostic::error("unclosed `select` statement")
+                    .with_code("E0107")
+                    .with_label(eof, "expected `}` before end of file")
+                    .with_secondary_label(lbrace, "`select` block opened here"),
+            );
+            eof
+        };
+        self.skip_semis();
+
+        let range = self.ast.push_select_arm_list(&arms);
+        self.ast.push_stmt(
+            StmtKind::Select { arms: range },
+            start.merge(end),
+            self.default_ctx,
+        )
+    }
+
+    fn parse_go_stmt(&mut self) -> StmtId {
+        let start = self.bump_span(); // `go`
+        let expr = self.parse_expr(0);
+        let end = self.ast.expr_span(expr);
+        self.expect_stmt_end();
+        self.ast
+            .push_stmt(StmtKind::Go { expr }, start.merge(end), self.default_ctx)
     }
 
     fn parse_defer_stmt(&mut self) -> StmtId {
@@ -2021,7 +2177,10 @@ impl<'a> Parser<'a> {
                             let first = self.kinds.get(self.pos + 1).copied().unwrap_or(TokenKind::Eof);
                             let starts_with_type = matches!(
                                 first,
-                                TokenKind::LBracket | TokenKind::Map | TokenKind::SelfUpper
+                                TokenKind::LBracket
+                                    | TokenKind::Map
+                                    | TokenKind::Chan
+                                    | TokenKind::SelfUpper
                             ) || matches!(first, TokenKind::Ident(s) if is_builtin_type_name(self.interner.resolve(s)));
                             if starts_with_type {
                                 return BracketKind::GenericInst;
@@ -2248,6 +2407,13 @@ impl<'a> Parser<'a> {
             TokenKind::Bang => self.parse_unary(UnaryOp::Not),
             TokenKind::Amp => self.parse_unary(UnaryOp::AddrOf),
             TokenKind::Star => self.parse_unary(UnaryOp::Deref),
+            TokenKind::LArrow => {
+                let start = self.bump_span();
+                let operand = self.parse_expr(11);
+                let end = self.ast.expr_span(operand);
+                self.ast
+                    .push_expr(ExprKind::Recv(operand), start.merge(end), self.default_ctx)
+            }
             TokenKind::LParen => self.parse_paren_or_tuple(),
             other => {
                 let span = self.current_span();

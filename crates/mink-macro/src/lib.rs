@@ -782,7 +782,30 @@ impl<'a> Expander<'a> {
                 self.expand_expr(pkg_id, target);
                 self.expand_expr(pkg_id, value);
             }
-            StmtKind::Expr(e) | StmtKind::Defer { expr: e } => self.expand_expr(pkg_id, e),
+            StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
+                self.expand_expr(pkg_id, e)
+            }
+            StmtKind::Send { chan, value } => {
+                self.expand_expr(pkg_id, chan);
+                self.expand_expr(pkg_id, value);
+            }
+            StmtKind::Select { arms } => {
+                let arm_ids: Vec<_> = self.ast.select_arm_slice(arms).to_vec();
+                for aid in arm_ids {
+                    match self.ast.select_arms.kind()[aid.index()] {
+                        mink_ast::SelectArmKind::Recv { chan, .. } => {
+                            self.expand_expr(pkg_id, chan);
+                        }
+                        mink_ast::SelectArmKind::Send { chan, value } => {
+                            self.expand_expr(pkg_id, chan);
+                            self.expand_expr(pkg_id, value);
+                        }
+                        mink_ast::SelectArmKind::Default => {}
+                    }
+                    let body = self.ast.select_arms.body()[aid.index()];
+                    self.expand_stmt(pkg_id, body);
+                }
+            }
             StmtKind::If {
                 cond,
                 then_block,
@@ -870,6 +893,7 @@ impl<'a> Expander<'a> {
             | ExprKind::Field { base, .. }
             | ExprKind::TupleIndex { base, .. }
             | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Recv(base)
             | ExprKind::Try(base) => self.expand_expr(pkg_id, base),
             ExprKind::Tuple(range) | ExprKind::SliceLit { elems: range, .. } => {
                 let ids = self.ast.expr_slice(range).to_vec();

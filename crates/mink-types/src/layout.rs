@@ -341,7 +341,7 @@ pub fn layout_of(
             field_offsets: Vec::new(),
             ptr_bitmap: 0,
         },
-        TyKind::Ptr(_) | TyKind::Map(_, _) => TypeLayout {
+        TyKind::Ptr(_) | TyKind::Map(_, _) | TyKind::Chan(_) => TypeLayout {
             size: 8,
             align: 8,
             field_offsets: Vec::new(),

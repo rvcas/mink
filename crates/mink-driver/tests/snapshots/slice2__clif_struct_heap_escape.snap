@@ -17,18 +17,58 @@ fn MakePoint(x int, y int) *Point {
 === clif ===
 ; fn MakePoint
 function u0:0(i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 8, align = 8
+    ss1 = explicit_slot 8, align = 8
+    ss2 = explicit_slot 48, align = 8
     gv0 = symbol colocated userextname0
-    sig0 = (i64, i64, i64) -> i64 system_v
-    fn0 = u0:1 sig0
+    gv1 = symbol colocated userextname1
+    gv2 = symbol colocated userextname3
+    sig0 = (i64) system_v
+    sig1 = (i64, i64, i64) -> i64 system_v
+    sig2 = () system_v
+    fn0 = u0:2 sig0
+    fn1 = u0:1 sig1
+    fn2 = u0:3 sig2
 
 block0(v0: i64, v1: i64):
-    v2 = symbol_value.i64 gv0
-    v3 = iconst.i64 16
-    v4 = iconst.i64 8
-    v5 = call fn0(v3, v4, v2)  ; v3 = 16, v4 = 8
-    store v0, v5
-    v6 = iconst.i64 8
-    v7 = iadd v5, v6  ; v6 = 8
-    store v1, v7
-    return v5
+    v2 = stack_addr.i64 ss0
+    v3 = iconst.i64 0
+    store v3, v2  ; v3 = 0
+    v4 = stack_addr.i64 ss1
+    v5 = iconst.i64 0
+    store v5, v4  ; v5 = 0
+    v6 = stack_addr.i64 ss2
+    v7 = iconst.i64 0
+    v8 = iconst.i64 2
+    store v7, v6  ; v7 = 0
+    store v8, v6+8  ; v8 = 2
+    v9 = stack_addr.i64 ss0
+    v10 = symbol_value.i64 gv0
+    store v9, v6+16
+    store v10, v6+24
+    v11 = stack_addr.i64 ss1
+    v12 = symbol_value.i64 gv1
+    store v11, v6+32
+    store v12, v6+40
+    call fn0(v6)
+    v13 = symbol_value.i64 gv2
+    v14 = iconst.i64 16
+    v15 = iconst.i64 8
+    v16 = call fn1(v14, v15, v13)  ; v14 = 16, v15 = 8
+    v17 = stack_addr.i64 ss0
+    store v16, v17
+    v18 = stack_addr.i64 ss0
+    v19 = load.i64 v18
+    store v0, v19
+    v20 = iconst.i64 8
+    v21 = iadd v19, v20  ; v20 = 8
+    store v1, v21
+    v22 = stack_addr.i64 ss0
+    v23 = load.i64 v22
+    v24 = stack_addr.i64 ss1
+    store v23, v24
+    v25 = stack_addr.i64 ss1
+    v26 = load.i64 v25
+    call fn2()
+    return v26
 }

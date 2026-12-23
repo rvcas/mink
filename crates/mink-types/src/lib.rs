@@ -236,6 +236,8 @@ pub enum TyKind {
     Slice(TyId),
     /// Reference-counted / GC-managed hash map handle (`*MinkMap`).
     Map(TyId, TyId),
+    /// GC-managed typed channel handle (`*MinkChan`).
+    Chan(TyId),
     Ptr(TyId),
     /// Struct instantiation: `Point` (`args = []`) or `Box[int]` (`args = [INT]`).
     Struct(StructId, Vec<TyId>),
@@ -441,6 +443,10 @@ impl TypeArena {
         self.intern(TyKind::Map(key, val))
     }
 
+    pub fn chan_ty(&mut self, elem: TyId) -> TyId {
+        self.intern(TyKind::Chan(elem))
+    }
+
     pub fn struct_ty(&mut self, sid: StructId, args: Vec<TyId>) -> TyId {
         self.intern(TyKind::Struct(sid, args))
     }
@@ -568,9 +574,10 @@ impl TypeArena {
     pub fn contains_param(&self, id: TyId) -> bool {
         match self.kind(id) {
             TyKind::Param(_, _) | TyKind::Assoc { .. } => true,
-            TyKind::Ptr(inner) | TyKind::Slice(inner) | TyKind::Option(inner) => {
-                self.contains_param(*inner)
-            }
+            TyKind::Ptr(inner)
+            | TyKind::Slice(inner)
+            | TyKind::Chan(inner)
+            | TyKind::Option(inner) => self.contains_param(*inner),
             TyKind::Map(k, v) | TyKind::Result(k, v) => {
                 self.contains_param(*k) || self.contains_param(*v)
             }
@@ -664,6 +671,10 @@ impl TypeArena {
                 self.display(*k, structs, enums, interfaces, interner),
                 self.display(*v, structs, enums, interfaces, interner)
             ),
+            TyKind::Chan(elem) => format!(
+                "chan {}",
+                self.display(*elem, structs, enums, interfaces, interner)
+            ),
             TyKind::Ptr(inner) => format!(
                 "*{}",
                 self.display(*inner, structs, enums, interfaces, interner)
@@ -755,6 +766,10 @@ impl TypeArena {
                 "map_{}_{}",
                 self.mangle(*k, structs, enums, interfaces, interner),
                 self.mangle(*v, structs, enums, interfaces, interner)
+            ),
+            TyKind::Chan(elem) => format!(
+                "chan_{}",
+                self.mangle(*elem, structs, enums, interfaces, interner)
             ),
             TyKind::Ptr(inner) => format!(
                 "ptr_{}",

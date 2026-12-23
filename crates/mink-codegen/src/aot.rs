@@ -12,8 +12,8 @@ use mink_mir::MirPackage;
 use mink_sema::{TyId, TyKind, TypeArena};
 
 use crate::lower::{
-    declare_all_functions, declare_all_vtables, declare_runtime_helpers, define_all_vtables,
-    lower_function,
+    declare_all_functions, declare_all_go_thunks, declare_all_vtables, declare_runtime_helpers,
+    define_all_go_thunks, define_all_vtables, lower_function,
 };
 
 fn make_object_module(diagnostics: &mut DiagnosticBag) -> Option<ObjectModule> {
@@ -65,6 +65,7 @@ pub fn emit_clif_text(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> 
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
     let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
+    let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
@@ -82,6 +83,7 @@ pub fn emit_clif_text(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) -> 
             &mut module,
             &func_ids,
             &vtable_ids,
+            &go_thunks,
             &rt,
             &mut ctx,
             &mut fb_ctx,
@@ -98,6 +100,7 @@ pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) 
     let mut module = make_object_module(diagnostics)?;
     let func_ids = declare_all_functions(pkg, &mut module, diagnostics)?;
     let vtable_ids = declare_all_vtables(pkg, &mut module, diagnostics)?;
+    let go_thunks = declare_all_go_thunks(pkg, &mut module, diagnostics)?;
     let rt = declare_runtime_helpers(&mut module, diagnostics)?;
 
     let mut ctx = module.make_context();
@@ -111,6 +114,7 @@ pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) 
             &mut module,
             &func_ids,
             &vtable_ids,
+            &go_thunks,
             &rt,
             &mut ctx,
             &mut fb_ctx,
@@ -132,6 +136,15 @@ pub fn compile_to_object(pkg: &mut MirPackage, diagnostics: &mut DiagnosticBag) 
         &mut module,
         &func_ids,
         &vtable_ids,
+        &mut ctx,
+        &mut fb_ctx,
+        diagnostics,
+    )?;
+    define_all_go_thunks(
+        pkg,
+        &mut module,
+        &func_ids,
+        &go_thunks,
         &mut ctx,
         &mut fb_ctx,
         diagnostics,

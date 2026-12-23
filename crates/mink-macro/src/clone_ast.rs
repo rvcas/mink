@@ -198,6 +198,10 @@ pub(crate) fn clone_expr(ast: &mut Ast, id: ExprId) -> ExprId {
                 args: new_args,
             }
         }
+        ExprKind::Recv(inner) => {
+            let ni = clone_expr(ast, inner);
+            ExprKind::Recv(ni)
+        }
         ExprKind::Try(inner) => {
             let ni = clone_expr(ast, inner);
             ExprKind::Try(ni)
@@ -325,7 +329,9 @@ pub(crate) fn decl_uses_ast_type(ast: &Ast, decl_id: DeclId, interner: &Interner
 fn type_mentions_ast(ast: &Ast, ty: TypeId, interner: &Interner) -> bool {
     match ast.type_kind(ty) {
         TypeKind::Named(sym) => interner.resolve(sym) == "Ast",
-        TypeKind::Ptr(inner) | TypeKind::Slice(inner) => type_mentions_ast(ast, inner, interner),
+        TypeKind::Ptr(inner) | TypeKind::Slice(inner) | TypeKind::Chan(inner) => {
+            type_mentions_ast(ast, inner, interner)
+        }
         TypeKind::Map { key, val } => {
             type_mentions_ast(ast, key, interner) || type_mentions_ast(ast, val, interner)
         }
@@ -417,7 +423,9 @@ fn collect_type_names(ast: &Ast, ty: TypeId, out: &mut HashSet<Symbol>) {
             collect_type_names(ast, base, out);
             out.insert(name);
         }
-        TypeKind::Ptr(inner) | TypeKind::Slice(inner) => collect_type_names(ast, inner, out),
+        TypeKind::Ptr(inner) | TypeKind::Slice(inner) | TypeKind::Chan(inner) => {
+            collect_type_names(ast, inner, out)
+        }
         TypeKind::Map { key, val } => {
             collect_type_names(ast, key, out);
             collect_type_names(ast, val, out);
@@ -443,7 +451,28 @@ fn collect_stmt_names(ast: &Ast, id: StmtId, out: &mut HashSet<Symbol>) {
             collect_expr_names(ast, target, out);
             collect_expr_names(ast, value, out);
         }
-        StmtKind::Expr(e) | StmtKind::Defer { expr: e } => collect_expr_names(ast, e, out),
+        StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
+            collect_expr_names(ast, e, out)
+        }
+        StmtKind::Send { chan, value } => {
+            collect_expr_names(ast, chan, out);
+            collect_expr_names(ast, value, out);
+        }
+        StmtKind::Select { arms } => {
+            for &aid in ast.select_arm_slice(arms) {
+                match ast.select_arms.kind()[aid.index()] {
+                    mink_ast::SelectArmKind::Recv { chan, .. } => {
+                        collect_expr_names(ast, chan, out);
+                    }
+                    mink_ast::SelectArmKind::Send { chan, value } => {
+                        collect_expr_names(ast, chan, out);
+                        collect_expr_names(ast, value, out);
+                    }
+                    mink_ast::SelectArmKind::Default => {}
+                }
+                collect_stmt_names(ast, ast.select_arms.body()[aid.index()], out);
+            }
+        }
         StmtKind::If {
             cond,
             then_block,
@@ -573,6 +602,7 @@ fn collect_expr_names(ast: &Ast, id: ExprId, out: &mut HashSet<Symbol>) {
         }
         ExprKind::TupleIndex { base, .. }
         | ExprKind::Unary { operand: base, .. }
+        | ExprKind::Recv(base)
         | ExprKind::Try(base) => collect_expr_names(ast, base, out),
         ExprKind::MethodCall {
             receiver,
@@ -628,7 +658,22 @@ fn stmt_contains_macro_call(ast: &Ast, id: StmtId) -> bool {
         StmtKind::Assign { target, value } => {
             expr_contains_macro_call(ast, target) || expr_contains_macro_call(ast, value)
         }
-        StmtKind::Expr(e) | StmtKind::Defer { expr: e } => expr_contains_macro_call(ast, e),
+        StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
+            expr_contains_macro_call(ast, e)
+        }
+        StmtKind::Send { chan, value } => {
+            expr_contains_macro_call(ast, chan) || expr_contains_macro_call(ast, value)
+        }
+        StmtKind::Select { arms } => ast.select_arm_slice(arms).iter().any(|&a| {
+            let arm_hit = match ast.select_arms.kind()[a.index()] {
+                mink_ast::SelectArmKind::Recv { chan, .. } => expr_contains_macro_call(ast, chan),
+                mink_ast::SelectArmKind::Send { chan, value } => {
+                    expr_contains_macro_call(ast, chan) || expr_contains_macro_call(ast, value)
+                }
+                mink_ast::SelectArmKind::Default => false,
+            };
+            arm_hit || stmt_contains_macro_call(ast, ast.select_arms.body()[a.index()])
+        }),
         StmtKind::If {
             cond,
             then_block,
@@ -664,6 +709,7 @@ fn expr_contains_macro_call(ast: &Ast, id: ExprId) -> bool {
         | ExprKind::Field { base, .. }
         | ExprKind::TupleIndex { base, .. }
         | ExprKind::Unary { operand: base, .. }
+        | ExprKind::Recv(base)
         | ExprKind::Try(base) => expr_contains_macro_call(ast, base),
         ExprKind::Tuple(r) | ExprKind::SliceLit { elems: r, .. } => ast
             .expr_slice(r)

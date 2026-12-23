@@ -1,0 +1,123 @@
+---
+source: crates/mink-driver/tests/slice7.rs
+---
+=== source ===
+package main
+
+fn Worker(inCh chan int, outCh chan int) {
+    for v := range inCh {
+        outCh <- v * 2
+    }
+    close(outCh)
+}
+
+fn Demo() int {
+    a := make(chan int)
+    b := make(chan int, 4)
+    go Worker(a, b)
+    a <- 21
+    close(a)
+    got := <-b
+    for range b {
+        gc()
+    }
+    select {
+        v := <-b => {
+            match v {
+                Some(x) => { return x }
+                None => { return 0 }
+            }
+        }
+        <-a => { return 1 }
+        b <- 9 => { return 2 }
+        default => {
+            match got {
+                Some(x) => { return x }
+                None => { return -1 }
+            }
+        }
+    }
+}
+
+=== ast ===
+Package main
+  Func Worker(inCh chan int, outCh chan int)
+    Block
+      ForRange v
+        Ident(inCh)
+        Block
+          Send
+            Ident(outCh)
+            Binary(*)
+              Ident(v)
+              Int(2)
+      ExprStmt
+        Call
+          Ident(close)
+          Ident(outCh)
+  Func Demo() -> int
+    Block
+      ShortVarDecl a
+        Make chan int
+      ShortVarDecl b
+        Make chan int
+          Int(4)
+      Go
+        Call
+          Ident(Worker)
+          Ident(a)
+          Ident(b)
+      Send
+        Ident(a)
+        Int(21)
+      ExprStmt
+        Call
+          Ident(close)
+          Ident(a)
+      ShortVarDecl got
+        Recv(<-)
+          Ident(b)
+      ForRange _
+        Ident(b)
+        Block
+          ExprStmt
+            Call
+              Ident(gc)
+      Select
+        Recv v := <-
+          Ident(b)
+          Block
+            Match
+              Ident(v)
+              Arm Some(x)
+                Block
+                  Return
+                    Ident(x)
+              Arm None
+                Block
+                  Return
+                    Int(0)
+        Recv <-
+          Ident(a)
+          Block
+            Return
+              Int(1)
+        Send
+          Ident(b)
+          Int(9)
+          Block
+            Return
+              Int(2)
+        Default
+          Block
+            Match
+              Ident(got)
+              Arm Some(x)
+                Block
+                  Return
+                    Ident(x)
+              Arm None
+                Block
+                  Return
+                    Unary(-)
+                      Int(1)

@@ -258,6 +258,14 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     self.pkg.types.map_ty(rk, rv)
                 }
             }
+            TyKind::Chan(elem) => {
+                let r = self.resolve_ty(elem);
+                if r == elem {
+                    ty
+                } else {
+                    self.pkg.types.chan_ty(r)
+                }
+            }
             TyKind::Option(inner) => {
                 let r = self.resolve_ty(inner);
                 if r == inner {
@@ -382,6 +390,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 let k = self.unify(ka, kb).map_err(|_| (a, b))?;
                 let v = self.unify(va, vb).map_err(|_| (a, b))?;
                 Ok(self.pkg.types.map_ty(k, v))
+            }
+            (TyKind::Chan(ea), TyKind::Chan(eb)) => {
+                let inner = self.unify(ea, eb).map_err(|_| (a, b))?;
+                Ok(self.pkg.types.chan_ty(inner))
             }
             (TyKind::Option(oa), TyKind::Option(ob)) => {
                 let inner = self.unify(oa, ob).map_err(|_| (a, b))?;
@@ -600,6 +612,162 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.check_expr(expr, None);
                 false
             }
+            StmtKind::Go { expr } => {
+                let is_call = matches!(
+                    self.pkg.ast.expr_kind(expr),
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+                );
+                self.check_expr(expr, None);
+                if !is_call
+                    || self.pkg.expr_enum_inits[expr.index()].is_some()
+                    || self.pkg.expr_builtins[expr.index()].is_some()
+                {
+                    let span = self.pkg.ast.expr_span(expr);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("`go` requires a function or method call")
+                            .with_code("E0280")
+                            .with_label(span, "expected a function or method call"),
+                    );
+                }
+                false
+            }
+            StmtKind::Send { chan, value } => {
+                let chan_ty = self.check_expr(chan, None);
+                let chan_ty = self.resolve_ty(chan_ty);
+                match *self.pkg.types.kind(chan_ty) {
+                    TyKind::Chan(elem_ty) => {
+                        let actual = self.check_expr(value, Some(elem_ty));
+                        if let Err((exp, got)) = self.check_assignable(value, elem_ty, actual) {
+                            let vspan = self.pkg.ast.expr_span(value);
+                            let exp_s = self.pkg.ty_name(exp);
+                            let got_s = self.pkg.ty_name(got);
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot send `{got_s}` on channel of type `chan {exp_s}`"
+                                ))
+                                .with_code("E0206")
+                                .with_label(vspan, format!("expected `{exp_s}`, found `{got_s}`")),
+                            );
+                        }
+                    }
+                    TyKind::Error => {
+                        let _ = self.check_expr(value, None);
+                    }
+                    _ => {
+                        let _ = self.check_expr(value, None);
+                        let cspan = self.pkg.ast.expr_span(chan);
+                        let ts = self.pkg.ty_name(chan_ty);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!("cannot send to non-channel type `{ts}`"))
+                                .with_code("E0281")
+                                .with_label(cspan, "expected a channel `chan T`"),
+                        );
+                    }
+                }
+                false
+            }
+            StmtKind::Select { arms } => {
+                let arm_ids: Vec<_> = self.pkg.ast.select_arm_slice(arms).to_vec();
+                let mut all_arms_return = !arm_ids.is_empty();
+                let mut default_span: Option<Span> = None;
+
+                for aid in arm_ids {
+                    let kind = self.pkg.ast.select_arms.kind()[aid.index()];
+                    let body = self.pkg.ast.select_arms.body()[aid.index()];
+                    let arm_span = self.pkg.ast.select_arms.span()[aid.index()];
+                    let arm_ctx = self.pkg.ast.select_arms.context()[aid.index()];
+                    self.scopes.push(HashMap::new());
+                    match kind {
+                        mink_ast::SelectArmKind::Recv { binding, chan } => {
+                            let chan_ty = self.check_expr(chan, None);
+                            let chan_ty = self.resolve_ty(chan_ty);
+                            let recv_ty = match *self.pkg.types.kind(chan_ty) {
+                                TyKind::Chan(elem_ty) => self.pkg.types.option_ty(elem_ty),
+                                TyKind::Error => TyId::ERROR,
+                                _ => {
+                                    let cspan = self.pkg.ast.expr_span(chan);
+                                    let ts = self.pkg.ty_name(chan_ty);
+                                    self.pkg.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "cannot receive from non-channel type `{ts}`"
+                                        ))
+                                        .with_code("E0281")
+                                        .with_label(cspan, "expected a channel `chan T`"),
+                                    );
+                                    TyId::ERROR
+                                }
+                            };
+                            if let Some((sym, bspan)) = binding {
+                                let lid = self.define_local(sym, recv_ty, bspan);
+                                if let Some(scope) = self.scopes.last_mut() {
+                                    scope.insert((sym, arm_ctx), lid);
+                                }
+                                self.pkg.select_arm_locals[aid.index()] = Some(lid);
+                            }
+                        }
+                        mink_ast::SelectArmKind::Send { chan, value } => {
+                            let chan_ty = self.check_expr(chan, None);
+                            let chan_ty = self.resolve_ty(chan_ty);
+                            match *self.pkg.types.kind(chan_ty) {
+                                TyKind::Chan(elem_ty) => {
+                                    let actual = self.check_expr(value, Some(elem_ty));
+                                    if let Err((exp, got)) =
+                                        self.check_assignable(value, elem_ty, actual)
+                                    {
+                                        let vspan = self.pkg.ast.expr_span(value);
+                                        let exp_s = self.pkg.ty_name(exp);
+                                        let got_s = self.pkg.ty_name(got);
+                                        self.pkg.diagnostics.push(
+                                            Diagnostic::error(format!(
+                                                "cannot send `{got_s}` on channel of type `chan {exp_s}`"
+                                            ))
+                                            .with_code("E0206")
+                                            .with_label(
+                                                vspan,
+                                                format!("expected `{exp_s}`, found `{got_s}`"),
+                                            ),
+                                        );
+                                    }
+                                }
+                                TyKind::Error => {
+                                    let _ = self.check_expr(value, None);
+                                }
+                                _ => {
+                                    let _ = self.check_expr(value, None);
+                                    let cspan = self.pkg.ast.expr_span(chan);
+                                    let ts = self.pkg.ty_name(chan_ty);
+                                    self.pkg.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "cannot send to non-channel type `{ts}`"
+                                        ))
+                                        .with_code("E0281")
+                                        .with_label(cspan, "expected a channel `chan T`"),
+                                    );
+                                }
+                            }
+                        }
+                        mink_ast::SelectArmKind::Default => {
+                            if let Some(prev) = default_span {
+                                self.pkg.diagnostics.push(
+                                    Diagnostic::error("duplicate `default` arm in `select`")
+                                        .with_code("E0283")
+                                        .with_label(arm_span, "duplicate `default` arm")
+                                        .with_secondary_label(prev, "first `default` arm here"),
+                                );
+                            } else {
+                                default_span = Some(arm_span);
+                            }
+                        }
+                    }
+                    let arm_returns = self.check_stmt(body);
+                    if !arm_returns {
+                        all_arms_return = false;
+                    }
+                    self.scopes.pop();
+                }
+
+                all_arms_return
+            }
             StmtKind::Defer { expr } => {
                 let is_call = matches!(
                     self.pkg.ast.expr_kind(expr),
@@ -705,37 +873,90 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             } => {
                 let iter_ty = self.check_expr(iter, None);
                 let iter_ty = self.resolve_ty(iter_ty);
-                let elem_ty = match *self.pkg.types.kind(iter_ty) {
-                    TyKind::Slice(elem) => elem,
-                    TyKind::String => TyId::U8,
-                    TyKind::Error => TyId::ERROR,
+                let stmt_ctx = self.pkg.ast.stmt_context(id);
+                self.scopes.push(HashMap::new());
+                let (idx_lid, val_lid) = match *self.pkg.types.kind(iter_ty) {
+                    TyKind::Chan(elem_ty) => {
+                        if let Some((_, vspan)) = value_name {
+                            self.pkg.diagnostics.push(
+                                Diagnostic::error(
+                                    "`for ... range` over a channel takes at most one variable",
+                                )
+                                .with_code("E0284")
+                                .with_label(vspan, "unexpected second iteration variable"),
+                            );
+                        }
+                        let v_lid = index_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, elem_ty, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        (v_lid, None)
+                    }
+                    TyKind::Slice(elem) => {
+                        let i_lid = index_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, TyId::INT, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        let v_lid = value_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, elem, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        (i_lid, v_lid)
+                    }
+                    TyKind::String => {
+                        let i_lid = index_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, TyId::INT, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        let v_lid = value_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, TyId::U8, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        (i_lid, v_lid)
+                    }
+                    TyKind::Error => {
+                        let i_lid = index_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, TyId::ERROR, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        let v_lid = value_name.map(|(sym, sp)| {
+                            let lid = self.define_local(sym, TyId::ERROR, sp);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert((sym, stmt_ctx), lid);
+                            }
+                            lid
+                        });
+                        (i_lid, v_lid)
+                    }
                     _ => {
                         let span = self.pkg.ast.expr_span(iter);
                         let ts = self.pkg.ty_name(iter_ty);
                         self.pkg.diagnostics.push(
                             Diagnostic::error(format!("cannot `range` over type `{ts}`"))
                                 .with_code("E0264")
-                                .with_label(span, "expected a slice `[]T` or `string`"),
+                                .with_label(span, "expected a slice `[]T`, `string`, or `chan T`"),
                         );
-                        TyId::ERROR
+                        (None, None)
                     }
                 };
-                let stmt_ctx = self.pkg.ast.stmt_context(id);
-                self.scopes.push(HashMap::new());
-                let idx_lid = index_name.map(|(sym, sp)| {
-                    let lid = self.define_local(sym, TyId::INT, sp);
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert((sym, stmt_ctx), lid);
-                    }
-                    lid
-                });
-                let val_lid = value_name.map(|(sym, sp)| {
-                    let lid = self.define_local(sym, elem_ty, sp);
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert((sym, stmt_ctx), lid);
-                    }
-                    lid
-                });
                 self.pkg.stmt_for_range_locals[id.index()] = Some((idx_lid, val_lid));
                 self.loop_depth += 1;
                 self.check_stmt(body);
@@ -1125,6 +1346,12 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 .match_arm_slice(arms)
                 .iter()
                 .any(|&a| self.contains_break(self.pkg.ast.match_arms.body()[a.index()])),
+            StmtKind::Select { arms } => self
+                .pkg
+                .ast
+                .select_arm_slice(arms)
+                .iter()
+                .any(|&a| self.contains_break(self.pkg.ast.select_arms.body()[a.index()])),
             StmtKind::For { .. } | StmtKind::ForRange { .. } => false,
             _ => false,
         }
@@ -1266,6 +1493,26 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 );
                 TyId::ERROR
             }
+            ExprKind::Recv(inner) => {
+                let ch_ty = self.check_expr(inner, None);
+                let ch_ty = self.resolve_ty(ch_ty);
+                match *self.pkg.types.kind(ch_ty) {
+                    TyKind::Chan(elem_ty) => self.pkg.types.option_ty(elem_ty),
+                    TyKind::Error => TyId::ERROR,
+                    _ => {
+                        let span = self.pkg.ast.expr_span(inner);
+                        let ts = self.pkg.ty_name(ch_ty);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot receive from non-channel type `{ts}`"
+                            ))
+                            .with_code("E0281")
+                            .with_label(span, "expected a channel `chan T`"),
+                        );
+                        TyId::ERROR
+                    }
+                }
+            }
             ExprKind::Try(inner) => self.check_try(id, inner),
             ExprKind::Error => TyId::ERROR,
         };
@@ -1401,6 +1648,24 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 }
                 ty
             }
+            TyKind::Chan(_) => {
+                if let Some(cap_expr) = cap {
+                    let cap_ty = self.check_expr(cap_expr, Some(TyId::INT));
+                    if let Err((exp, got)) = self.unify(TyId::INT, cap_ty) {
+                        let cspan = self.pkg.ast.expr_span(cap_expr);
+                        let exp_s = self.pkg.ty_name(exp);
+                        let got_s = self.pkg.ty_name(got);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`make` channel buffer size must be `int`, found `{got_s}`"
+                            ))
+                            .with_code("E0206")
+                            .with_label(cspan, format!("expected `{exp_s}`, found `{got_s}`")),
+                        );
+                    }
+                }
+                ty
+            }
             TyKind::Error => TyId::ERROR,
             _ => {
                 let ts = self.pkg.ty_name(ty);
@@ -1409,7 +1674,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         .with_code("E0263")
                         .with_label(
                             self.pkg.ast.type_span(ty_id),
-                            "expected a slice `[]T` or map `map[K]V`",
+                            "expected a slice `[]T`, map `map[K]V`, or channel `chan T`",
                         ),
                 );
                 if let Some(c) = cap {
@@ -3039,7 +3304,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     if arg_ty != TyId::ERROR
                         && !matches!(
                             self.pkg.types.kind(arg_ty),
-                            TyKind::Slice(_) | TyKind::String | TyKind::Map(_, _)
+                            TyKind::Slice(_) | TyKind::String | TyKind::Map(_, _) | TyKind::Chan(_)
                         )
                     {
                         let s = self.pkg.ty_name(arg_ty);
@@ -3048,7 +3313,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                 .with_code("E0263")
                                 .with_label(
                                     self.pkg.ast.expr_span(arg_ids[0]),
-                                    "expected a slice, `string`, or map",
+                                    "expected a slice, `string`, map, or channel",
                                 ),
                         );
                     }
@@ -3073,7 +3338,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let arg_ty = self.check_expr(arg_ids[0], None);
                     let arg_ty = self.resolve_ty(arg_ty);
                     if arg_ty != TyId::ERROR
-                        && !matches!(self.pkg.types.kind(arg_ty), TyKind::Slice(_))
+                        && !matches!(self.pkg.types.kind(arg_ty), TyKind::Slice(_) | TyKind::Chan(_))
                     {
                         let s = self.pkg.ty_name(arg_ty);
                         self.pkg.diagnostics.push(
@@ -3081,12 +3346,65 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                 .with_code("E0263")
                                 .with_label(
                                     self.pkg.ast.expr_span(arg_ids[0]),
-                                    "expected a slice `[]T`",
+                                    "expected a slice `[]T` or channel `chan T`",
                                 ),
                         );
                     }
                     self.pkg.expr_builtins[call_id.index()] = Some(BuiltinCall::Cap);
                     return TyId::INT;
+                }
+                "close" => {
+                    if arg_ids.len() != 1 {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`close` expects 1 argument, found {}",
+                                arg_ids.len()
+                            ))
+                            .with_code("E0215")
+                            .with_label(call_span, "expected `close(ch)`"),
+                        );
+                        for a in arg_ids {
+                            self.check_expr(a, None);
+                        }
+                        return TyId::ERROR;
+                    }
+                    let arg_ty = self.check_expr(arg_ids[0], None);
+                    let arg_ty = self.resolve_ty(arg_ty);
+                    if arg_ty != TyId::ERROR
+                        && !matches!(self.pkg.types.kind(arg_ty), TyKind::Chan(_))
+                    {
+                        let s = self.pkg.ty_name(arg_ty);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot `close` non-channel type `{s}`"
+                            ))
+                            .with_code("E0282")
+                            .with_label(
+                                self.pkg.ast.expr_span(arg_ids[0]),
+                                "expected a channel `chan T`",
+                            ),
+                        );
+                    }
+                    self.pkg.expr_builtins[call_id.index()] = Some(BuiltinCall::Close);
+                    return TyId::UNIT;
+                }
+                "gc" => {
+                    if !arg_ids.is_empty() {
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`gc` expects 0 arguments, found {}",
+                                arg_ids.len()
+                            ))
+                            .with_code("E0285")
+                            .with_label(call_span, "expected `gc()`"),
+                        );
+                        for a in arg_ids {
+                            self.check_expr(a, None);
+                        }
+                        return TyId::ERROR;
+                    }
+                    self.pkg.expr_builtins[call_id.index()] = Some(BuiltinCall::Gc);
+                    return TyId::UNIT;
                 }
                 "append" => {
                     if arg_ids.len() < 2 {

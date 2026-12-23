@@ -23,6 +23,10 @@ pub fn substitute_ty(
             let sv = substitute_ty(types, v, type_args, impls);
             types.map_ty(sk, sv)
         }
+        TyKind::Chan(elem) => {
+            let s = substitute_ty(types, elem, type_args, impls);
+            types.chan_ty(s)
+        }
         TyKind::Option(inner) => {
             let s = substitute_ty(types, inner, type_args, impls);
             types.option_ty(s)
@@ -104,6 +108,7 @@ fn match_ty_inner(
         }
         (TyKind::Ptr(pa), TyKind::Ptr(pb))
         | (TyKind::Slice(pa), TyKind::Slice(pb))
+        | (TyKind::Chan(pa), TyKind::Chan(pb))
         | (TyKind::Option(pa), TyKind::Option(pb)) => match_ty_inner(types, *pa, *pb, bindings),
         (TyKind::Map(ka, va), TyKind::Map(kb, vb))
         | (TyKind::Result(ka, va), TyKind::Result(kb, vb)) => {
@@ -186,6 +191,10 @@ pub fn substitute_self_and_assoc(
             let sk = substitute_self_and_assoc(types, k, target_ty, interface, assoc_map);
             let sv = substitute_self_and_assoc(types, v, target_ty, interface, assoc_map);
             types.map_ty(sk, sv)
+        }
+        TyKind::Chan(elem) => {
+            let s = substitute_self_and_assoc(types, elem, target_ty, interface, assoc_map);
+            types.chan_ty(s)
         }
         TyKind::Option(inner) => {
             let s = substitute_self_and_assoc(types, inner, target_ty, interface, assoc_map);

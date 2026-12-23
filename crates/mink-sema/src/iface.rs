@@ -672,7 +672,7 @@ fn find_non_object_safe_ty(
             "method `{method_name}` uses associated type `{}`",
             interner.resolve(*name)
         )),
-        TyKind::Ptr(inner) | TyKind::Slice(inner) | TyKind::Option(inner) => {
+        TyKind::Ptr(inner) | TyKind::Slice(inner) | TyKind::Chan(inner) | TyKind::Option(inner) => {
             find_non_object_safe_ty(*inner, method_name, types, interner)
         }
         TyKind::Map(k, v) | TyKind::Result(k, v) => {

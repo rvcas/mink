@@ -71,6 +71,7 @@ impl MirPackage {
             TyKind::Ptr(inner) => format!("*{}", self.format_ty(*inner)),
             TyKind::Slice(elem) => format!("[]{}", self.format_ty(*elem)),
             TyKind::Map(k, v) => format!("map[{}]{}", self.format_ty(*k), self.format_ty(*v)),
+            TyKind::Chan(elem) => format!("chan {}", self.format_ty(*elem)),
             TyKind::Struct(sid, args) => {
                 if args.is_empty() {
                     format!("struct#{}", sid.0)
@@ -154,6 +155,30 @@ pub struct BasicBlock {
 }
 
 #[derive(Debug, Clone)]
+pub enum GoTarget {
+    Direct(MonoFuncId),
+    Dynamic {
+        receiver: Operand,
+        interface: InterfaceId,
+        method_idx: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum MirSelectCase {
+    Recv {
+        chan: Operand,
+        elem_ty: TyId,
+        dst: Option<LocalId>,
+    },
+    Send {
+        chan: Operand,
+        value: Operand,
+        elem_ty: TyId,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum MirStmt {
     HeapAlloc {
         dst: LocalId,
@@ -175,6 +200,20 @@ pub enum MirStmt {
         key: Operand,
         key_ty: TyId,
     },
+    GoSpawn {
+        target: GoTarget,
+        args: Vec<Operand>,
+        arg_tys: Vec<TyId>,
+    },
+    ChanSend {
+        chan: Operand,
+        value: Operand,
+        elem_ty: TyId,
+    },
+    ChanClose {
+        chan: Operand,
+    },
+    GcCollect,
     MacroIntrinsicVoid {
         kind: MacroIntrinsic,
         args: Vec<Operand>,
@@ -243,6 +282,7 @@ pub enum Rvalue {
     },
     Cap {
         target: Operand,
+        target_ty: TyId,
     },
     MapNew {
         key_ty: TyId,
@@ -253,6 +293,18 @@ pub enum Rvalue {
         key: Operand,
         key_ty: TyId,
         val_ty: TyId,
+    },
+    ChanNew {
+        elem_ty: TyId,
+        cap: Operand,
+    },
+    ChanRecv {
+        chan: Operand,
+        elem_ty: TyId,
+    },
+    Select {
+        cases: Vec<MirSelectCase>,
+        has_default: bool,
     },
     MacroIntrinsic {
         kind: MacroIntrinsic,
@@ -445,6 +497,12 @@ fn collect_defer_stmts(ast: &Ast, stmt: StmtId, out: &mut Vec<StmtId>) {
         StmtKind::Match { arms, .. } => {
             for &aid in ast.match_arm_slice(arms) {
                 let body = ast.match_arms.body()[aid.index()];
+                collect_defer_stmts(ast, body, out);
+            }
+        }
+        StmtKind::Select { arms } => {
+            for &aid in ast.select_arm_slice(arms) {
+                let body = ast.select_arms.body()[aid.index()];
                 collect_defer_stmts(ast, body, out);
             }
         }
@@ -731,6 +789,134 @@ impl<'a> FnBuilder<'a> {
             StmtKind::Expr(expr) => {
                 let _ = self.lower_expr(expr);
             }
+            StmtKind::Go { expr } => {
+                self.lower_go_stmt(expr);
+            }
+            StmtKind::Send { chan, value } => {
+                let chan_ty = self.expr_ty(chan);
+                let elem_ty = match *self.types.kind(chan_ty) {
+                    TyKind::Chan(e) => e,
+                    _ => TyId::ERROR,
+                };
+                let ch_op = self.lower_expr(chan);
+                let val_op = self.lower_expr(value);
+                self.push_stmt(MirStmt::ChanSend {
+                    chan: ch_op,
+                    value: val_op,
+                    elem_ty,
+                });
+            }
+            StmtKind::Select { arms } => {
+                let arm_ids: Vec<_> = self.ast.select_arm_slice(arms).to_vec();
+                let mut cases = Vec::new();
+                let mut case_bodies = Vec::new();
+                let mut default_body = None;
+
+                for aid in arm_ids {
+                    let body = self.ast.select_arms.body()[aid.index()];
+                    match self.ast.select_arms.kind()[aid.index()] {
+                        mink_ast::SelectArmKind::Recv { chan, .. } => {
+                            let chan_ty = self.expr_ty(chan);
+                            let elem_ty = match *self.types.kind(chan_ty) {
+                                TyKind::Chan(e) => e,
+                                _ => TyId::ERROR,
+                            };
+                            let ch_op = self.lower_expr(chan);
+                            let dst = self.typed.select_arm_locals[aid.index()];
+                            if let Some(lid) = dst
+                                && self.locals[lid.index()].storage == Storage::Heap
+                            {
+                                let l_ty = self.locals[lid.index()].ty;
+                                let layout = layout_of(
+                                    l_ty,
+                                    self.types,
+                                    &self.typed.structs,
+                                    &self.typed.enums,
+                                );
+                                self.push_stmt(MirStmt::HeapAlloc { dst: lid, layout });
+                            }
+                            cases.push(MirSelectCase::Recv {
+                                chan: ch_op,
+                                elem_ty,
+                                dst,
+                            });
+                            case_bodies.push(body);
+                        }
+                        mink_ast::SelectArmKind::Send { chan, value } => {
+                            let chan_ty = self.expr_ty(chan);
+                            let elem_ty = match *self.types.kind(chan_ty) {
+                                TyKind::Chan(e) => e,
+                                _ => TyId::ERROR,
+                            };
+                            let ch_op = self.lower_expr(chan);
+                            let val_op = self.lower_expr(value);
+                            cases.push(MirSelectCase::Send {
+                                chan: ch_op,
+                                value: val_op,
+                                elem_ty,
+                            });
+                            case_bodies.push(body);
+                        }
+                        mink_ast::SelectArmKind::Default => {
+                            default_body = Some(body);
+                        }
+                    }
+                }
+
+                let winner_local = self.new_temp(TyId::INT);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(winner_local),
+                    rvalue: Rvalue::Select {
+                        cases,
+                        has_default: default_body.is_some(),
+                    },
+                });
+
+                let merge_bb = self.new_block();
+                let mut any_reaches_merge = false;
+
+                for (idx, body) in case_bodies.into_iter().enumerate() {
+                    let arm_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    let cmp_tmp = self.new_temp(TyId::BOOL);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(cmp_tmp),
+                        rvalue: Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Operand::Place(Place::local(winner_local)),
+                            rhs: Operand::ConstInt(idx as i64, TyId::INT),
+                        },
+                    });
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Place(Place::local(cmp_tmp)),
+                        then_bb: arm_bb,
+                        else_bb: next_bb,
+                    });
+
+                    self.current = arm_bb;
+                    self.lower_stmt(body);
+                    if !self.is_terminated(self.current) {
+                        self.terminate(Terminator::Goto(merge_bb));
+                        any_reaches_merge = true;
+                    }
+                    self.current = next_bb;
+                }
+
+                if let Some(def_body) = default_body {
+                    self.lower_stmt(def_body);
+                    if !self.is_terminated(self.current) {
+                        self.terminate(Terminator::Goto(merge_bb));
+                        any_reaches_merge = true;
+                    }
+                } else if !self.is_terminated(self.current) {
+                    self.terminate(Terminator::Unreachable);
+                }
+
+                self.current = merge_bb;
+                if !any_reaches_merge {
+                    self.terminate(Terminator::Unreachable);
+                }
+            }
             StmtKind::Defer { expr } => {
                 let Some(&slot_idx) = self.defer_stmt_to_slot.get(&id) else {
                     return;
@@ -859,6 +1045,82 @@ impl<'a> FnBuilder<'a> {
                 let iter_ty = self.expr_ty(iter);
                 let iter_tmp = self.new_temp(iter_ty);
                 self.lower_expr_into(iter, Place::local(iter_tmp));
+
+                if let TyKind::Chan(elem_ty) = *self.types.kind(iter_ty) {
+                    let opt_ty = self.types.option_ty(elem_ty);
+                    let opt_tmp = self.new_temp(opt_ty);
+                    let head_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+
+                    self.terminate(Terminator::Goto(head_bb));
+
+                    self.current = head_bb;
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(opt_tmp),
+                        rvalue: Rvalue::ChanRecv {
+                            chan: Operand::Place(Place::local(iter_tmp)),
+                            elem_ty,
+                        },
+                    });
+                    let tag_tmp = self.new_temp(TyId::U32);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(tag_tmp),
+                        rvalue: Rvalue::EnumTag(Operand::Place(Place::local(opt_tmp))),
+                    });
+                    let ok_tmp = self.new_temp(TyId::BOOL);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(ok_tmp),
+                        rvalue: Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Operand::Place(Place::local(tag_tmp)),
+                            rhs: Operand::ConstInt(1, TyId::U32),
+                        },
+                    });
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Place(Place::local(ok_tmp)),
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+
+                    self.current = body_bb;
+                    if let Some(val_lid) = index_local {
+                        if self.locals[val_lid.index()].storage == Storage::Heap {
+                            let ty = self.locals[val_lid.index()].ty;
+                            let layout = layout_of(
+                                ty,
+                                self.types,
+                                &self.typed.structs,
+                                &self.typed.enums,
+                            );
+                            self.push_stmt(MirStmt::HeapAlloc {
+                                dst: val_lid,
+                                layout,
+                            });
+                        }
+                        let mut p = Place::local(opt_tmp);
+                        p.projections.push(Projection::VariantField {
+                            variant_idx: 1,
+                            field_idx: 0,
+                        });
+                        self.push_stmt(MirStmt::Assign {
+                            dst: Place::local(val_lid),
+                            rvalue: Rvalue::Use(Operand::Place(p)),
+                        });
+                    }
+                    self.loop_stack.push(LoopTargets {
+                        continue_bb: head_bb,
+                        break_bb: exit_bb,
+                    });
+                    self.lower_stmt(body);
+                    if !self.is_terminated(self.current) {
+                        self.terminate(Terminator::Goto(head_bb));
+                    }
+                    self.loop_stack.pop();
+
+                    self.current = exit_bb;
+                    return;
+                }
 
                 let len_tmp = self.new_temp(TyId::INT);
                 self.push_stmt(MirStmt::Assign {
@@ -1557,6 +1819,20 @@ impl<'a> FnBuilder<'a> {
                     });
                     Operand::Place(Place::local(dst))
                 }
+                TyKind::Chan(elem_ty) => {
+                    let cap_op = cap
+                        .map(|c| self.lower_expr(c))
+                        .unwrap_or(Operand::ConstInt(0, TyId::INT));
+                    let dst = self.new_temp(ty);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(dst),
+                        rvalue: Rvalue::ChanNew {
+                            elem_ty,
+                            cap: cap_op,
+                        },
+                    });
+                    Operand::Place(Place::local(dst))
+                }
                 _ => Operand::ConstInt(0, TyId::ERROR),
             },
             ExprKind::Index { base, index } => {
@@ -1835,13 +2111,23 @@ impl<'a> FnBuilder<'a> {
                             Operand::Place(Place::local(dst))
                         }
                         BuiltinCall::Cap => {
+                            let target_ty = self.expr_ty(arg_ids[0]);
                             let target = self.lower_expr(arg_ids[0]);
                             let dst = self.new_temp(TyId::INT);
                             self.push_stmt(MirStmt::Assign {
                                 dst: Place::local(dst),
-                                rvalue: Rvalue::Cap { target },
+                                rvalue: Rvalue::Cap { target, target_ty },
                             });
                             Operand::Place(Place::local(dst))
+                        }
+                        BuiltinCall::Close => {
+                            let ch_op = self.lower_expr(arg_ids[0]);
+                            self.push_stmt(MirStmt::ChanClose { chan: ch_op });
+                            Operand::ConstInt(0, TyId::UNIT)
+                        }
+                        BuiltinCall::Gc => {
+                            self.push_stmt(MirStmt::GcCollect);
+                            Operand::ConstInt(0, TyId::UNIT)
                         }
                         BuiltinCall::Append => {
                             let elem_ty = match self.types.kind(ty) {
@@ -1966,7 +2252,102 @@ impl<'a> FnBuilder<'a> {
                     }
                 }
             }
+            ExprKind::Recv(inner) => {
+                let ch_ty = self.expr_ty(inner);
+                let elem_ty = match *self.types.kind(ch_ty) {
+                    TyKind::Chan(e) => e,
+                    _ => TyId::ERROR,
+                };
+                let ch_op = self.lower_expr(inner);
+                let dst = self.new_temp(ty);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::ChanRecv {
+                        chan: ch_op,
+                        elem_ty,
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
             ExprKind::MacroCall { .. } | ExprKind::Error => Operand::ConstInt(0, TyId::ERROR),
+        }
+    }
+
+    fn lower_go_stmt(&mut self, expr: ExprId) {
+        match self.ast.expr_kind(expr) {
+            ExprKind::Call { args, .. } => {
+                let Some(&callee) = self.plan.call_targets.get(&(self.mono_id, expr)) else {
+                    return;
+                };
+                let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
+                let mut arg_ops = Vec::with_capacity(arg_ids.len());
+                let mut arg_tys = Vec::with_capacity(arg_ids.len());
+                for a in arg_ids {
+                    arg_tys.push(self.expr_ty(a));
+                    arg_ops.push(self.lower_expr(a));
+                }
+                self.push_stmt(MirStmt::GoSpawn {
+                    target: GoTarget::Direct(callee),
+                    args: arg_ops,
+                    arg_tys,
+                });
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let Some(info) = self.typed.expr_method_calls[expr.index()] else {
+                    return;
+                };
+                let arg_ids: Vec<ExprId> = self.ast.expr_slice(args).to_vec();
+                match info.dispatch {
+                    MethodDispatch::Direct(_) | MethodDispatch::InterfaceBound { .. } => {
+                        let callee = self.plan.call_targets[&(self.mono_id, expr)];
+                        let mut arg_ops = Vec::new();
+                        let mut arg_tys = Vec::new();
+                        let recv_ty = {
+                            let spec = &self.plan.functions[callee.index()];
+                            let sig = &self.typed.functions[spec.orig_func.index()];
+                            sig.receiver_ty(self.types)
+                                .map(|t| substitute_ty(self.types, t, &spec.type_args, &self.typed.impls))
+                                .unwrap_or_else(|| self.expr_ty(receiver))
+                        };
+                        let before = arg_ops.len();
+                        self.push_method_receiver(receiver, callee, info.receiver_mode, &mut arg_ops);
+                        if arg_ops.len() > before {
+                            arg_tys.push(recv_ty);
+                        }
+                        for a in arg_ids {
+                            arg_tys.push(self.expr_ty(a));
+                            arg_ops.push(self.lower_expr(a));
+                        }
+                        self.push_stmt(MirStmt::GoSpawn {
+                            target: GoTarget::Direct(callee),
+                            args: arg_ops,
+                            arg_tys,
+                        });
+                    }
+                    MethodDispatch::Dynamic {
+                        interface,
+                        method_idx,
+                    } => {
+                        let recv_op = self.lower_dynamic_receiver(receiver, info.receiver_mode);
+                        let mut arg_ops = Vec::with_capacity(arg_ids.len());
+                        let mut arg_tys = Vec::with_capacity(arg_ids.len());
+                        for a in arg_ids {
+                            arg_tys.push(self.expr_ty(a));
+                            arg_ops.push(self.lower_expr(a));
+                        }
+                        self.push_stmt(MirStmt::GoSpawn {
+                            target: GoTarget::Dynamic {
+                                receiver: recv_op,
+                                interface,
+                                method_idx,
+                            },
+                            args: arg_ops,
+                            arg_tys,
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2060,6 +2441,45 @@ pub fn format_package(pkg: &MirPackage) -> String {
                         out.push_str(", ");
                         fmt_operand(key, pkg, &mut out);
                         out.push_str(")\n");
+                    }
+                    MirStmt::GoSpawn { target, args, .. } => {
+                        out.push_str("    go ");
+                        match target {
+                            GoTarget::Direct(callee) => {
+                                out.push_str(&pkg.functions[callee.index()].name);
+                            }
+                            GoTarget::Dynamic {
+                                receiver,
+                                method_idx,
+                                ..
+                            } => {
+                                fmt_operand(receiver, pkg, &mut out);
+                                let _ = write!(out, ".vtable[{method_idx}]");
+                            }
+                        }
+                        out.push('(');
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            fmt_operand(a, pkg, &mut out);
+                        }
+                        out.push_str(")\n");
+                    }
+                    MirStmt::ChanSend { chan, value, .. } => {
+                        out.push_str("    chan_send(");
+                        fmt_operand(chan, pkg, &mut out);
+                        out.push_str(", ");
+                        fmt_operand(value, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
+                    MirStmt::ChanClose { chan } => {
+                        out.push_str("    chan_close(");
+                        fmt_operand(chan, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
+                    MirStmt::GcCollect => {
+                        out.push_str("    gc_collect()\n");
                     }
                     MirStmt::MacroIntrinsicVoid { kind, args } => {
                         let _ = write!(out, "    {}(", kind.source_name());
@@ -2233,7 +2653,7 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(target, pkg, out);
             out.push(')');
         }
-        Rvalue::Cap { target } => {
+        Rvalue::Cap { target, .. } => {
             out.push_str("cap(");
             fmt_operand(target, pkg, out);
             out.push(')');
@@ -2251,6 +2671,46 @@ fn fmt_rvalue(rv: &Rvalue, pkg: &MirPackage, out: &mut String) {
             fmt_operand(map, pkg, out);
             out.push_str(", ");
             fmt_operand(key, pkg, out);
+            out.push(')');
+        }
+        Rvalue::ChanNew { elem_ty, cap } => {
+            let _ = write!(out, "chan_new({}, cap=", pkg.format_ty(*elem_ty));
+            fmt_operand(cap, pkg, out);
+            out.push(')');
+        }
+        Rvalue::ChanRecv { chan, .. } => {
+            out.push_str("chan_recv(");
+            fmt_operand(chan, pkg, out);
+            out.push(')');
+        }
+        Rvalue::Select { cases, has_default } => {
+            out.push_str("select(");
+            for (i, c) in cases.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                match c {
+                    MirSelectCase::Recv { chan, dst, .. } => {
+                        if let Some(lid) = dst {
+                            let _ = write!(out, "%{} <- ", lid.0);
+                        } else {
+                            out.push_str("<- ");
+                        }
+                        fmt_operand(chan, pkg, out);
+                    }
+                    MirSelectCase::Send { chan, value, .. } => {
+                        fmt_operand(chan, pkg, out);
+                        out.push_str(" <- ");
+                        fmt_operand(value, pkg, out);
+                    }
+                }
+            }
+            if *has_default {
+                if !cases.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str("default");
+            }
             out.push(')');
         }
         Rvalue::MacroIntrinsic { kind, args } => {

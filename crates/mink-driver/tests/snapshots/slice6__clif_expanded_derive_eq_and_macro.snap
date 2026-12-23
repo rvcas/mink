@@ -62,26 +62,64 @@ block6:
 ; fn Same
 function u0:0(i64, i64) -> i8 system_v {
     ss0 = explicit_slot 16, align = 8
-    sig0 = (i64, i64) -> i8 system_v
-    fn0 = colocated u0:0 sig0
+    ss1 = explicit_slot 8, align = 8
+    ss2 = explicit_slot 8, align = 8
+    ss3 = explicit_slot 48, align = 8
+    gv0 = symbol colocated userextname0
+    gv1 = symbol colocated userextname1
+    sig0 = (i64) system_v
+    sig1 = (i64, i64) -> i8 system_v
+    sig2 = () system_v
+    fn0 = u0:3 sig0
+    fn1 = colocated u0:0 sig1
+    fn2 = u0:4 sig2
 
 block0(v0: i64, v1: i64):
-    v2 = load.i64 v0
-    v3 = iconst.i64 1
-    v4 = iadd v2, v3  ; v3 = 1
-    v5 = stack_addr.i64 ss0
-    store v4, v5
-    v6 = iconst.i64 8
-    v7 = iadd v5, v6  ; v6 = 8
-    v8 = iconst.i64 8
-    v9 = iadd v0, v8  ; v8 = 8
-    v10 = load.i64 v9
-    store v10, v7
-    v11 = stack_addr.i64 ss0
-    v12 = call fn0(v11, v1)
-    v13 -> v12
+    v2 = stack_addr.i64 ss1
+    v3 = iconst.i64 0
+    store v3, v2  ; v3 = 0
+    v4 = stack_addr.i64 ss2
+    v5 = iconst.i64 0
+    store v5, v4  ; v5 = 0
+    v6 = stack_addr.i64 ss3
+    v7 = iconst.i64 0
+    v8 = iconst.i64 2
+    store v7, v6  ; v7 = 0
+    store v8, v6+8  ; v8 = 2
+    v9 = stack_addr.i64 ss1
+    v10 = symbol_value.i64 gv0
+    store v9, v6+16
+    store v10, v6+24
+    v11 = stack_addr.i64 ss2
+    v12 = symbol_value.i64 gv1
+    store v11, v6+32
+    store v12, v6+40
+    call fn0(v6)
+    v13 = load.i64 v0
+    v14 = iconst.i64 1
+    v15 = iadd v13, v14  ; v14 = 1
+    v16 = stack_addr.i64 ss0
+    store v15, v16
+    v17 = iconst.i64 8
+    v18 = iadd v16, v17  ; v17 = 8
+    v19 = iconst.i64 8
+    v20 = iadd v0, v19  ; v19 = 8
+    v21 = load.i64 v20
+    store v21, v18
+    v22 = stack_addr.i64 ss0
+    v23 = stack_addr.i64 ss1
+    store v22, v23
+    v24 = stack_addr.i64 ss2
+    store v1, v24
+    v25 = stack_addr.i64 ss1
+    v26 = load.i64 v25
+    v27 = stack_addr.i64 ss2
+    v28 = load.i64 v27
+    v29 = call fn1(v26, v28)
+    v30 -> v29
     jump block1
 
 block1:
-    return v13
+    call fn2()
+    return v30
 }

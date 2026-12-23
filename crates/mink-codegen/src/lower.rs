@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -10,7 +12,8 @@ use cranelift_module::{DataDescription, DataId, FuncId as ClifFuncId, Linkage, M
 use mink_ast::{BinaryOp, UnaryOp};
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_mir::{
-    MirFunction, MirPackage, MirStmt, MirVtable, Operand, Place, Projection, Rvalue, Terminator,
+    GoTarget, MirFunction, MirPackage, MirSelectCase, MirStmt, MirVtable, Operand, Place,
+    Projection, Rvalue, Terminator,
 };
 use mink_types::{
     EnumDef, InterfaceDef, InterfaceId, LocalId, MacroIntrinsic, Storage, StructDef, TyId, TyKind,
@@ -34,6 +37,7 @@ pub fn clif_scalar_type(ty: TyId, types_arena: &TypeArena) -> Option<Type> {
         | TyKind::IntVar(_)
         | TyKind::Ptr(_)
         | TyKind::Map(_, _)
+        | TyKind::Chan(_)
         | TyKind::Ast => Some(types::I64),
         TyKind::F32 => Some(types::F32),
         TyKind::F64 => Some(types::F64),
@@ -110,6 +114,20 @@ pub fn build_interface_method_signature(
 
 pub struct RuntimeIds {
     pub alloc: ClifFuncId,
+    pub gc_push_frame: ClifFuncId,
+    pub gc_pop_frame: ClifFuncId,
+    pub gc_safepoint: ClifFuncId,
+    pub gc_collect: ClifFuncId,
+    pub write_barrier: ClifFuncId,
+    pub write_barrier_range: ClifFuncId,
+    pub go_spawn: ClifFuncId,
+    pub chan_new: ClifFuncId,
+    pub chan_len: ClifFuncId,
+    pub chan_cap: ClifFuncId,
+    pub chan_send: ClifFuncId,
+    pub chan_recv: ClifFuncId,
+    pub chan_close: ClifFuncId,
+    pub select: ClifFuncId,
     pub str_eq: ClifFuncId,
     pub str_concat: ClifFuncId,
     pub slice_alloc: ClifFuncId,
@@ -127,6 +145,21 @@ pub struct VtableIds {
     pub data_ids: Vec<DataId>,
     /// `trampoline_ids[vt_idx][method_idx]` is the declared Cranelift trampoline function.
     pub trampoline_ids: Vec<Vec<ClifFuncId>>,
+}
+
+#[derive(Clone)]
+pub struct GoThunkSpec {
+    pub func_id: ClifFuncId,
+    pub target_direct: Option<mink_mono::MonoFuncId>,
+    pub target_dynamic: Option<(InterfaceId, u32)>,
+    pub arg_tys: Vec<TyId>,
+    pub pack_layout: TypeLayout,
+}
+
+pub struct GoThunkIds {
+    /// Keyed by `(func_idx, bb_idx, stmt_idx)` inside `MirPackage`.
+    pub by_site: HashMap<(usize, usize, usize), usize>,
+    pub specs: Vec<GoThunkSpec>,
 }
 
 fn declare_rt_fn<M: Module>(
@@ -163,6 +196,55 @@ pub fn declare_runtime_helpers<M: Module>(
     let p = types::I64;
     Some(RuntimeIds {
         alloc: declare_rt_fn(module, cc, "mink_rt_alloc", &[p, p, p], Some(p), diagnostics)?,
+        gc_push_frame: declare_rt_fn(module, cc, "mink_rt_gc_push_frame", &[p], None, diagnostics)?,
+        gc_pop_frame: declare_rt_fn(module, cc, "mink_rt_gc_pop_frame", &[], None, diagnostics)?,
+        gc_safepoint: declare_rt_fn(module, cc, "mink_rt_gc_safepoint", &[], None, diagnostics)?,
+        gc_collect: declare_rt_fn(module, cc, "mink_rt_gc_collect", &[], None, diagnostics)?,
+        write_barrier: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_write_barrier",
+            &[p, p],
+            None,
+            diagnostics,
+        )?,
+        write_barrier_range: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_write_barrier_range",
+            &[p, p, p, p],
+            None,
+            diagnostics,
+        )?,
+        go_spawn: declare_rt_fn(module, cc, "mink_rt_go_spawn", &[p, p], None, diagnostics)?,
+        chan_new: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_chan_new",
+            &[p, p, p],
+            Some(p),
+            diagnostics,
+        )?,
+        chan_len: declare_rt_fn(module, cc, "mink_rt_chan_len", &[p], Some(p), diagnostics)?,
+        chan_cap: declare_rt_fn(module, cc, "mink_rt_chan_cap", &[p], Some(p), diagnostics)?,
+        chan_send: declare_rt_fn(module, cc, "mink_rt_chan_send", &[p, p], None, diagnostics)?,
+        chan_recv: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_chan_recv",
+            &[p, p],
+            Some(types::I8),
+            diagnostics,
+        )?,
+        chan_close: declare_rt_fn(module, cc, "mink_rt_chan_close", &[p], None, diagnostics)?,
+        select: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_select",
+            &[p, p, types::I8],
+            Some(p),
+            diagnostics,
+        )?,
         str_eq: declare_rt_fn(
             module,
             cc,
@@ -183,7 +265,7 @@ pub fn declare_runtime_helpers<M: Module>(
             module,
             cc,
             "mink_rt_slice_alloc",
-            &[p, p, p, p],
+            &[p, p, p, p, p],
             None,
             diagnostics,
         )?,
@@ -191,7 +273,7 @@ pub fn declare_runtime_helpers<M: Module>(
             module,
             cc,
             "mink_rt_slice_append",
-            &[p, p, p, p, p],
+            &[p, p, p, p, p, p],
             None,
             diagnostics,
         )?,
@@ -215,7 +297,7 @@ pub fn declare_runtime_helpers<M: Module>(
             module,
             cc,
             "mink_rt_map_new",
-            &[p, p, p],
+            &[p, p, p, p],
             Some(p),
             diagnostics,
         )?,
@@ -341,6 +423,7 @@ pub fn define_all_vtables<M: Module>(
     for vt_idx in 0..pkg.vtables.len() {
         let vt: MirVtable = pkg.vtables[vt_idx].clone();
         let mut desc = DataDescription::new();
+        desc.set_align(8);
         desc.define_zeroinit((vt.methods.len() * 8).max(8));
 
         for (m_idx, &target_mono) in vt.methods.iter().enumerate() {
@@ -468,12 +551,233 @@ fn lower_vtable_trampoline<M: Module>(
     builder.finalize(module.target_config());
 }
 
+fn compute_pack_layout(
+    arg_tys: &[TyId],
+    types_arena: &mut TypeArena,
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> TypeLayout {
+    let mut size = 0u32;
+    let mut align = 1u32;
+    let mut field_offsets = Vec::with_capacity(arg_tys.len());
+    let mut ptr_bitmap = 0u64;
+    for &ty in arg_tys {
+        let fl = layout_of(ty, types_arena, structs, enums);
+        let fa = fl.align.max(1);
+        align = align.max(fa);
+        let off = (size + fa - 1) & !(fa - 1);
+        field_offsets.push(off);
+        if fl.ptr_bitmap != 0 {
+            let word_shift = off / 8;
+            if word_shift < 64 {
+                ptr_bitmap |= fl.ptr_bitmap << word_shift;
+            }
+        }
+        size = off + fl.size;
+    }
+    if align > 1 {
+        size = (size + align - 1) & !(align - 1);
+    }
+    TypeLayout {
+        size,
+        align,
+        field_offsets,
+        ptr_bitmap,
+    }
+}
+
+pub fn declare_all_go_thunks<M: Module>(
+    pkg: &mut MirPackage,
+    module: &mut M,
+    diagnostics: &mut DiagnosticBag,
+) -> Option<GoThunkIds> {
+    let call_conv = module.isa().default_call_conv();
+    let mut by_site = HashMap::new();
+    let mut specs = Vec::new();
+    let mut thunk_counter = 0usize;
+
+    for func_idx in 0..pkg.functions.len() {
+        let bb_count = pkg.functions[func_idx].blocks.len();
+        for bb_idx in 0..bb_count {
+            let stmt_count = pkg.functions[func_idx].blocks[bb_idx].stmts.len();
+            for stmt_idx in 0..stmt_count {
+                let go_info = match &pkg.functions[func_idx].blocks[bb_idx].stmts[stmt_idx] {
+                    MirStmt::GoSpawn {
+                        target, arg_tys, ..
+                    } => {
+                        let (td, dyn_t, mut full_tys) = match *target {
+                            GoTarget::Direct(callee) => (Some(callee), None, Vec::new()),
+                            GoTarget::Dynamic {
+                                interface,
+                                method_idx,
+                                ..
+                            } => {
+                                let iface_ty = pkg.types.interface_ty(interface);
+                                (None, Some((interface, method_idx)), vec![iface_ty])
+                            }
+                        };
+                        full_tys.extend_from_slice(arg_tys);
+                        Some((td, dyn_t, full_tys))
+                    }
+                    _ => None,
+                };
+                if let Some((target_direct, target_dynamic, full_tys)) = go_info {
+                    let pack_layout =
+                        compute_pack_layout(&full_tys, &mut pkg.types, &pkg.structs, &pkg.enums);
+                    let mut sig = Signature::new(call_conv);
+                    sig.params.push(AbiParam::new(types::I64));
+                    let name = format!("mink_go_thunk_{thunk_counter}");
+                    thunk_counter += 1;
+                    let func_id = match module.declare_function(&name, Linkage::Local, &sig) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "failed to declare goroutine thunk `{name}`: {err}"
+                                ))
+                                .with_code("E0300"),
+                            );
+                            return None;
+                        }
+                    };
+                    let spec_idx = specs.len();
+                    by_site.insert((func_idx, bb_idx, stmt_idx), spec_idx);
+                    specs.push(GoThunkSpec {
+                        func_id,
+                        target_direct,
+                        target_dynamic,
+                        arg_tys: full_tys,
+                        pack_layout,
+                    });
+                }
+            }
+        }
+    }
+
+    Some(GoThunkIds { by_site, specs })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn define_all_go_thunks<M: Module>(
+    pkg: &mut MirPackage,
+    module: &mut M,
+    func_ids: &[ClifFuncId],
+    go_thunks: &GoThunkIds,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    diagnostics: &mut DiagnosticBag,
+) -> Option<()> {
+    let call_conv = module.isa().default_call_conv();
+    for (idx, spec) in go_thunks.specs.iter().enumerate() {
+        ctx.clear();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        ctx.func.signature = sig;
+
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        let pack_ptr = builder.block_params(entry)[0];
+        let flags = default_mem_flags(&mut builder);
+
+        if let Some(callee) = spec.target_direct {
+            let ret_ty = pkg.functions[callee.index()].return_ty;
+            let mut call_args = Vec::new();
+            if pkg.types.is_aggregate(ret_ty) {
+                let rlayout = layout_of(ret_ty, &mut pkg.types, &pkg.structs, &pkg.enums);
+                let scratch = create_stack_slot(&mut builder, &rlayout);
+                let sret_addr = builder.ins().stack_addr(types::I64, scratch, 0);
+                call_args.push(sret_addr);
+            }
+            for (i, &aty) in spec.arg_tys.iter().enumerate() {
+                let off = spec.pack_layout.field_offsets[i] as i64;
+                let field_addr = if off == 0 {
+                    pack_ptr
+                } else {
+                    builder.ins().iadd_imm_s(pack_ptr, off)
+                };
+                if pkg.types.is_aggregate(aty) {
+                    let alayout = layout_of(aty, &mut pkg.types, &pkg.structs, &pkg.enums);
+                    let slot = create_stack_slot(&mut builder, &alayout);
+                    let dst_addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    copy_memory(&mut builder, dst_addr, field_addr, alayout.size, alayout.align);
+                    call_args.push(dst_addr);
+                } else if let Some(cty) = clif_scalar_type(aty, &pkg.types) {
+                    let val = builder.ins().load(cty, flags, field_addr, 0);
+                    call_args.push(val);
+                }
+            }
+            let target_ref = module.declare_func_in_func(func_ids[callee.index()], builder.func);
+            builder.ins().call(target_ref, &call_args);
+        } else if let Some((interface, method_idx)) = spec.target_dynamic {
+            let ret_ty = pkg.interfaces[interface.index()].methods[method_idx as usize].return_ty;
+            let data_ptr = builder.ins().load(types::I64, flags, pack_ptr, 0);
+            let vtable_ptr = builder.ins().load(types::I64, flags, pack_ptr, 8);
+            let fn_ptr =
+                builder
+                    .ins()
+                    .load(types::I64, flags, vtable_ptr, (method_idx as i32) * 8);
+            let target_sig = build_interface_method_signature(
+                &pkg.interfaces,
+                interface,
+                method_idx,
+                &pkg.types,
+                call_conv,
+            );
+            let sig_ref = builder.import_signature(target_sig);
+
+            let mut call_args = Vec::new();
+            if pkg.types.is_aggregate(ret_ty) {
+                let rlayout = layout_of(ret_ty, &mut pkg.types, &pkg.structs, &pkg.enums);
+                let scratch = create_stack_slot(&mut builder, &rlayout);
+                let sret_addr = builder.ins().stack_addr(types::I64, scratch, 0);
+                call_args.push(sret_addr);
+            }
+            call_args.push(data_ptr);
+            for (i, &aty) in spec.arg_tys.iter().enumerate().skip(1) {
+                let off = spec.pack_layout.field_offsets[i] as i64;
+                let field_addr = builder.ins().iadd_imm_s(pack_ptr, off);
+                if pkg.types.is_aggregate(aty) {
+                    let alayout = layout_of(aty, &mut pkg.types, &pkg.structs, &pkg.enums);
+                    let slot = create_stack_slot(&mut builder, &alayout);
+                    let dst_addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    copy_memory(&mut builder, dst_addr, field_addr, alayout.size, alayout.align);
+                    call_args.push(dst_addr);
+                } else if let Some(cty) = clif_scalar_type(aty, &pkg.types) {
+                    let val = builder.ins().load(cty, flags, field_addr, 0);
+                    call_args.push(val);
+                }
+            }
+            builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        }
+
+        builder.ins().return_(&[]);
+        builder.finalize(module.target_config());
+
+        if let Err(err) = module.define_function(spec.func_id, ctx) {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "failed to define goroutine thunk #{idx}: {err}"
+                ))
+                .with_code("E0305"),
+            );
+            return None;
+        }
+    }
+    Some(())
+}
+
 #[derive(Clone, Copy)]
 enum LocalBacking {
     None,
     Reg(Variable),
     Stack(StackSlot),
     Heap(Variable),
+    /// Escaped heap local whose pointer is stored in a GC-rooted 8-byte stack slot.
+    HeapSlot(StackSlot),
     ParamPtr(Variable),
 }
 
@@ -495,6 +799,70 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+fn find_loop_headers(func: &MirFunction) -> Vec<bool> {
+    let mut is_header = vec![false; func.blocks.len()];
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        match bb.term {
+            Terminator::Goto(t) if t.index() <= bb_idx => {
+                is_header[t.index()] = true;
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if then_bb.index() <= bb_idx {
+                    is_header[then_bb.index()] = true;
+                }
+                if else_bb.index() <= bb_idx {
+                    is_header[else_bb.index()] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    is_header
+}
+
+fn func_has_gc_safepoint(func: &MirFunction, loop_headers: &[bool]) -> bool {
+    if loop_headers.iter().any(|&h| h) {
+        return true;
+    }
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::HeapAlloc { .. }
+                | MirStmt::MapSet { .. }
+                | MirStmt::GoSpawn { .. }
+                | MirStmt::ChanSend { .. }
+                | MirStmt::ChanClose { .. }
+                | MirStmt::GcCollect => return true,
+                MirStmt::Assign { rvalue, .. } => {
+                    if matches!(
+                        rvalue,
+                        Rvalue::MakeInterface { via_ptr: false, .. }
+                            | Rvalue::StrConcat { .. }
+                            | Rvalue::SliceAlloc { .. }
+                            | Rvalue::SliceAppend { .. }
+                            | Rvalue::MapNew { .. }
+                            | Rvalue::ChanNew { .. }
+                            | Rvalue::ChanRecv { .. }
+                            | Rvalue::Select { .. }
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            bb.term,
+            Terminator::Call { .. } | Terminator::VtableCall { .. }
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lowers a single [`MirFunction`] (at `func_idx`) into Cranelift IR inside `ctx.func`.
 /// Shared verbatim by AOT object emission, CLIF snapshots, and in-process JIT.
 #[allow(clippy::too_many_arguments)]
@@ -504,6 +872,7 @@ pub fn lower_function<M: Module>(
     module: &mut M,
     func_ids: &[ClifFuncId],
     vtable_ids: &VtableIds,
+    go_thunks: &GoThunkIds,
     rt: &RuntimeIds,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
@@ -549,35 +918,115 @@ pub fn lower_function<M: Module>(
         None
     };
 
+    let loop_headers = find_loop_headers(func);
+    let has_safepoint = func_has_gc_safepoint(func, &loop_headers);
+
+    // Precompute layouts for all locals and determine whether this function needs a precise
+    // `MinkGcFrame` shadow-stack frame (only when it holds GC pointers across a safepoint).
     let param_count = func.params.len();
+    let local_layouts: Vec<TypeLayout> = func
+        .locals
+        .iter()
+        .map(|l| lctx.layout_of(l.ty))
+        .collect();
+    let needs_gc_frame = has_safepoint
+        && func.locals.iter().enumerate().any(|(idx, local)| {
+            let is_param = idx < param_count;
+            let is_agg = lctx.types.is_aggregate(local.ty);
+            if local.storage == Storage::Heap {
+                true
+            } else if is_param && is_agg {
+                false
+            } else {
+                local_layouts[idx].ptr_bitmap != 0
+            }
+        });
+
     let mut backings: Vec<LocalBacking> = Vec::with_capacity(func.locals.len());
+    let mut gc_roots: Vec<(StackSlot, TypeLayout)> = Vec::new();
+    let scalar_ptr_layout = TypeLayout {
+        size: 8,
+        align: 8,
+        field_offsets: Vec::new(),
+        ptr_bitmap: 1,
+    };
 
     for (idx, local) in func.locals.iter().enumerate() {
         let is_param = idx < param_count;
         let is_agg = lctx.types.is_aggregate(local.ty);
-        let layout = lctx.layout_of(local.ty);
+        let layout = &local_layouts[idx];
 
         let backing = match local.storage {
             Storage::Heap => {
-                let var = builder.declare_var(types::I64);
-                LocalBacking::Heap(var)
+                if needs_gc_frame {
+                    let slot = create_stack_slot(&mut builder, &scalar_ptr_layout);
+                    gc_roots.push((slot, scalar_ptr_layout.clone()));
+                    LocalBacking::HeapSlot(slot)
+                } else {
+                    let var = builder.declare_var(types::I64);
+                    LocalBacking::Heap(var)
+                }
             }
             Storage::Stack => {
                 if is_param && is_agg {
                     let var = builder.declare_var(types::I64);
                     LocalBacking::ParamPtr(var)
                 } else {
-                    let slot = create_stack_slot(&mut builder, &layout);
+                    let slot = create_stack_slot(&mut builder, layout);
+                    if needs_gc_frame && layout.ptr_bitmap != 0 {
+                        gc_roots.push((slot, layout.clone()));
+                    }
                     LocalBacking::Stack(slot)
                 }
             }
             Storage::Register => match clif_scalar_type(local.ty, lctx.types) {
-                Some(ty) => LocalBacking::Reg(builder.declare_var(ty)),
+                Some(ty) => {
+                    if needs_gc_frame && layout.ptr_bitmap != 0 {
+                        let slot = create_stack_slot(&mut builder, &scalar_ptr_layout);
+                        gc_roots.push((slot, scalar_ptr_layout.clone()));
+                        LocalBacking::Stack(slot)
+                    } else {
+                        LocalBacking::Reg(builder.declare_var(ty))
+                    }
+                }
                 None => LocalBacking::None,
             },
         };
         backings.push(backing);
     }
+
+    // Emit `MinkGcFrame` initialization and push BEFORE any allocations or parameter heap-boxing.
+    if !gc_roots.is_empty() {
+        // Zero all rooted stack slots so uninitialized garbage is never scanned if GC runs early.
+        for (slot, rlayout) in &gc_roots {
+            let addr = builder.ins().stack_addr(types::I64, *slot, 0);
+            zero_memory(&mut builder, addr, rlayout.size);
+        }
+        let frame_bytes = (16 + gc_roots.len() * 16) as u32;
+        let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            frame_bytes,
+            3, // align 8
+        ));
+        let frame_addr = builder.ins().stack_addr(types::I64, frame_slot, 0);
+        let flags = default_mem_flags(&mut builder);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let count_val = builder.ins().iconst(types::I64, gc_roots.len() as i64);
+        builder.ins().store(flags, zero, frame_addr, 0);
+        builder.ins().store(flags, count_val, frame_addr, 8);
+        for (i, (slot, rlayout)) in gc_roots.iter().enumerate() {
+            let slot_addr = builder.ins().stack_addr(types::I64, *slot, 0);
+            let desc_addr = emit_type_desc_ptr(module, rlayout, &mut builder);
+            let entry_off = 16 + (i as i32) * 16;
+            builder.ins().store(flags, slot_addr, frame_addr, entry_off);
+            builder
+                .ins()
+                .store(flags, desc_addr, frame_addr, entry_off + 8);
+        }
+        let push_ref = module.declare_func_in_func(rt.gc_push_frame, builder.func);
+        builder.ins().call(push_ref, &[frame_addr]);
+    }
+    let has_gc_frame = !gc_roots.is_empty();
 
     for &pid in &func.params {
         let local = &func.locals[pid.index()];
@@ -593,16 +1042,42 @@ pub fn lower_function<M: Module>(
                 builder.def_var(var, incoming);
             }
             LocalBacking::Stack(slot) => {
-                builder.ins().stack_store(types::I64, incoming, slot, 0);
+                let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                let flags = default_mem_flags(&mut builder);
+                builder.ins().store(flags, incoming, addr, 0);
             }
             LocalBacking::Heap(var) => {
-                let layout = lctx.layout_of(local.ty);
-                let heap_ptr = emit_heap_alloc(module, rt, &layout, &mut builder);
+                let layout = &local_layouts[pid.index()];
+                let heap_ptr = emit_heap_alloc(module, rt, layout, &mut builder);
                 builder.def_var(var, heap_ptr);
                 if is_agg {
                     copy_memory(&mut builder, heap_ptr, incoming, layout.size, layout.align);
                 } else {
                     let flags = default_mem_flags(&mut builder);
+                    builder.ins().store(flags, incoming, heap_ptr, 0);
+                }
+            }
+            LocalBacking::HeapSlot(slot) => {
+                let layout = &local_layouts[pid.index()];
+                let heap_ptr = emit_heap_alloc(module, rt, layout, &mut builder);
+                let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+                let flags = default_mem_flags(&mut builder);
+                builder.ins().store(flags, heap_ptr, slot_addr, 0);
+                if is_agg {
+                    emit_write_barrier_range(
+                        module,
+                        rt,
+                        None,
+                        incoming,
+                        layout.size,
+                        layout.ptr_bitmap,
+                        &mut builder,
+                    );
+                    copy_memory(&mut builder, heap_ptr, incoming, layout.size, layout.align);
+                } else {
+                    if layout.ptr_bitmap != 0 {
+                        emit_write_barrier_scalar(module, rt, heap_ptr, incoming, &mut builder);
+                    }
                     builder.ins().store(flags, incoming, heap_ptr, 0);
                 }
             }
@@ -615,12 +1090,24 @@ pub fn lower_function<M: Module>(
             builder.switch_to_block(clif_blocks[bb_idx]);
         }
 
-        for stmt in &bb.stmts {
+        // Cooperative GC safepoint poll on every loop back-edge header.
+        if loop_headers[bb_idx] {
+            let sp_ref = module.declare_func_in_func(rt.gc_safepoint, builder.func);
+            builder.ins().call(sp_ref, &[]);
+        }
+
+        for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
             match stmt {
                 MirStmt::HeapAlloc { dst, layout } => {
                     let heap_ptr = emit_heap_alloc(module, rt, layout, &mut builder);
-                    if let LocalBacking::Heap(var) = backings[dst.index()] {
-                        builder.def_var(var, heap_ptr);
+                    match backings[dst.index()] {
+                        LocalBacking::Heap(var) => builder.def_var(var, heap_ptr),
+                        LocalBacking::HeapSlot(slot) => {
+                            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+                            let flags = default_mem_flags(&mut builder);
+                            builder.ins().store(flags, heap_ptr, slot_addr, 0);
+                        }
+                        _ => {}
                     }
                 }
                 MirStmt::Assign { dst, rvalue } => {
@@ -699,6 +1186,149 @@ pub fn lower_function<M: Module>(
                     );
                     let fref = module.declare_func_in_func(rt.map_delete, builder.func);
                     builder.ins().call(fref, &[map_ptr, key_ptr]);
+                }
+                MirStmt::GoSpawn { target, args, .. } => {
+                    let spec_idx = go_thunks.by_site[&(func_idx, bb_idx, stmt_idx)];
+                    let spec = &go_thunks.specs[spec_idx];
+                    let pack_ptr = if spec.arg_tys.is_empty() {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        let ptr = emit_heap_alloc(module, rt, &spec.pack_layout, &mut builder);
+                        let flags = default_mem_flags(&mut builder);
+                        let mut arg_offset = 0usize;
+                        if let GoTarget::Dynamic { receiver, .. } = target {
+                            let src_addr = lower_aggregate_operand(
+                                receiver,
+                                func,
+                                &mut lctx,
+                                module,
+                                rt,
+                                &backings,
+                                &mut builder,
+                            );
+                            emit_write_barrier_range(
+                                module,
+                                rt,
+                                None,
+                                src_addr,
+                                16,
+                                1,
+                                &mut builder,
+                            );
+                            copy_memory(&mut builder, ptr, src_addr, 16, 8);
+                            arg_offset = 1;
+                        }
+                        for (i, arg) in args.iter().enumerate() {
+                            let ty_idx = i + arg_offset;
+                            let aty = spec.arg_tys[ty_idx];
+                            let off = spec.pack_layout.field_offsets[ty_idx] as i64;
+                            let dst_addr = if off == 0 {
+                                ptr
+                            } else {
+                                builder.ins().iadd_imm_s(ptr, off)
+                            };
+                            let alayout = lctx.layout_of(aty);
+                            if lctx.types.is_aggregate(aty) {
+                                let src_addr = lower_aggregate_operand(
+                                    arg,
+                                    func,
+                                    &mut lctx,
+                                    module,
+                                    rt,
+                                    &backings,
+                                    &mut builder,
+                                );
+                                if alayout.ptr_bitmap != 0 {
+                                    emit_write_barrier_range(
+                                        module,
+                                        rt,
+                                        None,
+                                        src_addr,
+                                        alayout.size,
+                                        alayout.ptr_bitmap,
+                                        &mut builder,
+                                    );
+                                }
+                                copy_memory(
+                                    &mut builder,
+                                    dst_addr,
+                                    src_addr,
+                                    alayout.size,
+                                    alayout.align,
+                                );
+                            } else if let Some(val) = lower_scalar_operand(
+                                arg,
+                                func,
+                                &mut lctx,
+                                module,
+                                rt,
+                                &backings,
+                                &mut builder,
+                            ) {
+                                if alayout.ptr_bitmap != 0 {
+                                    emit_write_barrier_scalar(
+                                        module,
+                                        rt,
+                                        dst_addr,
+                                        val,
+                                        &mut builder,
+                                    );
+                                }
+                                builder.ins().store(flags, val, dst_addr, 0);
+                            }
+                        }
+                        ptr
+                    };
+                    let thunk_ref = module.declare_func_in_func(spec.func_id, builder.func);
+                    let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                    let spawn_ref = module.declare_func_in_func(rt.go_spawn, builder.func);
+                    builder.ins().call(spawn_ref, &[thunk_addr, pack_ptr]);
+                }
+                MirStmt::ChanSend {
+                    chan,
+                    value,
+                    elem_ty,
+                } => {
+                    let ch_ptr = lower_scalar_operand(
+                        chan,
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    )
+                    .expect("chan handle must be scalar");
+                    let val_ptr = stage_operand_to_ptr(
+                        value,
+                        *elem_ty,
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    );
+                    let fref = module.declare_func_in_func(rt.chan_send, builder.func);
+                    builder.ins().call(fref, &[ch_ptr, val_ptr]);
+                }
+                MirStmt::ChanClose { chan } => {
+                    let ch_ptr = lower_scalar_operand(
+                        chan,
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    )
+                    .expect("chan handle must be scalar");
+                    let fref = module.declare_func_in_func(rt.chan_close, builder.func);
+                    builder.ins().call(fref, &[ch_ptr]);
+                }
+                MirStmt::GcCollect => {
+                    let fref = module.declare_func_in_func(rt.gc_collect, builder.func);
+                    builder.ins().call(fref, &[]);
                 }
                 MirStmt::MacroIntrinsicVoid { kind, args } => {
                     call_macro_intrinsic(
@@ -915,9 +1545,13 @@ pub fn lower_function<M: Module>(
                         );
                         copy_memory(&mut builder, dst_addr, src_addr, layout.size, layout.align);
                     }
+                    if has_gc_frame {
+                        let pop_ref = module.declare_func_in_func(rt.gc_pop_frame, builder.func);
+                        builder.ins().call(pop_ref, &[]);
+                    }
                     builder.ins().return_(&[]);
                 } else {
-                    match val.as_ref().and_then(|op| {
+                    let ret_val = val.as_ref().and_then(|op| {
                         lower_scalar_operand(
                             op,
                             func,
@@ -927,7 +1561,12 @@ pub fn lower_function<M: Module>(
                             &backings,
                             &mut builder,
                         )
-                    }) {
+                    });
+                    if has_gc_frame {
+                        let pop_ref = module.declare_func_in_func(rt.gc_pop_frame, builder.func);
+                        builder.ins().call(pop_ref, &[]);
+                    }
+                    match ret_val {
                         Some(v) => {
                             builder.ins().return_(&[v]);
                         }
@@ -963,29 +1602,102 @@ fn default_mem_flags(_builder: &mut FunctionBuilder<'_>) -> MemFlagsData {
     MemFlagsData::new()
 }
 
+fn zero_memory(builder: &mut FunctionBuilder<'_>, dst: Value, size: u32) {
+    let mut offset = 0i32;
+    let total = size as i32;
+    let flags = default_mem_flags(builder);
+    let zero64 = builder.ins().iconst(types::I64, 0);
+    while offset + 8 <= total {
+        builder.ins().store(flags, zero64, dst, offset);
+        offset += 8;
+    }
+    if offset + 4 <= total {
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        builder.ins().store(flags, zero32, dst, offset);
+        offset += 4;
+    }
+    if offset < total {
+        let zero8 = builder.ins().iconst(types::I8, 0);
+        while offset < total {
+            builder.ins().store(flags, zero8, dst, offset);
+            offset += 1;
+        }
+    }
+}
+
+fn emit_type_desc_ptr<M: Module>(
+    module: &mut M,
+    layout: &TypeLayout,
+    builder: &mut FunctionBuilder<'_>,
+) -> Value {
+    if let Ok(data_id) = module.declare_anonymous_data(false, false) {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(&(layout.size as u64).to_ne_bytes());
+        bytes.extend_from_slice(&(layout.align.max(1) as u64).to_ne_bytes());
+        bytes.extend_from_slice(&layout.ptr_bitmap.to_ne_bytes());
+        let mut desc = DataDescription::new();
+        desc.set_align(8);
+        desc.define(bytes.into_boxed_slice());
+        if module.define_data(data_id, &desc).is_ok() {
+            let gv = module.declare_data_in_func(data_id, builder.func);
+            return builder.ins().symbol_value(types::I64, gv);
+        }
+    }
+    builder.ins().iconst(types::I64, 0)
+}
+
+fn emit_write_barrier_scalar<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    slot_addr: Value,
+    new_val: Value,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    let fref = module.declare_func_in_func(rt.write_barrier, builder.func);
+    builder.ins().call(fref, &[slot_addr, new_val]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_write_barrier_range<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    dst_addr: Option<Value>,
+    src_addr: Value,
+    size: u32,
+    ptr_bitmap: u64,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    if ptr_bitmap == 0 || size == 0 {
+        return;
+    }
+    let dst = dst_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+    let sz = builder.ins().iconst(types::I64, size as i64);
+    let bm = builder.ins().iconst(types::I64, ptr_bitmap as i64);
+    let fref = module.declare_func_in_func(rt.write_barrier_range, builder.func);
+    builder.ins().call(fref, &[dst, src_addr, sz, bm]);
+}
+
+fn place_may_be_heap(place: &Place, backings: &[LocalBacking]) -> bool {
+    if place
+        .projections
+        .iter()
+        .any(|p| matches!(p, Projection::Deref | Projection::Index(_)))
+    {
+        return true;
+    }
+    matches!(
+        backings[place.base.index()],
+        LocalBacking::Heap(_) | LocalBacking::HeapSlot(_) | LocalBacking::ParamPtr(_)
+    )
+}
+
 fn emit_heap_alloc<M: Module>(
     module: &mut M,
     rt: &RuntimeIds,
     layout: &TypeLayout,
     builder: &mut FunctionBuilder<'_>,
 ) -> Value {
-    let desc_ptr = if let Ok(data_id) = module.declare_anonymous_data(false, false) {
-        let mut bytes = Vec::with_capacity(24);
-        bytes.extend_from_slice(&(layout.size as u64).to_ne_bytes());
-        bytes.extend_from_slice(&(layout.align.max(1) as u64).to_ne_bytes());
-        bytes.extend_from_slice(&layout.ptr_bitmap.to_ne_bytes());
-        let mut desc = DataDescription::new();
-        desc.define(bytes.into_boxed_slice());
-        if module.define_data(data_id, &desc).is_ok() {
-            let gv = module.declare_data_in_func(data_id, builder.func);
-            builder.ins().symbol_value(types::I64, gv)
-        } else {
-            builder.ins().iconst(types::I64, 0)
-        }
-    } else {
-        builder.ins().iconst(types::I64, 0)
-    };
-
+    let desc_ptr = emit_type_desc_ptr(module, layout, builder);
     let alloc_ref = module.declare_func_in_func(rt.alloc, builder.func);
     let size_val = builder.ins().iconst(types::I64, layout.size.max(1) as i64);
     let align_val = builder.ins().iconst(types::I64, layout.align.max(1) as i64);
@@ -1050,6 +1762,11 @@ fn lower_local_addr(
     match backings[id.index()] {
         LocalBacking::Stack(slot) => builder.ins().stack_addr(types::I64, slot, 0),
         LocalBacking::Heap(var) | LocalBacking::ParamPtr(var) => builder.use_var(var),
+        LocalBacking::HeapSlot(slot) => {
+            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let flags = default_mem_flags(builder);
+            builder.ins().load(types::I64, flags, slot_addr, 0)
+        }
         LocalBacking::Reg(_) | LocalBacking::None => {
             panic!("cannot take address of non-memory local %{}", id.0)
         }
@@ -1065,11 +1782,19 @@ fn store_scalar_to_local(
     match backings[id.index()] {
         LocalBacking::Reg(var) => builder.def_var(var, val),
         LocalBacking::Stack(slot) => {
-            builder.ins().stack_store(types::I64, val, slot, 0);
+            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let flags = default_mem_flags(builder);
+            builder.ins().store(flags, val, addr, 0);
         }
         LocalBacking::Heap(var) | LocalBacking::ParamPtr(var) => {
             let ptr = builder.use_var(var);
             let flags = default_mem_flags(builder);
+            builder.ins().store(flags, val, ptr, 0);
+        }
+        LocalBacking::HeapSlot(slot) => {
+            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let flags = default_mem_flags(builder);
+            let ptr = builder.ins().load(types::I64, flags, slot_addr, 0);
             builder.ins().store(flags, val, ptr, 0);
         }
         LocalBacking::None => {}
@@ -1101,6 +1826,11 @@ fn lower_place_addr<M: Module>(
         }
         LocalBacking::Stack(slot) => builder.ins().stack_addr(types::I64, slot, 0),
         LocalBacking::Heap(var) | LocalBacking::ParamPtr(var) => builder.use_var(var),
+        LocalBacking::HeapSlot(slot) => {
+            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let flags = default_mem_flags(builder);
+            builder.ins().load(types::I64, flags, slot_addr, 0)
+        }
         LocalBacking::None => panic!("cannot take address of unit local %{}", place.base.0),
     };
 
@@ -1261,6 +1991,7 @@ fn lower_assign<M: Module>(
     builder: &mut FunctionBuilder<'_>,
 ) {
     let dst_ty = place_ty(dst, func, lctx);
+    let dst_is_heap = place_may_be_heap(dst, backings);
 
     if let Rvalue::MakeInterface {
         vtable,
@@ -1279,15 +2010,32 @@ fn lower_assign<M: Module>(
             if lctx.types.is_aggregate(*value_ty) {
                 let src_addr =
                     lower_aggregate_operand(value, func, lctx, module, rt, backings, builder);
+                if layout.ptr_bitmap != 0 {
+                    emit_write_barrier_range(
+                        module,
+                        rt,
+                        None,
+                        src_addr,
+                        layout.size,
+                        layout.ptr_bitmap,
+                        builder,
+                    );
+                }
                 copy_memory(builder, heap_ptr, src_addr, layout.size, layout.align);
             } else if let Some(val) =
                 lower_scalar_operand(value, func, lctx, module, rt, backings, builder)
             {
+                if layout.ptr_bitmap != 0 {
+                    emit_write_barrier_scalar(module, rt, heap_ptr, val, builder);
+                }
                 let flags = default_mem_flags(builder);
                 builder.ins().store(flags, val, heap_ptr, 0);
             }
             heap_ptr
         };
+        if dst_is_heap {
+            emit_write_barrier_scalar(module, rt, dst_addr, data_ptr, builder);
+        }
         let gv = module.declare_data_in_func(vtable_ids.data_ids[vtable.index()], builder.func);
         let vtable_ptr = builder.ins().symbol_value(types::I64, gv);
         let flags = default_mem_flags(builder);
@@ -1336,8 +2084,11 @@ fn lower_assign<M: Module>(
         let ealign = builder.ins().iconst(types::I64, layout.align.max(1) as i64);
         let cap_val = lower_scalar_operand(cap, func, lctx, module, rt, backings, builder)
             .expect("slice cap must be scalar");
+        let ebm = builder.ins().iconst(types::I64, layout.ptr_bitmap as i64);
         let fref = module.declare_func_in_func(rt.slice_alloc, builder.func);
-        builder.ins().call(fref, &[esize, ealign, cap_val, dst_addr]);
+        builder
+            .ins()
+            .call(fref, &[esize, ealign, cap_val, ebm, dst_addr]);
         return;
     }
 
@@ -1354,10 +2105,11 @@ fn lower_assign<M: Module>(
         let layout = lctx.layout_of(*elem_ty);
         let esize = builder.ins().iconst(types::I64, layout.size as i64);
         let ealign = builder.ins().iconst(types::I64, layout.align.max(1) as i64);
+        let ebm = builder.ins().iconst(types::I64, layout.ptr_bitmap as i64);
         let fref = module.declare_func_in_func(rt.slice_append, builder.func);
         builder
             .ins()
-            .call(fref, &[slice_addr, elem_ptr, esize, ealign, dst_addr]);
+            .call(fref, &[slice_addr, elem_ptr, esize, ealign, ebm, dst_addr]);
         return;
     }
 
@@ -1397,6 +2149,9 @@ fn lower_assign<M: Module>(
                 let new_ptr = builder.ins().iadd(ptr, byte_off);
                 let new_len = builder.ins().isub(hi, lo);
                 let new_cap = builder.ins().isub(cap, lo);
+                if dst_is_heap {
+                    emit_write_barrier_scalar(module, rt, dst_addr, new_ptr, builder);
+                }
                 builder.ins().store(flags, new_ptr, dst_addr, 0);
                 builder.ins().store(flags, new_len, dst_addr, 8);
                 builder.ins().store(flags, new_cap, dst_addr, 16);
@@ -1406,6 +2161,9 @@ fn lower_assign<M: Module>(
                 builder.ins().call(bc_ref, &[lo, hi, len]);
                 let new_ptr = builder.ins().iadd(ptr, lo);
                 let new_len = builder.ins().isub(hi, lo);
+                if dst_is_heap {
+                    emit_write_barrier_scalar(module, rt, dst_addr, new_ptr, builder);
+                }
                 builder.ins().store(flags, new_ptr, dst_addr, 0);
                 builder.ins().store(flags, new_len, dst_addr, 8);
             }
@@ -1460,6 +2218,26 @@ fn lower_assign<M: Module>(
         return;
     }
 
+    if let Rvalue::ChanRecv { chan, elem_ty: _ } = rvalue {
+        let dst_addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
+        let el = lctx.enum_layout_of(dst_ty);
+        let payload_off = el.variant_field_offsets[1][0];
+        let payload_addr = if payload_off == 0 {
+            dst_addr
+        } else {
+            builder.ins().iadd_imm_s(dst_addr, payload_off as i64)
+        };
+        let ch_ptr = lower_scalar_operand(chan, func, lctx, module, rt, backings, builder)
+            .expect("chan handle must be scalar");
+        let fref = module.declare_func_in_func(rt.chan_recv, builder.func);
+        let call = builder.ins().call(fref, &[ch_ptr, payload_addr]);
+        let ok_i8 = builder.inst_results(call)[0];
+        let tag_i32 = builder.ins().uextend(types::I32, ok_i8);
+        let flags = default_mem_flags(builder);
+        builder.ins().store(flags, tag_i32, dst_addr, 0);
+        return;
+    }
+
     if let Rvalue::EnumInit {
         variant_idx,
         fields,
@@ -1491,14 +2269,28 @@ fn lower_assign<M: Module>(
                 builder.ins().iadd_imm_s(dst_addr, off as i64)
             };
             let fty = field_tys[i];
+            let fl = lctx.layout_of(fty);
             if lctx.types.is_aggregate(fty) {
-                let fl = lctx.layout_of(fty);
                 let src_addr =
                     lower_aggregate_operand(op, func, lctx, module, rt, backings, builder);
+                if dst_is_heap && fl.ptr_bitmap != 0 {
+                    emit_write_barrier_range(
+                        module,
+                        rt,
+                        Some(field_addr),
+                        src_addr,
+                        fl.size,
+                        fl.ptr_bitmap,
+                        builder,
+                    );
+                }
                 copy_memory(builder, field_addr, src_addr, fl.size, fl.align);
             } else if let Some(val) =
                 lower_scalar_operand(op, func, lctx, module, rt, backings, builder)
             {
+                if dst_is_heap && fl.ptr_bitmap != 0 {
+                    emit_write_barrier_scalar(module, rt, field_addr, val, builder);
+                }
                 let flags = default_mem_flags(builder);
                 builder.ins().store(flags, val, field_addr, 0);
             }
@@ -1525,14 +2317,28 @@ fn lower_assign<M: Module>(
                 builder.ins().iadd_imm_s(dst_addr, off as i64)
             };
             let fty = field_tys[i];
+            let fl = lctx.layout_of(fty);
             if lctx.types.is_aggregate(fty) {
-                let fl = lctx.layout_of(fty);
                 let src_addr =
                     lower_aggregate_operand(op, func, lctx, module, rt, backings, builder);
+                if dst_is_heap && fl.ptr_bitmap != 0 {
+                    emit_write_barrier_range(
+                        module,
+                        rt,
+                        Some(field_addr),
+                        src_addr,
+                        fl.size,
+                        fl.ptr_bitmap,
+                        builder,
+                    );
+                }
                 copy_memory(builder, field_addr, src_addr, fl.size, fl.align);
             } else if let Some(val) =
                 lower_scalar_operand(op, func, lctx, module, rt, backings, builder)
             {
+                if dst_is_heap && fl.ptr_bitmap != 0 {
+                    emit_write_barrier_scalar(module, rt, field_addr, val, builder);
+                }
                 let flags = default_mem_flags(builder);
                 builder.ins().store(flags, val, field_addr, 0);
             }
@@ -1545,6 +2351,17 @@ fn lower_assign<M: Module>(
             let layout = lctx.layout_of(dst_ty);
             let dst_addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
             let src_addr = lower_aggregate_operand(op, func, lctx, module, rt, backings, builder);
+            if dst_is_heap && layout.ptr_bitmap != 0 {
+                emit_write_barrier_range(
+                    module,
+                    rt,
+                    Some(dst_addr),
+                    src_addr,
+                    layout.size,
+                    layout.ptr_bitmap,
+                    builder,
+                );
+            }
             copy_memory(builder, dst_addr, src_addr, layout.size, layout.align);
         }
         return;
@@ -1552,10 +2369,18 @@ fn lower_assign<M: Module>(
 
     let val = lower_scalar_rvalue(rvalue, func, lctx, module, rt, backings, builder);
     if let Some(v) = val {
+        let layout = lctx.layout_of(dst_ty);
         if dst.projections.is_empty() {
+            if dst_is_heap && layout.ptr_bitmap != 0 {
+                let addr = lower_local_addr(dst.base, backings, builder);
+                emit_write_barrier_scalar(module, rt, addr, v, builder);
+            }
             store_scalar_to_local(dst.base, v, backings, builder);
         } else {
             let addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
+            if dst_is_heap && layout.ptr_bitmap != 0 {
+                emit_write_barrier_scalar(module, rt, addr, v, builder);
+            }
             let flags = default_mem_flags(builder);
             builder.ins().store(flags, v, addr, 0);
         }
@@ -1607,24 +2432,41 @@ fn lower_scalar_rvalue<M: Module>(
             let byte_addr = builder.ins().iadd(ptr, idx);
             Some(builder.ins().load(types::I8, flags, byte_addr, 0))
         }
-        Rvalue::Len { target, target_ty } => {
-            if matches!(lctx.types.kind(*target_ty), TyKind::Map(_, _)) {
+        Rvalue::Len { target, target_ty } => match lctx.types.kind(*target_ty) {
+            TyKind::Map(_, _) => {
                 let map_ptr =
                     lower_scalar_operand(target, func, lctx, module, rt, backings, builder)?;
                 let fref = module.declare_func_in_func(rt.map_len, builder.func);
                 let call = builder.ins().call(fref, &[map_ptr]);
                 Some(builder.inst_results(call)[0])
-            } else {
+            }
+            TyKind::Chan(_) => {
+                let ch_ptr =
+                    lower_scalar_operand(target, func, lctx, module, rt, backings, builder)?;
+                let fref = module.declare_func_in_func(rt.chan_len, builder.func);
+                let call = builder.ins().call(fref, &[ch_ptr]);
+                Some(builder.inst_results(call)[0])
+            }
+            _ => {
                 let addr =
                     lower_aggregate_operand(target, func, lctx, module, rt, backings, builder);
                 let flags = default_mem_flags(builder);
                 Some(builder.ins().load(types::I64, flags, addr, 8))
             }
-        }
-        Rvalue::Cap { target } => {
-            let addr = lower_aggregate_operand(target, func, lctx, module, rt, backings, builder);
-            let flags = default_mem_flags(builder);
-            Some(builder.ins().load(types::I64, flags, addr, 16))
+        },
+        Rvalue::Cap { target, target_ty } => {
+            if matches!(lctx.types.kind(*target_ty), TyKind::Chan(_)) {
+                let ch_ptr =
+                    lower_scalar_operand(target, func, lctx, module, rt, backings, builder)?;
+                let fref = module.declare_func_in_func(rt.chan_cap, builder.func);
+                let call = builder.ins().call(fref, &[ch_ptr]);
+                Some(builder.inst_results(call)[0])
+            } else {
+                let addr =
+                    lower_aggregate_operand(target, func, lctx, module, rt, backings, builder);
+                let flags = default_mem_flags(builder);
+                Some(builder.ins().load(types::I64, flags, addr, 16))
+            }
         }
         Rvalue::MapNew { key_ty, val_ty } => {
             let kl = lctx.layout_of(*key_ty);
@@ -1633,8 +2475,97 @@ fn lower_scalar_rvalue<M: Module>(
             let ks = builder.ins().iconst(types::I64, kl.size as i64);
             let vs = builder.ins().iconst(types::I64, vl.size as i64);
             let kk = builder.ins().iconst(types::I64, key_kind);
+            let vbm = builder.ins().iconst(types::I64, vl.ptr_bitmap as i64);
             let fref = module.declare_func_in_func(rt.map_new, builder.func);
-            let call = builder.ins().call(fref, &[ks, vs, kk]);
+            let call = builder.ins().call(fref, &[ks, vs, kk, vbm]);
+            Some(builder.inst_results(call)[0])
+        }
+        Rvalue::ChanNew { elem_ty, cap } => {
+            let el = lctx.layout_of(*elem_ty);
+            let esize = builder.ins().iconst(types::I64, el.size as i64);
+            let cap_val = lower_scalar_operand(cap, func, lctx, module, rt, backings, builder)
+                .expect("chan cap must be scalar");
+            let ebm = builder.ins().iconst(types::I64, el.ptr_bitmap as i64);
+            let fref = module.declare_func_in_func(rt.chan_new, builder.func);
+            let call = builder.ins().call(fref, &[esize, cap_val, ebm]);
+            Some(builder.inst_results(call)[0])
+        }
+        Rvalue::Select { cases, has_default } => {
+            // Each `MinkSelectCase` is 32 bytes:
+            //   offset 0:  kind: u8 (0 = recv, 1 = send)
+            //   offset 8:  ch: *mut u8
+            //   offset 16: val_ptr: *mut u8
+            //   offset 24: ok_out: *mut u8
+            let n = cases.len();
+            let cases_addr = if n == 0 {
+                builder.ins().iconst(types::I64, 0)
+            } else {
+                let bytes = (n * 32) as u32;
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    bytes,
+                    3, // align 8
+                ));
+                let base = builder.ins().stack_addr(types::I64, slot, 0);
+                let flags = default_mem_flags(builder);
+                let zero64 = builder.ins().iconst(types::I64, 0);
+
+                for (i, case) in cases.iter().enumerate() {
+                    let off = (i * 32) as i32;
+                    match case {
+                        MirSelectCase::Recv { chan, dst, .. } => {
+                            let ch_ptr = lower_scalar_operand(
+                                chan, func, lctx, module, rt, backings, builder,
+                            )
+                            .expect("select chan must be scalar");
+                            let (val_ptr, ok_out) = if let Some(lid) = dst {
+                                let opt_ty = func.locals[lid.index()].ty;
+                                let el = lctx.enum_layout_of(opt_ty);
+                                let payload_off = el.variant_field_offsets[1][0];
+                                let dst_addr = lower_local_addr(*lid, backings, builder);
+                                // Zero 4-byte tag word so writing `u8` at byte 0 yields exact little-endian `u32` tag 0/1.
+                                let z32 = builder.ins().iconst(types::I32, 0);
+                                builder.ins().store(flags, z32, dst_addr, 0);
+                                let p_addr = if payload_off == 0 {
+                                    dst_addr
+                                } else {
+                                    builder.ins().iadd_imm_s(dst_addr, payload_off as i64)
+                                };
+                                (p_addr, dst_addr)
+                            } else {
+                                (zero64, zero64)
+                            };
+                            builder.ins().store(flags, zero64, base, off);
+                            builder.ins().store(flags, ch_ptr, base, off + 8);
+                            builder.ins().store(flags, val_ptr, base, off + 16);
+                            builder.ins().store(flags, ok_out, base, off + 24);
+                        }
+                        MirSelectCase::Send {
+                            chan,
+                            value,
+                            elem_ty,
+                        } => {
+                            let ch_ptr = lower_scalar_operand(
+                                chan, func, lctx, module, rt, backings, builder,
+                            )
+                            .expect("select chan must be scalar");
+                            let val_ptr = stage_operand_to_ptr(
+                                value, *elem_ty, func, lctx, module, rt, backings, builder,
+                            );
+                            let kind_send = builder.ins().iconst(types::I64, 1);
+                            builder.ins().store(flags, kind_send, base, off);
+                            builder.ins().store(flags, ch_ptr, base, off + 8);
+                            builder.ins().store(flags, val_ptr, base, off + 16);
+                            builder.ins().store(flags, zero64, base, off + 24);
+                        }
+                    }
+                }
+                base
+            };
+            let num_val = builder.ins().iconst(types::I64, n as i64);
+            let def_val = builder.ins().iconst(types::I8, i64::from(*has_default));
+            let fref = module.declare_func_in_func(rt.select, builder.func);
+            let call = builder.ins().call(fref, &[cases_addr, num_val, def_val]);
             Some(builder.inst_results(call)[0])
         }
         Rvalue::MacroIntrinsic { kind, args } => call_macro_intrinsic(
@@ -1648,7 +2579,8 @@ fn lower_scalar_rvalue<M: Module>(
         | Rvalue::SliceAlloc { .. }
         | Rvalue::SliceAppend { .. }
         | Rvalue::SliceSub { .. }
-        | Rvalue::MapGet { .. } => None,
+        | Rvalue::MapGet { .. }
+        | Rvalue::ChanRecv { .. } => None,
         Rvalue::Unary { op, operand } => {
             let val = lower_scalar_operand(operand, func, lctx, module, rt, backings, builder)?;
             match op {

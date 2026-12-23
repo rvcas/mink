@@ -236,8 +236,12 @@ impl<'a> Collector<'a> {
                 self.walk_expr(mono_id, type_args, target);
                 self.walk_expr(mono_id, type_args, value);
             }
-            StmtKind::Expr(expr) | StmtKind::Defer { expr } => {
+            StmtKind::Expr(expr) | StmtKind::Defer { expr } | StmtKind::Go { expr } => {
                 self.walk_expr(mono_id, type_args, expr);
+            }
+            StmtKind::Send { chan, value } => {
+                self.walk_expr(mono_id, type_args, chan);
+                self.walk_expr(mono_id, type_args, value);
             }
             StmtKind::If {
                 cond,
@@ -259,6 +263,23 @@ impl<'a> Collector<'a> {
                     .map(|aid| self.ast.match_arms.body()[aid.index()])
                     .collect();
                 for body in bodies {
+                    self.walk_stmt(mono_id, type_args, body);
+                }
+            }
+            StmtKind::Select { arms } => {
+                let arm_ids: Vec<_> = self.ast.select_arm_slice(arms).to_vec();
+                for aid in arm_ids {
+                    match self.ast.select_arms.kind()[aid.index()] {
+                        mink_ast::SelectArmKind::Recv { chan, .. } => {
+                            self.walk_expr(mono_id, type_args, chan);
+                        }
+                        mink_ast::SelectArmKind::Send { chan, value } => {
+                            self.walk_expr(mono_id, type_args, chan);
+                            self.walk_expr(mono_id, type_args, value);
+                        }
+                        mink_ast::SelectArmKind::Default => {}
+                    }
+                    let body = self.ast.select_arms.body()[aid.index()];
                     self.walk_stmt(mono_id, type_args, body);
                 }
             }
@@ -304,7 +325,7 @@ impl<'a> Collector<'a> {
             ExprKind::GenericInst { base, .. } => {
                 self.walk_expr(mono_id, type_args, base);
             }
-            ExprKind::Unary { operand, .. } | ExprKind::Try(operand) => {
+            ExprKind::Unary { operand, .. } | ExprKind::Recv(operand) | ExprKind::Try(operand) => {
                 self.walk_expr(mono_id, type_args, operand);
             }
             ExprKind::Binary { lhs, rhs, .. } => {

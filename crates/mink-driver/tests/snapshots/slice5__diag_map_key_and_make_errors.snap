@@ -40,6 +40,6 @@ E0263
  5 │     xs := make([]int)
  6 │     bad := make(int)
    ·                 ─┬─
-   ·                  ╰── expected a slice `[]T` or map `map[K]V`
+   ·                  ╰── expected a slice `[]T`, map `map[K]V`, or channel `chan T`
  7 │     return 0
    ╰────

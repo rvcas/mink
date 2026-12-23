@@ -169,10 +169,76 @@ impl<'a> FnEscapeCtx<'a> {
             }
             StmtKind::ForRange { iter, body, .. } => {
                 let srcs = self.walk_expr(iter);
-                if let Some((_, Some(val_lid))) = self.typed.stmt_for_range_locals[id.index()] {
-                    self.points_to[val_lid.index()].extend(srcs);
+                if let Some((idx_lid, val_lid)) = self.typed.stmt_for_range_locals[id.index()] {
+                    if let Some(lid) = val_lid {
+                        self.points_to[lid.index()].extend(srcs.iter().copied());
+                    } else if let Some(lid) = idx_lid {
+                        self.points_to[lid.index()].extend(srcs);
+                    }
                 }
                 self.walk_stmt(body);
+            }
+            StmtKind::Go { expr } => {
+                // Every pointer argument or receiver passed to a spawned goroutine escapes
+                // the spawning function's stack frame because the goroutine may outlive it.
+                match self.ast.expr_kind(expr) {
+                    ExprKind::Call { callee, args } => {
+                        let _ = self.walk_expr(callee);
+                        for &arg in self.ast.expr_slice(args) {
+                            for s in self.walk_expr(arg) {
+                                self.escaped[s] = true;
+                            }
+                        }
+                    }
+                    ExprKind::MethodCall { receiver, args, .. } => {
+                        let mut rsrcs = self.walk_expr(receiver);
+                        if matches!(
+                            self.typed.expr_method_calls[expr.index()].map(|m| m.receiver_mode),
+                            Some(ReceiverMode::AutoAddrOf)
+                        ) && let Some(root) = self.root_local(receiver)
+                        {
+                            self.addr_taken[root.index()] = true;
+                            rsrcs.push(root.index());
+                        }
+                        for s in rsrcs {
+                            self.escaped[s] = true;
+                        }
+                        for &arg in self.ast.expr_slice(args) {
+                            for s in self.walk_expr(arg) {
+                                self.escaped[s] = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        for s in self.walk_expr(expr) {
+                            self.escaped[s] = true;
+                        }
+                    }
+                }
+            }
+            StmtKind::Send { chan, value } => {
+                let _ = self.walk_expr(chan);
+                for s in self.walk_expr(value) {
+                    self.escaped[s] = true;
+                }
+            }
+            StmtKind::Select { arms } => {
+                for &aid in self.ast.select_arm_slice(arms) {
+                    match self.ast.select_arms.kind()[aid.index()] {
+                        mink_ast::SelectArmKind::Recv { chan, .. } => {
+                            let _ = self.walk_expr(chan);
+                        }
+                        mink_ast::SelectArmKind::Send { chan, value } => {
+                            let _ = self.walk_expr(chan);
+                            for s in self.walk_expr(value) {
+                                self.escaped[s] = true;
+                            }
+                        }
+                        mink_ast::SelectArmKind::Default => {}
+                    }
+                    let body = self.ast.select_arms.body()[aid.index()];
+                    self.walk_stmt(body);
+                }
             }
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
@@ -407,6 +473,10 @@ impl<'a> FnEscapeCtx<'a> {
                     Vec::new()
                 }
             }
+            ExprKind::Recv(inner) => {
+                let _ = self.walk_expr(inner);
+                Vec::new()
+            }
             ExprKind::MacroCall { .. } => Vec::new(),
         };
 
@@ -428,6 +498,7 @@ impl<'a> FnEscapeCtx<'a> {
             TyKind::Ptr(_)
             | TyKind::Slice(_)
             | TyKind::Map(_, _)
+            | TyKind::Chan(_)
             | TyKind::Interface(_)
             | TyKind::Param(_, _)
             | TyKind::Assoc { .. } => true,

@@ -33,6 +33,7 @@ define_id!(MapEntryId);
 define_id!(VariantId);
 define_id!(PatternId);
 define_id!(MatchArmId);
+define_id!(SelectArmId);
 define_id!(TypeId);
 define_id!(StmtId);
 define_id!(ExprId);
@@ -367,6 +368,28 @@ pub struct MatchArmNode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectArmKind {
+    Recv {
+        binding: Option<(Symbol, Span)>,
+        chan: ExprId,
+    },
+    Send {
+        chan: ExprId,
+        value: ExprId,
+    },
+    Default,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct SelectArmNode {
+    pub kind: SelectArmKind,
+    pub body: StmtId,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
     Named(Symbol),
     Qualified {
@@ -391,6 +414,7 @@ pub enum TypeKind {
         key: TypeId,
         val: TypeId,
     },
+    Chan(TypeId),
     Ptr(TypeId),
     Tuple(IdxRange<TypeId>),
     Error,
@@ -426,6 +450,9 @@ pub enum StmtKind {
         scrutinee: ExprId,
         arms: IdxRange<MatchArmId>,
     },
+    Select {
+        arms: IdxRange<SelectArmId>,
+    },
     For {
         cond: Option<ExprId>,
         body: StmtId,
@@ -435,6 +462,13 @@ pub enum StmtKind {
         value_name: Option<(Symbol, Span)>,
         iter: ExprId,
         body: StmtId,
+    },
+    Go {
+        expr: ExprId,
+    },
+    Send {
+        chan: ExprId,
+        value: ExprId,
     },
     Defer {
         expr: ExprId,
@@ -536,6 +570,7 @@ pub enum ExprKind {
         name_span: Span,
         args: IdxRange<ExprId>,
     },
+    Recv(ExprId),
     Try(ExprId),
     Error,
 }
@@ -570,6 +605,7 @@ pub struct Ast {
     pub variants: Soa<VariantNode>,
     pub patterns: Soa<PatternNode>,
     pub match_arms: Soa<MatchArmNode>,
+    pub select_arms: Soa<SelectArmNode>,
     pub types: Soa<TypeNode>,
     pub stmts: Soa<StmtNode>,
     pub exprs: Soa<ExprNode>,
@@ -588,6 +624,7 @@ pub struct Ast {
     pub variant_lists: Vec<VariantId>,
     pub pattern_lists: Vec<PatternId>,
     pub match_arm_lists: Vec<MatchArmId>,
+    pub select_arm_lists: Vec<SelectArmId>,
     pub type_lists: Vec<TypeId>,
     pub stmt_lists: Vec<StmtId>,
     pub expr_lists: Vec<ExprId>,
@@ -732,6 +769,15 @@ impl Clone for Ast {
                 context: self.match_arms.context()[i],
             });
         }
+        let mut select_arms = Soa::<SelectArmNode>::with_capacity(self.select_arms.len());
+        for i in 0..self.select_arms.len() {
+            select_arms.push(SelectArmNode {
+                kind: self.select_arms.kind()[i],
+                body: self.select_arms.body()[i],
+                span: self.select_arms.span()[i],
+                context: self.select_arms.context()[i],
+            });
+        }
         let mut types = Soa::<TypeNode>::with_capacity(self.types.len());
         for i in 0..self.types.len() {
             types.push(TypeNode {
@@ -774,6 +820,7 @@ impl Clone for Ast {
             variants,
             patterns,
             match_arms,
+            select_arms,
             types,
             stmts,
             exprs,
@@ -791,6 +838,7 @@ impl Clone for Ast {
             variant_lists: self.variant_lists.clone(),
             pattern_lists: self.pattern_lists.clone(),
             match_arm_lists: self.match_arm_lists.clone(),
+            select_arm_lists: self.select_arm_lists.clone(),
             type_lists: self.type_lists.clone(),
             stmt_lists: self.stmt_lists.clone(),
             expr_lists: self.expr_lists.clone(),
@@ -1094,6 +1142,34 @@ impl Ast {
             context,
         });
         id
+    }
+
+    pub fn push_select_arm(
+        &mut self,
+        kind: SelectArmKind,
+        body: StmtId,
+        span: Span,
+        context: SyntaxContext,
+    ) -> SelectArmId {
+        let id = SelectArmId(self.select_arms.len() as u32);
+        self.select_arms.push(SelectArmNode {
+            kind,
+            body,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_select_arm_list(&mut self, items: &[SelectArmId]) -> IdxRange<SelectArmId> {
+        let start = self.select_arm_lists.len() as u32;
+        self.select_arm_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    #[inline]
+    pub fn select_arm_slice(&self, range: IdxRange<SelectArmId>) -> &[SelectArmId] {
+        &self.select_arm_lists[range.as_range()]
     }
 
     pub fn push_type(&mut self, kind: TypeKind, span: Span, context: SyntaxContext) -> TypeId {
@@ -1608,6 +1684,7 @@ impl Ast {
                     .collect();
                 format!("{qname}!({})", parts.join(", "))
             }
+            ExprKind::Recv(inner) => format!("(<-{})", self.format_expr_source(inner, interner)),
             ExprKind::Try(inner) => format!("{}?", self.format_expr_source(inner, interner)),
             ExprKind::Error => "<error>".to_owned(),
         }
@@ -1845,6 +1922,7 @@ impl Ast {
                 self.fmt_type_inline(key, interner),
                 self.fmt_type_inline(val, interner)
             ),
+            TypeKind::Chan(elem) => format!("chan {}", self.fmt_type_inline(elem, interner)),
             TypeKind::Ptr(inner) => format!("*{}", self.fmt_type_inline(inner, interner)),
             TypeKind::Tuple(elems) => {
                 let parts: Vec<String> = self
@@ -1951,6 +2029,33 @@ impl Ast {
                     self.fmt_stmt(body, interner, indent + 2, out);
                 }
             }
+            StmtKind::Select { arms } => {
+                let _ = writeln!(out, "{pad}Select");
+                let arm_pad = "  ".repeat(indent + 1);
+                for &aid in self.select_arm_slice(arms) {
+                    let kind = self.select_arms.kind()[aid.index()];
+                    let body = self.select_arms.body()[aid.index()];
+                    match kind {
+                        SelectArmKind::Recv { binding, chan } => {
+                            if let Some((sym, _)) = binding {
+                                let _ = writeln!(out, "{arm_pad}Recv {} := <-", interner.resolve(sym));
+                            } else {
+                                let _ = writeln!(out, "{arm_pad}Recv <-");
+                            }
+                            self.fmt_expr(chan, interner, indent + 2, out);
+                        }
+                        SelectArmKind::Send { chan, value } => {
+                            let _ = writeln!(out, "{arm_pad}Send");
+                            self.fmt_expr(chan, interner, indent + 2, out);
+                            self.fmt_expr(value, interner, indent + 2, out);
+                        }
+                        SelectArmKind::Default => {
+                            let _ = writeln!(out, "{arm_pad}Default");
+                        }
+                    }
+                    self.fmt_stmt(body, interner, indent + 2, out);
+                }
+            }
             StmtKind::For { cond, body } => {
                 let _ = writeln!(out, "{pad}For");
                 if let Some(c) = cond {
@@ -1974,6 +2079,15 @@ impl Ast {
                 }
                 self.fmt_expr(iter, interner, indent + 1, out);
                 self.fmt_stmt(body, interner, indent + 1, out);
+            }
+            StmtKind::Go { expr } => {
+                let _ = writeln!(out, "{pad}Go");
+                self.fmt_expr(expr, interner, indent + 1, out);
+            }
+            StmtKind::Send { chan, value } => {
+                let _ = writeln!(out, "{pad}Send");
+                self.fmt_expr(chan, interner, indent + 1, out);
+                self.fmt_expr(value, interner, indent + 1, out);
             }
             StmtKind::Defer { expr } => {
                 let _ = writeln!(out, "{pad}Defer");
@@ -2168,6 +2282,10 @@ impl Ast {
                 for &arg in self.expr_slice(args) {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
+            }
+            ExprKind::Recv(inner) => {
+                let _ = writeln!(out, "{pad}Recv(<-)");
+                self.fmt_expr(inner, interner, indent + 1, out);
             }
             ExprKind::Try(inner) => {
                 let _ = writeln!(out, "{pad}Try(?)");

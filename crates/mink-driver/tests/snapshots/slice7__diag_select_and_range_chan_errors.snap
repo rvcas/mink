@@ -1,0 +1,72 @@
+---
+source: crates/mink-driver/tests/slice7.rs
+---
+=== source ===
+package main
+
+fn BadSelect(ch chan int, n int) int {
+    for i, v := range ch {
+        n = i + v
+    }
+    select {
+        v := <-n => { return 1 }
+        ch <- "oops" => { return 2 }
+        default => { return 3 }
+        default => { return 4 }
+    }
+}
+
+=== diagnostics ===
+E0284
+
+  × `for ... range` over a channel takes at most one variable
+   ╭─[test.mink:4:12]
+ 3 │ fn BadSelect(ch chan int, n int) int {
+ 4 │     for i, v := range ch {
+   ·            ┬
+   ·            ╰── unexpected second iteration variable
+ 5 │         n = i + v
+   ╰────
+E0205
+
+  × cannot find `v` in this scope
+   ╭─[test.mink:5:17]
+ 4 │     for i, v := range ch {
+ 5 │         n = i + v
+   ·                 ┬
+   ·                 ╰── not found in this scope
+ 6 │     }
+   ╰────
+E0281
+
+  × cannot receive from non-channel type `int`
+   ╭─[test.mink:8:16]
+ 7 │     select {
+ 8 │         v := <-n => { return 1 }
+   ·                ┬
+   ·                ╰── expected a channel `chan T`
+ 9 │         ch <- "oops" => { return 2 }
+   ╰────
+E0206
+
+  × cannot send `string` on channel of type `chan int`
+    ╭─[test.mink:9:15]
+  8 │         v := <-n => { return 1 }
+  9 │         ch <- "oops" => { return 2 }
+    ·               ───┬──
+    ·                  ╰── expected `int`, found `string`
+ 10 │         default => { return 3 }
+    ╰────
+E0283
+
+  × duplicate `default` arm in `select`
+    ╭─[test.mink:11:9]
+  9 │         ch <- "oops" => { return 2 }
+ 10 │         default => { return 3 }
+    ·         ───────────┬───────────
+    ·                    ╰── first `default` arm here
+ 11 │         default => { return 4 }
+    ·         ───────────┬───────────
+    ·                    ╰── duplicate `default` arm
+ 12 │     }
+    ╰────

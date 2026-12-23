@@ -1,0 +1,77 @@
+---
+source: crates/mink-driver/tests/slice7.rs
+---
+=== source ===
+package main
+
+fn Bad(ch chan int, n int) int {
+    go 42
+    n <- 1
+    ch <- "wrong"
+    x := <-n
+    close(n)
+    gc(1)
+    return 0
+}
+
+=== diagnostics ===
+E0280
+
+  × `go` requires a function or method call
+   ╭─[test.mink:4:8]
+ 3 │ fn Bad(ch chan int, n int) int {
+ 4 │     go 42
+   ·        ─┬
+   ·         ╰── expected a function or method call
+ 5 │     n <- 1
+   ╰────
+E0281
+
+  × cannot send to non-channel type `int`
+   ╭─[test.mink:5:5]
+ 4 │     go 42
+ 5 │     n <- 1
+   ·     ┬
+   ·     ╰── expected a channel `chan T`
+ 6 │     ch <- "wrong"
+   ╰────
+E0206
+
+  × cannot send `string` on channel of type `chan int`
+   ╭─[test.mink:6:11]
+ 5 │     n <- 1
+ 6 │     ch <- "wrong"
+   ·           ───┬───
+   ·              ╰── expected `int`, found `string`
+ 7 │     x := <-n
+   ╰────
+E0281
+
+  × cannot receive from non-channel type `int`
+   ╭─[test.mink:7:12]
+ 6 │     ch <- "wrong"
+ 7 │     x := <-n
+   ·            ┬
+   ·            ╰── expected a channel `chan T`
+ 8 │     close(n)
+   ╰────
+E0282
+
+  × cannot `close` non-channel type `int`
+   ╭─[test.mink:8:11]
+ 7 │     x := <-n
+ 8 │     close(n)
+   ·           ┬
+   ·           ╰── expected a channel `chan T`
+ 9 │     gc(1)
+   ╰────
+E0285
+
+  × `gc` expects 0 arguments, found 1
+    ╭─[test.mink:9:5]
+  8 │     close(n)
+  9 │     gc(1)
+    ·     ──┬──
+    ·       ╰── expected `gc()`
+ 10 │     return 0
+    ╰────

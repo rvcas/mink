@@ -1,11 +1,19 @@
 //! Mink runtime library.
 //!
 //! Linked statically into AOT binaries and registered by symbol into the
-//! in-process Cranelift JIT runner. Houses the Go-style segregated size-class
-//! span heap allocator foundation (`mink_rt_alloc`) and runtime entry/panic ABI.
+//! in-process Cranelift JIT runner. Houses:
+//! - Go-style segregated size-class span heap allocator (`heap`)
+//! - Concurrent tri-color mark-sweep GC with Yuasa + Dijkstra hybrid write barrier
+//!   and precise compiler-emitted stack root frames (`gc`)
+//! - M:N (`G` / `M` / `P`) work-stealing goroutine scheduler (`sched`)
+//! - Typed unbuffered/buffered channels and deadlock-free fair `select` (`chan`)
+//! - Runtime helpers for strings, slices, and GC-managed maps
 
+pub mod chan;
+pub mod gc;
 pub mod heap;
 pub mod map;
+pub mod sched;
 pub mod slice;
 pub mod string;
 
@@ -14,11 +22,23 @@ use std::process;
 use std::slice as std_slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use heap::{AllocStats, MinkTypeDesc, mink_rt_alloc, thread_alloc_stats};
+pub use chan::{
+    MinkSelectCase, SELECT_RECV, SELECT_SEND, mink_rt_chan_cap, mink_rt_chan_close,
+    mink_rt_chan_len, mink_rt_chan_new, mink_rt_chan_recv, mink_rt_chan_send, mink_rt_select,
+};
+pub use gc::{
+    MinkGcFrame, MinkGcRootSlot, mink_rt_gc_collect, mink_rt_gc_pop_frame, mink_rt_gc_push_frame,
+    mink_rt_gc_safepoint, mink_rt_write_barrier, mink_rt_write_barrier_range,
+};
+pub use heap::{
+    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc,
+    thread_alloc_stats,
+};
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
     mink_rt_map_new, mink_rt_map_set,
 };
+pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, sched_stats};
 pub use slice::{
     MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_append,
     mink_rt_slice_bounds_check,
@@ -57,6 +77,24 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_init", mink_rt_init as *const u8),
         ("mink_rt_panic", mink_rt_panic as *const u8),
         ("mink_rt_alloc", mink_rt_alloc as *const u8),
+        ("mink_rt_gc_push_frame", mink_rt_gc_push_frame as *const u8),
+        ("mink_rt_gc_pop_frame", mink_rt_gc_pop_frame as *const u8),
+        ("mink_rt_gc_safepoint", mink_rt_gc_safepoint as *const u8),
+        ("mink_rt_gc_collect", mink_rt_gc_collect as *const u8),
+        ("mink_rt_write_barrier", mink_rt_write_barrier as *const u8),
+        (
+            "mink_rt_write_barrier_range",
+            mink_rt_write_barrier_range as *const u8,
+        ),
+        ("mink_rt_go_spawn", mink_rt_go_spawn as *const u8),
+        ("mink_rt_gosched", mink_rt_gosched as *const u8),
+        ("mink_rt_chan_new", mink_rt_chan_new as *const u8),
+        ("mink_rt_chan_len", mink_rt_chan_len as *const u8),
+        ("mink_rt_chan_cap", mink_rt_chan_cap as *const u8),
+        ("mink_rt_chan_send", mink_rt_chan_send as *const u8),
+        ("mink_rt_chan_recv", mink_rt_chan_recv as *const u8),
+        ("mink_rt_chan_close", mink_rt_chan_close as *const u8),
+        ("mink_rt_select", mink_rt_select as *const u8),
         ("mink_rt_str_eq", mink_rt_str_eq as *const u8),
         ("mink_rt_str_concat", mink_rt_str_concat as *const u8),
         ("mink_rt_slice_alloc", mink_rt_slice_alloc as *const u8),
