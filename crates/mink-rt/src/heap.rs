@@ -358,7 +358,12 @@ impl Heap {
         self.span_index.insert(pos, range);
     }
 
-    fn alloc_with_trace(&mut self, size: usize, align: usize, trace: SlotTrace) -> (*mut u8, usize) {
+    fn alloc_with_trace(
+        &mut self,
+        size: usize,
+        align: usize,
+        trace: SlotTrace,
+    ) -> (*mut u8, usize) {
         let mark_black = GC_ALLOC_BLACK.load(Ordering::Acquire);
         let actual_size;
         let ptr = if let Some(class_idx) = Self::size_class_index(size, align) {
@@ -565,7 +570,11 @@ impl Heap {
         let mut live_bytes = 0u64;
         for class in &self.classes {
             for span in class {
-                let count: u64 = span.alloc_bits.iter().map(|w| u64::from(w.count_ones())).sum();
+                let count: u64 = span
+                    .alloc_bits
+                    .iter()
+                    .map(|w| u64::from(w.count_ones()))
+                    .sum();
                 live_objs += count;
                 live_bytes += count * span.elem_size as u64;
             }
@@ -599,7 +608,12 @@ impl Heap {
 }
 
 #[inline]
-pub(crate) fn trace_bitmap(base_addr: usize, size: usize, ptr_bitmap: u64, out_ptrs: &mut Vec<usize>) {
+pub(crate) fn trace_bitmap(
+    base_addr: usize,
+    size: usize,
+    ptr_bitmap: u64,
+    out_ptrs: &mut Vec<usize>,
+) {
     if ptr_bitmap == 0 {
         return;
     }

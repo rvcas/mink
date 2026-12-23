@@ -210,20 +210,17 @@ fn emit_c_main_wrapper(
     let mut rt_init_sig = Signature::new(call_conv);
     rt_init_sig.params.push(AbiParam::new(types::I32));
     rt_init_sig.params.push(AbiParam::new(types::I64));
-    let rt_init_id = match module.declare_function(
-        "mink_rt_init_args",
-        Linkage::Import,
-        &rt_init_sig,
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            diagnostics.push(
-                Diagnostic::error(format!("failed to import `mink_rt_init_args`: {err}"))
-                    .with_code("E0304"),
-            );
-            return None;
-        }
-    };
+    let rt_init_id =
+        match module.declare_function("mink_rt_init_args", Linkage::Import, &rt_init_sig) {
+            Ok(id) => id,
+            Err(err) => {
+                diagnostics.push(
+                    Diagnostic::error(format!("failed to import `mink_rt_init_args`: {err}"))
+                        .with_code("E0304"),
+                );
+                return None;
+            }
+        };
 
     let rt_flush_sig = Signature::new(call_conv);
     let rt_flush_id =
@@ -288,8 +285,7 @@ fn emit_c_main_wrapper(
 
     if let Err(err) = module.define_function(c_main_id, ctx) {
         diagnostics.push(
-            Diagnostic::error(format!("failed to define C entry `main`: {err}"))
-                .with_code("E0304"),
+            Diagnostic::error(format!("failed to define C entry `main`: {err}")).with_code("E0304"),
         );
         return None;
     }

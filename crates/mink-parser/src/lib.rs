@@ -67,7 +67,14 @@ pub fn parse_tokens(
         imports: Vec::new(),
         decls: Vec::new(),
     });
-    parse_tokens_into_package(tokens, PkgId::ROOT, underscore, interner, &mut ast, diagnostics);
+    parse_tokens_into_package(
+        tokens,
+        PkgId::ROOT,
+        underscore,
+        interner,
+        &mut ast,
+        diagnostics,
+    );
     if let Some(root) = ast.packages.first() {
         ast.package_name = root.name;
         ast.package_span = root.name_span;
@@ -401,34 +408,34 @@ impl<'a> Parser<'a> {
                 match self.peek() {
                     TokenKind::Ident(first) => {
                         let first_span = self.bump_span();
-                        let (pkg, arg_name, arg_name_span, full_span) =
-                            if self.eat(TokenKind::Dot) {
-                                match self.peek() {
-                                    TokenKind::Ident(second) => {
-                                        let second_span = self.bump_span();
-                                        (
-                                            Some((first, first_span)),
-                                            second,
-                                            second_span,
-                                            first_span.merge(second_span),
-                                        )
-                                    }
-                                    other => {
-                                        let sp = self.current_span();
-                                        self.diagnostics.push(
-                                            Diagnostic::error(format!(
-                                                "expected macro name after `.`, found {}",
-                                                other.description()
-                                            ))
-                                            .with_code("E0125")
-                                            .with_label(sp, "expected identifier"),
-                                        );
-                                        (None, first, first_span, first_span)
-                                    }
+                        let (pkg, arg_name, arg_name_span, full_span) = if self.eat(TokenKind::Dot)
+                        {
+                            match self.peek() {
+                                TokenKind::Ident(second) => {
+                                    let second_span = self.bump_span();
+                                    (
+                                        Some((first, first_span)),
+                                        second,
+                                        second_span,
+                                        first_span.merge(second_span),
+                                    )
                                 }
-                            } else {
-                                (None, first, first_span, first_span)
-                            };
+                                other => {
+                                    let sp = self.current_span();
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "expected macro name after `.`, found {}",
+                                            other.description()
+                                        ))
+                                        .with_code("E0125")
+                                        .with_label(sp, "expected identifier"),
+                                    );
+                                    (None, first, first_span, first_span)
+                                }
+                            }
+                        } else {
+                            (None, first, first_span, first_span)
+                        };
                         args.push(self.ast.push_attr_arg(
                             pkg,
                             arg_name,
@@ -470,8 +477,13 @@ impl<'a> Parser<'a> {
         };
 
         let arg_range = self.ast.push_attr_arg_list(&args);
-        self.ast
-            .push_attr(name, name_span, arg_range, start.merge(end), self.default_ctx)
+        self.ast.push_attr(
+            name,
+            name_span,
+            arg_range,
+            start.merge(end),
+            self.default_ctx,
+        )
     }
 
     fn parse_decl(&mut self) -> DeclId {
@@ -486,9 +498,9 @@ impl<'a> Parser<'a> {
             self.ast.push_attr_list(&attrs)
         };
 
-        let is_derive_macro = attrs
-            .iter()
-            .any(|&aid| self.interner.resolve(self.ast.attrs.name()[aid.index()]) == "derive_macro");
+        let is_derive_macro = attrs.iter().any(|&aid| {
+            self.interner.resolve(self.ast.attrs.name()[aid.index()]) == "derive_macro"
+        });
 
         let decl = match self.peek() {
             TokenKind::Fn => self.parse_fn_decl(false, false),
@@ -548,11 +560,13 @@ impl<'a> Parser<'a> {
                         other.description()
                     ))
                     .with_code("E0102")
-                    .with_label(span, "expected `fn`, `macro`, `type`, or `impl` declaration"),
+                    .with_label(
+                        span,
+                        "expected `fn`, `macro`, `type`, or `impl` declaration",
+                    ),
                 );
                 self.recover_top_level();
-                self.ast
-                    .push_decl(DeclKind::Error, span, self.default_ctx)
+                self.ast.push_decl(DeclKind::Error, span, self.default_ctx)
             }
         };
 
@@ -589,14 +603,13 @@ impl<'a> Parser<'a> {
 
         let (_, param_range) = self.parse_param_list(false);
 
-        let return_type = if !self.at(TokenKind::LBrace)
-            && !self.at(TokenKind::Semi)
-            && !self.at(TokenKind::Eof)
-        {
-            Some(self.parse_type())
-        } else {
-            None
-        };
+        let return_type =
+            if !self.at(TokenKind::LBrace) && !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof)
+            {
+                Some(self.parse_type())
+            } else {
+                None
+            };
 
         let body = self.parse_block();
         let end = self.ast.stmt_span(body);
@@ -647,7 +660,10 @@ impl<'a> Parser<'a> {
 
             let mut bounds = Vec::new();
             let mut end_span = name_span;
-            if !self.at(TokenKind::Comma) && !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
+            if !self.at(TokenKind::Comma)
+                && !self.at(TokenKind::RBracket)
+                && !self.at(TokenKind::Eof)
+            {
                 loop {
                     let b = self.parse_type();
                     end_span = self.ast.type_span(b);
@@ -995,7 +1011,10 @@ impl<'a> Parser<'a> {
                             other.description()
                         ))
                         .with_code("E0124")
-                        .with_label(span, "only associated types and methods allowed in `interface`"),
+                        .with_label(
+                            span,
+                            "only associated types and methods allowed in `interface`",
+                        ),
                     );
                     self.recover_until(&[TokenKind::Type, TokenKind::Fn, TokenKind::RBrace]);
                 }
@@ -1273,13 +1292,9 @@ impl<'a> Parser<'a> {
                 let err_ty = self
                     .ast
                     .push_type(TypeKind::Error, name_span, self.default_ctx);
-                let pid = self.ast.push_param(
-                    param_name,
-                    name_span,
-                    err_ty,
-                    name_span,
-                    self.default_ctx,
-                );
+                let pid =
+                    self.ast
+                        .push_param(param_name, name_span, err_ty, name_span, self.default_ctx);
                 collected.push(pid);
             } else {
                 let ty = self.parse_type();
@@ -1309,18 +1324,22 @@ impl<'a> Parser<'a> {
                 let start = self.bump_span();
                 let inner = self.parse_type();
                 let end = self.ast.type_span(inner);
-                return self
-                    .ast
-                    .push_type(TypeKind::Ptr(inner), start.merge(end), self.default_ctx);
+                return self.ast.push_type(
+                    TypeKind::Ptr(inner),
+                    start.merge(end),
+                    self.default_ctx,
+                );
             }
             TokenKind::LBracket => {
                 let start = self.bump_span();
                 self.expect(TokenKind::RBracket, "expected `]` in slice type `[]T`");
                 let elem = self.parse_type();
                 let end = self.ast.type_span(elem);
-                return self
-                    .ast
-                    .push_type(TypeKind::Slice(elem), start.merge(end), self.default_ctx);
+                return self.ast.push_type(
+                    TypeKind::Slice(elem),
+                    start.merge(end),
+                    self.default_ctx,
+                );
             }
             TokenKind::Map => {
                 let start = self.bump_span();
@@ -1339,13 +1358,18 @@ impl<'a> Parser<'a> {
                 let start = self.bump_span();
                 let elem = self.parse_type();
                 let end = self.ast.type_span(elem);
-                return self
-                    .ast
-                    .push_type(TypeKind::Chan(elem), start.merge(end), self.default_ctx);
+                return self.ast.push_type(
+                    TypeKind::Chan(elem),
+                    start.merge(end),
+                    self.default_ctx,
+                );
             }
             TokenKind::Fn => {
                 let start = self.bump_span();
-                self.expect(TokenKind::LParen, "expected `(` after `fn` in function type");
+                self.expect(
+                    TokenKind::LParen,
+                    "expected `(` after `fn` in function type",
+                );
                 let mut params = Vec::new();
                 while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                     params.push(self.parse_type());
@@ -1405,9 +1429,11 @@ impl<'a> Parser<'a> {
                     return elems[0];
                 }
                 let range = self.ast.push_type_list(&elems);
-                return self
-                    .ast
-                    .push_type(TypeKind::Tuple(range), start.merge(end), self.default_ctx);
+                return self.ast.push_type(
+                    TypeKind::Tuple(range),
+                    start.merge(end),
+                    self.default_ctx,
+                );
             }
             TokenKind::SelfUpper => {
                 let span = self.bump_span();
@@ -1452,16 +1478,11 @@ impl<'a> Parser<'a> {
             other => {
                 let span = self.current_span();
                 self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "expected type name, found {}",
-                        other.description()
-                    ))
-                    .with_code("E0106")
-                    .with_label(span, "expected a type"),
+                    Diagnostic::error(format!("expected type name, found {}", other.description()))
+                        .with_code("E0106")
+                        .with_label(span, "expected a type"),
                 );
-                return self
-                    .ast
-                    .push_type(TypeKind::Error, span, self.default_ctx);
+                return self.ast.push_type(TypeKind::Error, span, self.default_ctx);
             }
         };
 
@@ -1519,9 +1540,7 @@ impl<'a> Parser<'a> {
     fn parse_block(&mut self) -> StmtId {
         let start = self.current_span();
         if !self.expect(TokenKind::LBrace, "expected `{` to start block") {
-            return self
-                .ast
-                .push_stmt(StmtKind::Error, start, self.default_ctx);
+            return self.ast.push_stmt(StmtKind::Error, start, self.default_ctx);
         }
 
         let mut stmts = Vec::new();
@@ -1580,8 +1599,7 @@ impl<'a> Parser<'a> {
             TokenKind::Break => {
                 let span = self.bump_span();
                 self.expect_stmt_end();
-                self.ast
-                    .push_stmt(StmtKind::Break, span, self.default_ctx)
+                self.ast.push_stmt(StmtKind::Break, span, self.default_ctx)
             }
             TokenKind::Continue => {
                 let span = self.bump_span();
@@ -1704,11 +1722,8 @@ impl<'a> Parser<'a> {
         } else if self.eat(TokenKind::LArrow) {
             let value = self.parse_expr(0);
             let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(value));
-            self.ast.push_stmt(
-                StmtKind::Send { chan: lhs, value },
-                span,
-                self.default_ctx,
-            )
+            self.ast
+                .push_stmt(StmtKind::Send { chan: lhs, value }, span, self.default_ctx)
         } else {
             let span = self.ast.expr_span(lhs);
             if let ExprKind::MacroCall {
@@ -1799,12 +1814,9 @@ impl<'a> Parser<'a> {
             }
             let body = self.parse_block();
             let body_span = self.ast.stmt_span(body);
-            let aid = self.ast.push_match_arm(
-                pat,
-                body,
-                pat_span.merge(body_span),
-                self.default_ctx,
-            );
+            let aid =
+                self.ast
+                    .push_match_arm(pat, body, pat_span.merge(body_span), self.default_ctx);
             arms.push(aid);
             let _ = self.eat(TokenKind::Comma);
             self.skip_semis();
@@ -1868,11 +1880,8 @@ impl<'a> Parser<'a> {
                             .with_code("E0121")
                             .with_label(span, "expected integer literal"),
                     );
-                    self.ast.push_pattern(
-                        PatternKind::Error,
-                        start.merge(span),
-                        self.default_ctx,
-                    )
+                    self.ast
+                        .push_pattern(PatternKind::Error, start.merge(span), self.default_ctx)
                 }
             }
             TokenKind::Ident(sym) => {
@@ -1980,7 +1989,10 @@ impl<'a> Parser<'a> {
                     .with_code("E0121")
                     .with_label(span, "expected pattern"),
                 );
-                if !matches!(other, TokenKind::FatArrow | TokenKind::RBrace | TokenKind::Eof) {
+                if !matches!(
+                    other,
+                    TokenKind::FatArrow | TokenKind::RBrace | TokenKind::Eof
+                ) {
                     self.bump_span();
                 }
                 self.ast
@@ -2021,8 +2033,8 @@ impl<'a> Parser<'a> {
                 && matches!(self.peek_nth(2), TokenKind::Ident(_))
                 && self.peek_nth(3) == TokenKind::ColonEq
                 && self.peek_nth(4) == TokenKind::Range;
-            let is_one_var = self.peek_nth(1) == TokenKind::ColonEq
-                && self.peek_nth(2) == TokenKind::Range;
+            let is_one_var =
+                self.peek_nth(1) == TokenKind::ColonEq && self.peek_nth(2) == TokenKind::Range;
             if is_two_var || is_one_var {
                 let first_span = self.bump_span();
                 let index_name = if first_sym == self.underscore {
@@ -2221,10 +2233,7 @@ impl<'a> Parser<'a> {
                     self.allow_struct_lit = false;
                     let chan = self.parse_expr(0);
                     self.allow_struct_lit = prev;
-                    self.expect(
-                        TokenKind::LArrow,
-                        "expected `<-` for send arm in `select`",
-                    );
+                    self.expect(TokenKind::LArrow, "expected `<-` for send arm in `select`");
                     let prev = self.allow_struct_lit;
                     self.allow_struct_lit = false;
                     let value = self.parse_expr(0);
@@ -2236,12 +2245,9 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::FatArrow, "expected `=>` after `select` arm");
             let body = self.parse_block();
             let body_span = self.ast.stmt_span(body);
-            let aid = self.ast.push_select_arm(
-                kind,
-                body,
-                arm_start.merge(body_span),
-                self.default_ctx,
-            );
+            let aid =
+                self.ast
+                    .push_select_arm(kind, body, arm_start.merge(body_span), self.default_ctx);
             arms.push(aid);
             let _ = self.eat(TokenKind::Comma);
             self.skip_semis();
@@ -2289,16 +2295,14 @@ impl<'a> Parser<'a> {
 
     fn parse_return_stmt(&mut self) -> StmtId {
         let start = self.bump_span(); // `return`
-        let (value, end) = if self.at(TokenKind::Semi)
-            || self.at(TokenKind::RBrace)
-            || self.at(TokenKind::Eof)
-        {
-            (None, start)
-        } else {
-            let expr = self.parse_expr(0);
-            let span = self.ast.expr_span(expr);
-            (Some(expr), span)
-        };
+        let (value, end) =
+            if self.at(TokenKind::Semi) || self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                (None, start)
+            } else {
+                let expr = self.parse_expr(0);
+                let span = self.ast.expr_span(expr);
+                (Some(expr), span)
+            };
         self.expect_stmt_end();
         self.ast
             .push_stmt(StmtKind::Return(value), start.merge(end), self.default_ctx)
@@ -2342,11 +2346,9 @@ impl<'a> Parser<'a> {
             self.bump_span();
             let rhs = self.parse_expr(r_bp);
             let span = self.ast.expr_span(lhs).merge(self.ast.expr_span(rhs));
-            lhs = self.ast.push_expr(
-                ExprKind::Binary { op, lhs, rhs },
-                span,
-                self.default_ctx,
-            );
+            lhs = self
+                .ast
+                .push_expr(ExprKind::Binary { op, lhs, rhs }, span, self.default_ctx);
         }
 
         lhs
@@ -2371,8 +2373,11 @@ impl<'a> Parser<'a> {
                             return BracketKind::Slice;
                         }
                         if lhs_can_be_generic {
-                            let first =
-                                self.kinds.get(self.pos + 1).copied().unwrap_or(TokenKind::Eof);
+                            let first = self
+                                .kinds
+                                .get(self.pos + 1)
+                                .copied()
+                                .unwrap_or(TokenKind::Eof);
                             let first_can_start_type = matches!(
                                 first,
                                 TokenKind::Ident(_)
@@ -2599,7 +2604,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Map => self.parse_map_lit(),
             TokenKind::Ident(sym)
-                if self.interner.resolve(sym) == "make" && self.peek_nth(1) == TokenKind::LParen =>
+                if self.interner.resolve(sym) == "make"
+                    && self.peek_nth(1) == TokenKind::LParen =>
             {
                 self.parse_make_expr()
             }
@@ -2659,8 +2665,7 @@ impl<'a> Parser<'a> {
                 ) {
                     self.bump_span();
                 }
-                self.ast
-                    .push_expr(ExprKind::Error, span, self.default_ctx)
+                self.ast.push_expr(ExprKind::Error, span, self.default_ctx)
             }
         }
     }
@@ -2877,7 +2882,10 @@ impl<'a> Parser<'a> {
                 .push_expr(ExprKind::Tuple(range), start.merge(end), self.default_ctx)
         } else {
             self.allow_struct_lit = prev;
-            self.expect(TokenKind::RParen, "expected `)` after parenthesized expression");
+            self.expect(
+                TokenKind::RParen,
+                "expected `)` after parenthesized expression",
+            );
             first
         }
     }

@@ -122,11 +122,10 @@ fn match_ty_inner(
         | (TyKind::Result(ka, va), TyKind::Result(kb, vb)) => {
             match_ty_inner(types, *ka, *kb, bindings) && match_ty_inner(types, *va, *vb, bindings)
         }
-        (TyKind::Struct(sa, aa), TyKind::Struct(sb, ab)) if sa == sb && aa.len() == ab.len() => {
-            aa.iter()
-                .zip(ab)
-                .all(|(&x, &y)| match_ty_inner(types, x, y, bindings))
-        }
+        (TyKind::Struct(sa, aa), TyKind::Struct(sb, ab)) if sa == sb && aa.len() == ab.len() => aa
+            .iter()
+            .zip(ab)
+            .all(|(&x, &y)| match_ty_inner(types, x, y, bindings)),
         (TyKind::Enum(ea, aa), TyKind::Enum(eb, ab)) if ea == eb && aa.len() == ab.len() => aa
             .iter()
             .zip(ab)

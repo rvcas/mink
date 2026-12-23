@@ -368,10 +368,7 @@ pub extern "C" fn mink_rt_os_exit(code: i64) -> ! {
 /// # Safety
 /// `key` and `out_val` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mink_rt_os_getenv(
-    key: *const MinkString,
-    out_val: *mut MinkString,
-) -> u8 {
+pub unsafe extern "C" fn mink_rt_os_getenv(key: *const MinkString, out_val: *mut MinkString) -> u8 {
     // SAFETY: Caller passes a valid `MinkString`.
     let kb = unsafe { (*key).as_bytes() };
     let Ok(key_str) = std::str::from_utf8(kb) else {

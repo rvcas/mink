@@ -6,8 +6,7 @@ pub mod iface;
 use std::collections::HashMap;
 
 use mink_ast::{
-    Ast, DeclId, DeclKind, IdxRange, PatternId, ReceiverKind, StmtId, TypeId, TypeKind,
-    TypeParamId,
+    Ast, DeclId, DeclKind, IdxRange, PatternId, ReceiverKind, StmtId, TypeId, TypeKind, TypeParamId,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
 use mink_span::{Interner, PkgId, Span, Symbol};
@@ -335,12 +334,18 @@ pub fn check_package_with_mode(
                 Some(a) => a,
                 None => pkg_names[target_pkg.index()],
             };
-            if pkg_imports[p.id.index()].insert(alias, target_pkg).is_some() {
+            if pkg_imports[p.id.index()]
+                .insert(alias, target_pkg)
+                .is_some()
+            {
                 let alias_s = interner.resolve(alias);
                 diagnostics.push(
                     Diagnostic::error(format!("duplicate import name `{alias_s}`"))
                         .with_code("E0260")
-                        .with_label(path_span, format!("`{alias_s}` already imported in this package")),
+                        .with_label(
+                            path_span,
+                            format!("`{alias_s}` already imported in this package"),
+                        ),
                 );
             }
         }
@@ -537,7 +542,10 @@ impl<'a> PackageChecker<'a> {
                 "{kind} `{name_str}` is private to package `{pkg_s}`"
             ))
             .with_code("E0261")
-            .with_label(span, "unexported item cannot be accessed from another package")
+            .with_label(
+                span,
+                "unexported item cannot be accessed from another package",
+            )
             .with_help("in Mink, exported symbols begin with an uppercase letter"),
         );
         false
@@ -1028,7 +1036,10 @@ impl<'a> PackageChecker<'a> {
         }
 
         let (return_ty, return_span) = match return_type {
-            Some(ty_id) => (self.resolve_type(ty_id, &fn_scope), self.ast.type_span(ty_id)),
+            Some(ty_id) => (
+                self.resolve_type(ty_id, &fn_scope),
+                self.ast.type_span(ty_id),
+            ),
             None => (TyId::UNIT, name_span),
         };
 
@@ -1041,8 +1052,13 @@ impl<'a> PackageChecker<'a> {
         } else if let Some(iid) = impl_id {
             let target_mangled = owner_ty
                 .map(|t| {
-                    self.types
-                        .mangle(t, &self.structs, &self.enums, &self.interfaces, self.interner)
+                    self.types.mangle(
+                        t,
+                        &self.structs,
+                        &self.enums,
+                        &self.interfaces,
+                        self.interner,
+                    )
                 })
                 .unwrap_or_else(|| format!("impl{}", iid.0));
             format!("{target_mangled}__{}", self.interner.resolve(name))
@@ -1235,13 +1251,7 @@ impl<'a> PackageChecker<'a> {
                     && !scope.params.iter().any(|p| p.name == pkg_alias)
                     && let Some(&target_pkg) = self.pkg_imports[scope.pkg.index()].get(&pkg_alias)
                 {
-                    return self.resolve_type_in_pkg(
-                        scope.pkg,
-                        target_pkg,
-                        name,
-                        Vec::new(),
-                        span,
-                    );
+                    return self.resolve_type_in_pkg(scope.pkg, target_pkg, name, Vec::new(), span);
                 }
 
                 let base_ty = self.resolve_type(base, scope);
@@ -1279,7 +1289,9 @@ impl<'a> PackageChecker<'a> {
                             .with_code("E0257")
                             .with_label(
                                 name_span,
-                                format!("none of `{base_s}`'s interface bounds define `type {assoc_s}`"),
+                                format!(
+                                    "none of `{base_s}`'s interface bounds define `type {assoc_s}`"
+                                ),
                             ),
                         );
                     } else {
@@ -1301,7 +1313,12 @@ impl<'a> PackageChecker<'a> {
                         imp.type_params.len(),
                     ) && let Some(&raw) = imp.assoc_types.get(&name)
                     {
-                        return mink_types::substitute_ty(&mut self.types, raw, &matched, &self.impls);
+                        return mink_types::substitute_ty(
+                            &mut self.types,
+                            raw,
+                            &matched,
+                            &self.impls,
+                        );
                     }
                 }
                 let assoc_s = self.interner.resolve(name);
@@ -1546,7 +1563,10 @@ impl<'a> PackageChecker<'a> {
                 (ty, ConstValue::Float(bits))
             }
             ExprKind::BoolLit(b) => (TyId::BOOL, ConstValue::Bool(b)),
-            ExprKind::StrLit(sym) => (TyId::STRING, ConstValue::Str(self.interner.resolve(sym).to_owned())),
+            ExprKind::StrLit(sym) => (
+                TyId::STRING,
+                ConstValue::Str(self.interner.resolve(sym).to_owned()),
+            ),
             ExprKind::Ident(sym) => {
                 if let Some(found) = local_consts.get(&sym) {
                     found.clone()

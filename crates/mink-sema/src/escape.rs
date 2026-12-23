@@ -273,7 +273,8 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {
+            }
         }
     }
 
@@ -558,9 +559,7 @@ impl<'a> FnEscapeCtx<'a> {
                         .any(|v| v.fields.iter().any(|&f| self.ty_can_hold_ptr(f)))
             }
             TyKind::Option(inner) => self.ty_can_hold_ptr(*inner),
-            TyKind::Result(ok, err) => {
-                self.ty_can_hold_ptr(*ok) || self.ty_can_hold_ptr(*err)
-            }
+            TyKind::Result(ok, err) => self.ty_can_hold_ptr(*ok) || self.ty_can_hold_ptr(*err),
             TyKind::Tuple(elems) => elems.iter().any(|&e| self.ty_can_hold_ptr(e)),
             _ => false,
         }
@@ -588,9 +587,7 @@ impl<'a> FnEscapeCtx<'a> {
                     };
                 }
                 ExprKind::Field { base, .. } => {
-                    if self.typed.expr_fields[id.index()]
-                        .is_some_and(|f| f.auto_deref_count > 0)
-                    {
+                    if self.typed.expr_fields[id.index()].is_some_and(|f| f.auto_deref_count > 0) {
                         return None;
                     }
                     id = base;
@@ -622,9 +619,7 @@ impl<'a> FnEscapeCtx<'a> {
                 }
                 | ExprKind::Index { .. } => return true,
                 ExprKind::Field { base, .. } => {
-                    if self.typed.expr_fields[id.index()]
-                        .is_some_and(|f| f.auto_deref_count > 0)
-                    {
+                    if self.typed.expr_fields[id.index()].is_some_and(|f| f.auto_deref_count > 0) {
                         return true;
                     }
                     id = base;

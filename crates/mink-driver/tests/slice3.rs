@@ -4,7 +4,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_enums_match_try_and_defer() {
-    snapshot_ast!("ast_enums_match_try_and_defer", r#"
+    snapshot_ast!(
+        "ast_enums_match_try_and_defer",
+        r#"
         package main
 
         type Shape enum {
@@ -34,12 +36,15 @@ fn ast_enums_match_try_and_defer() {
             v := CheckPositive(opt)?
             return Ok(v)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_non_exhaustive_match_enum_and_option() {
-    snapshot_diag!("diag_non_exhaustive_match_enum_and_option", r#"
+    snapshot_diag!(
+        "diag_non_exhaustive_match_enum_and_option",
+        r#"
         package main
 
         type Color enum {
@@ -61,24 +66,30 @@ fn diag_non_exhaustive_match_enum_and_option() {
             }
             return 0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_recursive_value_enum() {
-    snapshot_diag!("diag_recursive_value_enum", r#"
+    snapshot_diag!(
+        "diag_recursive_value_enum",
+        r#"
         package main
 
         type Expr enum {
             Num(int)
             Neg(Expr)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_try_errors_and_defer_validation() {
-    snapshot_diag!("diag_try_errors_and_defer_validation", r#"
+    snapshot_diag!(
+        "diag_try_errors_and_defer_validation",
+        r#"
         package main
 
         fn FailErr() Result[int, bool] {
@@ -91,23 +102,29 @@ fn diag_try_errors_and_defer_validation() {
             b := FailErr()?
             return Ok(a + b)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_uninferrable_none() {
-    snapshot_diag!("diag_uninferrable_none", r#"
+    snapshot_diag!(
+        "diag_uninferrable_none",
+        r#"
         package main
 
         fn Bad() {
             x := None
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn mir_try_with_defer() {
-    snapshot_mir!("mir_try_with_defer", r#"
+    snapshot_mir!(
+        "mir_try_with_defer",
+        r#"
         package main
 
         fn Mark(p *int, tag int) {
@@ -126,12 +143,15 @@ fn mir_try_with_defer() {
             q := CheckedDiv(100, b)?
             return Ok(q + 1)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_enum_match() {
-    snapshot_clif!("clif_enum_match", r#"
+    snapshot_clif!(
+        "clif_enum_match",
+        r#"
         package main
 
         type Shape enum {
@@ -153,12 +173,14 @@ fn clif_enum_match() {
                 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_user_adt_and_enum_impl_methods() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Shape enum {
@@ -189,14 +211,16 @@ fn exec_user_adt_and_enum_impl_methods() {
             e := Shape.Empty
             return c.Area() + r.Area() + e.Area()
         }
-    "#);
+    "#
+    );
     // 4*4*3 (48) + 5*6 (30) + 0 = 78
     assert_eq!(prog.call_i64("Run"), 78);
 }
 
 #[test]
 fn exec_recursive_heap_list_adt() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type List enum {
@@ -232,13 +256,15 @@ fn exec_recursive_heap_list_adt() {
             l = ConsNode(12, l)
             return Sum(l)
         }
-    "#);
+    "#
+    );
     assert_eq!(prog.call_i64("Run"), 42);
 }
 
 #[test]
 fn exec_option_result_and_try_propagation() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         fn SafeDivOpt(a int, b int) Option[int] {
@@ -290,7 +316,8 @@ fn exec_option_result_and_try_propagation() {
                 }
             }
         }
-    "#);
+    "#
+    );
     assert_eq!(prog.call_i64_2("UnwrapOptOr", 40, 2), 11);
     assert_eq!(prog.call_i64_2("UnwrapOptOr", 40, 0), -999);
     assert_eq!(prog.call_i64_2("EvalRes", 42, 3), 42);
@@ -299,7 +326,8 @@ fn exec_option_result_and_try_propagation() {
 
 #[test]
 fn exec_defer_lifo_arg_eval_conditional_and_try_early_return() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         fn PushDigit(log *int, d int) {
@@ -351,7 +379,8 @@ fn exec_defer_lifo_arg_eval_conditional_and_try_early_return() {
                 }
             }
         }
-    "#);
+    "#
+    );
     // run_mid=1 => LIFO digits 3, 2, 1 => log = 321, ret = 0 => 3210
     assert_eq!(prog.call_i64_1("TestLifo", 1), 3210);
     // run_mid=0 => mid defer never executed => LIFO digits 3, 1 => log = 31, ret = 0 => 310
@@ -364,7 +393,8 @@ fn exec_defer_lifo_arg_eval_conditional_and_try_early_return() {
 
 #[test]
 fn aot_emits_valid_object_for_enums_try_and_defer() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         type Step enum {
@@ -400,7 +430,8 @@ fn aot_emits_valid_object_for_enums_try_and_defer() {
                 }
             }
         }
-    "#);
+    "#
+    );
     assert!(!bytes.is_empty());
     #[cfg(target_os = "linux")]
     assert_eq!(&bytes[..4], b"\x7fELF");

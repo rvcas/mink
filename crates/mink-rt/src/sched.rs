@@ -80,10 +80,14 @@ unsafe impl Send for GStack {}
 
 impl GStack {
     fn new() -> Self {
-        let layout = Layout::from_size_align(GOROUTINE_STACK_BYTES, 16).expect("valid stack layout");
+        let layout =
+            Layout::from_size_align(GOROUTINE_STACK_BYTES, 16).expect("valid stack layout");
         // SAFETY: Non-zero size and power-of-two alignment.
         let base = unsafe { alloc_zeroed(layout) };
-        assert!(!base.is_null(), "mink runtime failed to allocate goroutine stack");
+        assert!(
+            !base.is_null(),
+            "mink runtime failed to allocate goroutine stack"
+        );
         Self { base, layout }
     }
 
@@ -231,7 +235,9 @@ pub(crate) fn is_on_goroutine() -> bool {
 
 /// Enumerates every live goroutine's saved `(gc_root_top, arg_ptr)` for STW GC root scanning.
 pub(crate) fn collect_goroutine_roots(mut visitor: impl FnMut(*mut MinkGcFrame, usize)) {
-    let list = all_goroutines().lock().expect("all_goroutines lock poisoned");
+    let list = all_goroutines()
+        .lock()
+        .expect("all_goroutines lock poisoned");
     for &GPtr(g_ptr) in list.iter() {
         // SAFETY: Called during STW; `g_ptr` is alive until removed under this same lock.
         let g = unsafe { &*g_ptr };
@@ -409,14 +415,21 @@ pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut 
     let g_ptr = Box::into_raw(g);
 
     {
-        let mut all = all_goroutines().lock().expect("all_goroutines lock poisoned");
+        let mut all = all_goroutines()
+            .lock()
+            .expect("all_goroutines lock poisoned");
         all.push(GPtr(g_ptr));
     }
     TOTAL_SPAWNED.fetch_add(1, Ordering::Relaxed);
     schedule_goroutine(g_ptr);
 }
 
-fn find_runnable(sched: &Scheduler, p_idx: usize, ticks: u64, rng: &mut u64) -> Option<*mut Goroutine> {
+fn find_runnable(
+    sched: &Scheduler,
+    p_idx: usize,
+    ticks: u64,
+    rng: &mut u64,
+) -> Option<*mut Goroutine> {
     // 1. Every 61 ticks, check the global queue first to prevent starvation (Go's exact rule).
     if ticks.is_multiple_of(61) {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
@@ -580,7 +593,9 @@ fn worker_loop(p_idx: usize) {
             }
             YieldAction::Finish => {
                 {
-                    let mut all = all_goroutines().lock().expect("all_goroutines lock poisoned");
+                    let mut all = all_goroutines()
+                        .lock()
+                        .expect("all_goroutines lock poisoned");
                     if let Some(pos) = all.iter().position(|x| x.0 == g_ptr) {
                         all.swap_remove(pos);
                     }

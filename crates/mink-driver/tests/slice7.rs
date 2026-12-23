@@ -4,7 +4,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_goroutines_channels_and_select() {
-    snapshot_ast!("ast_goroutines_channels_and_select", r#"
+    snapshot_ast!(
+        "ast_goroutines_channels_and_select",
+        r#"
         package main
 
         fn Worker(inCh chan int, outCh chan int) {
@@ -41,12 +43,15 @@ fn ast_goroutines_channels_and_select() {
                 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_concurrency_and_channel_errors() {
-    snapshot_diag!("diag_concurrency_and_channel_errors", r#"
+    snapshot_diag!(
+        "diag_concurrency_and_channel_errors",
+        r#"
         package main
 
         fn Bad(ch chan int, n int) int {
@@ -58,12 +63,15 @@ fn diag_concurrency_and_channel_errors() {
             gc(1)
             return 0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_select_and_range_chan_errors() {
-    snapshot_diag!("diag_select_and_range_chan_errors", r#"
+    snapshot_diag!(
+        "diag_select_and_range_chan_errors",
+        r#"
         package main
 
         fn BadSelect(ch chan int, n int) int {
@@ -77,12 +85,15 @@ fn diag_select_and_range_chan_errors() {
                 default => { return 4 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn mir_goroutines_channels_and_select() {
-    snapshot_mir!("mir_goroutines_channels_and_select", r#"
+    snapshot_mir!(
+        "mir_goroutines_channels_and_select",
+        r#"
         package main
 
         fn Ping(ch chan int, v int) {
@@ -104,12 +115,15 @@ fn mir_goroutines_channels_and_select() {
                 default => { return -1 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_gc_write_barrier_and_chan() {
-    snapshot_clif!("clif_gc_write_barrier_and_chan", r#"
+    snapshot_clif!(
+        "clif_gc_write_barrier_and_chan",
+        r#"
         package main
 
         type BoxNode struct {
@@ -121,12 +135,14 @@ fn clif_gc_write_barrier_and_chan() {
             head.Next = tail
             ch <- head
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_gc_collects_unreachable_cycles_and_preserves_roots() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Node struct {
@@ -213,7 +229,8 @@ fn exec_gc_collects_unreachable_cycles_and_preserves_roots() {
             }
             return sum
         }
-    "#);
+    "#
+    );
 
     let before = mink_rt::gc_stats();
     let res = prog.call_i64("Run");
@@ -232,7 +249,8 @@ fn exec_gc_collects_unreachable_cycles_and_preserves_roots() {
 
 #[test]
 fn exec_gc_concurrent_stress_with_goroutines_and_write_barrier() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Link struct {
@@ -324,7 +342,8 @@ fn exec_gc_concurrent_stress_with_goroutines_and_write_barrier() {
             _ := <-stop
             return total
         }
-    "#);
+    "#
+    );
 
     let before = mink_rt::gc_stats();
     let res = prog.call_i64("Run");
@@ -341,7 +360,8 @@ fn exec_gc_concurrent_stress_with_goroutines_and_write_barrier() {
 
 #[test]
 fn exec_unbuffered_and_buffered_channels_close_and_range() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Packet struct {
@@ -412,14 +432,16 @@ fn exec_unbuffered_and_buffered_channels_close_and_range() {
             // pairSum = 33, pktSum = (10+1) + (20+2) + (30+3) = 66, ticks = 3 => 102
             return pairSum + pktSum + ticks
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64("Run"), 102);
 }
 
 #[test]
 fn exec_many_goroutines_m_to_n_pipeline_and_work_stealing() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Runner interface {
@@ -498,7 +520,8 @@ fn exec_many_goroutines_m_to_n_pipeline_and_work_stealing() {
             // chainVal = 5 + 120 = 125; extraSum = 7 + 100 + 14 = 121 => 246
             return chainVal + extraSum
         }
-    "#);
+    "#
+    );
 
     let before = mink_rt::sched_stats();
     let res = prog.call_i64("Run");
@@ -517,7 +540,8 @@ fn exec_many_goroutines_m_to_n_pipeline_and_work_stealing() {
 
 #[test]
 fn exec_select_blocking_default_send_recv_and_closed() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         fn DelayedSend(ch chan int, val int) {
@@ -615,14 +639,16 @@ fn exec_select_blocking_default_send_recv_and_closed() {
             // score = 10 + 30 + 1 + 50 + 9 = 100
             return score
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64("Run"), 100);
 }
 
 #[test]
 fn aot_emits_valid_object_for_gc_goroutines_and_channels() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         type Cell struct {
@@ -649,7 +675,8 @@ fn aot_emits_valid_object_for_gc_goroutines_and_channels() {
                 default => { return 1 }
             }
         }
-    "#);
+    "#
+    );
     assert!(bytes.len() > 64, "object file unexpectedly small");
     assert_eq!(&bytes[..4], b"\x7fELF", "expected ELF object header");
 }

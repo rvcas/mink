@@ -53,7 +53,11 @@ impl MinkMap {
     }
 
     fn key_ptr_bitmap(&self) -> u64 {
-        if self.key_kind == KEY_KIND_STRING { 1 } else { 0 }
+        if self.key_kind == KEY_KIND_STRING {
+            1
+        } else {
+            0
+        }
     }
 
     unsafe fn key_bytes<'a>(&self, key_ptr: *const u8) -> &'a [u8] {
@@ -115,10 +119,8 @@ impl MinkMap {
     unsafe fn grow(&mut self) {
         let new_cap = self.cap * 2;
         let old_states = std::mem::replace(&mut self.states, vec![SlotState::Empty; new_cap]);
-        let old_keys =
-            std::mem::replace(&mut self.keys, vec![0u8; new_cap * self.key_size.max(1)]);
-        let old_vals =
-            std::mem::replace(&mut self.vals, vec![0u8; new_cap * self.val_size.max(1)]);
+        let old_keys = std::mem::replace(&mut self.keys, vec![0u8; new_cap * self.key_size.max(1)]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![0u8; new_cap * self.val_size.max(1)]);
         self.cap = new_cap;
         self.len = 0;
         self.used = 0;
@@ -153,12 +155,22 @@ impl MinkMap {
                     unsafe {
                         if self.key_size > 0 {
                             let dst_k = self.slot_key_mut_ptr(target);
-                            mink_rt_write_barrier_range(ptr::null(), key_ptr, self.key_size, k_bitmap);
+                            mink_rt_write_barrier_range(
+                                ptr::null(),
+                                key_ptr,
+                                self.key_size,
+                                k_bitmap,
+                            );
                             ptr::copy_nonoverlapping(key_ptr, dst_k, self.key_size);
                         }
                         if self.val_size > 0 {
                             let dst_v = self.slot_val_mut_ptr(target);
-                            mink_rt_write_barrier_range(ptr::null(), val_ptr, self.val_size, v_bitmap);
+                            mink_rt_write_barrier_range(
+                                ptr::null(),
+                                val_ptr,
+                                self.val_size,
+                                v_bitmap,
+                            );
                             ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
                         }
                     }
@@ -169,7 +181,12 @@ impl MinkMap {
                         unsafe {
                             if self.val_size > 0 {
                                 let dst_v = self.slot_val_mut_ptr(idx);
-                                mink_rt_write_barrier_range(dst_v, val_ptr, self.val_size, v_bitmap);
+                                mink_rt_write_barrier_range(
+                                    dst_v,
+                                    val_ptr,
+                                    self.val_size,
+                                    v_bitmap,
+                                );
                                 ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
                             }
                         }
@@ -238,10 +255,20 @@ impl MinkMap {
                 continue;
             }
             if k_bitmap != 0 {
-                trace_bitmap(self.slot_key_ptr(i) as usize, self.key_size, k_bitmap, out_ptrs);
+                trace_bitmap(
+                    self.slot_key_ptr(i) as usize,
+                    self.key_size,
+                    k_bitmap,
+                    out_ptrs,
+                );
             }
             if v_bitmap != 0 {
-                trace_bitmap(self.slot_val_ptr(i) as usize, self.val_size, v_bitmap, out_ptrs);
+                trace_bitmap(
+                    self.slot_val_ptr(i) as usize,
+                    self.val_size,
+                    v_bitmap,
+                    out_ptrs,
+                );
             }
         }
     }
@@ -310,11 +337,7 @@ pub unsafe extern "C" fn mink_rt_map_len(map: *const u8) -> i64 {
 /// # Safety
 /// `map`, `key_ptr`, and `val_ptr` must be valid pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mink_rt_map_set(
-    map: *mut u8,
-    key_ptr: *const u8,
-    val_ptr: *const u8,
-) {
+pub unsafe extern "C" fn mink_rt_map_set(map: *mut u8, key_ptr: *const u8, val_ptr: *const u8) {
     let m = unsafe { &mut *(map as *mut MinkMap) };
     unsafe { m.set(key_ptr, val_ptr) };
 }

@@ -303,14 +303,16 @@ pub fn layout_of(
     enums: &[EnumDef],
 ) -> TypeLayout {
     match types.kind(ty).clone() {
-        TyKind::Unit | TyKind::Error | TyKind::TypeVar(_) | TyKind::Param(_, _) | TyKind::Assoc { .. } => {
-            TypeLayout {
-                size: 0,
-                align: 1,
-                field_offsets: Vec::new(),
-                ptr_bitmap: 0,
-            }
-        }
+        TyKind::Unit
+        | TyKind::Error
+        | TyKind::TypeVar(_)
+        | TyKind::Param(_, _)
+        | TyKind::Assoc { .. } => TypeLayout {
+            size: 0,
+            align: 1,
+            field_offsets: Vec::new(),
+            ptr_bitmap: 0,
+        },
         TyKind::Bool | TyKind::I8 | TyKind::U8 => TypeLayout {
             size: 1,
             align: 1,

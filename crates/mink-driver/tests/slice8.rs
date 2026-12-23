@@ -5,7 +5,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_closures_floats_const_var_for_and_panic() {
-    snapshot_ast!("ast_closures_floats_const_var_for_and_panic", r#"
+    snapshot_ast!(
+        "ast_closures_floats_const_var_for_and_panic",
+        r#"
         package main
 
         const Scale f64 = 2.5
@@ -37,12 +39,15 @@ fn ast_closures_floats_const_var_for_and_panic() {
             }
             return int(x) ^ ^0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_var_const_cast_and_panic_errors() {
-    snapshot_diag!("diag_var_const_cast_and_panic_errors", r#"
+    snapshot_diag!(
+        "diag_var_const_cast_and_panic_errors",
+        r#"
         package main
 
         fn NonConst(x int) int {
@@ -59,7 +64,8 @@ fn diag_var_const_cast_and_panic_errors() {
             y := n(1)
             return uninit + int(badCast) + y
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
@@ -85,7 +91,9 @@ fn diag_unexported_const_across_packages() {
 
 #[test]
 fn mir_closures_floats_and_panic_recover() {
-    snapshot_mir!("mir_closures_floats_and_panic_recover", r#"
+    snapshot_mir!(
+        "mir_closures_floats_and_panic_recover",
+        r#"
         package main
 
         fn Inc(x int) int {
@@ -107,12 +115,15 @@ fn mir_closures_floats_and_panic_recover() {
             res = int(f64(f(a)) / f64(b))
             return res
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_closure_and_float_cast() {
-    snapshot_clif!("clif_closure_and_float_cast", r#"
+    snapshot_clif!(
+        "clif_closure_and_float_cast",
+        r#"
         package main
 
         fn Scale(n int) f64 {
@@ -122,12 +133,14 @@ fn clif_closure_and_float_cast() {
             }
             return f(n)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_panic_and_recover_nested_defer_and_goroutine() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         fn NoPanicRecover() int {
@@ -243,7 +256,8 @@ fn exec_panic_and_recover_nested_defer_and_goroutine() {
             }
             return 0
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64("NoPanicRecover"), 0);
     assert_eq!(prog.call_i64("TestDeepUnwindAndOrder"), 201510);
@@ -254,7 +268,8 @@ fn exec_panic_and_recover_nested_defer_and_goroutine() {
 
 #[test]
 fn exec_closures_capture_mutation_nesting_fn_values_and_gc() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Boxed struct {
@@ -357,9 +372,13 @@ fn exec_closures_capture_mutation_nesting_fn_values_and_gc() {
             }
             return fns[0](4) + fns[1](5) + got
         }
-    "#);
+    "#
+    );
 
-    assert_eq!(prog.call_i64("TestCounterAndParamCapture"), 11 + 12 + 101 + 13);
+    assert_eq!(
+        prog.call_i64("TestCounterAndParamCapture"),
+        11 + 12 + 101 + 13
+    );
     assert_eq!(prog.call_i64("TestThreeLevelNestedClosure"), 25);
     assert_eq!(prog.call_i64("TestTopLevelAndGenericFnValues"), 20);
     // fns[0](4) = 4 + 6 = 10, fns[1](5) = 10, got = 42 => 62
@@ -368,7 +387,8 @@ fn exec_closures_capture_mutation_nesting_fn_values_and_gc() {
 
 #[test]
 fn exec_floats_widths_casts_bitwise_const_var_compound_and_3clause_for() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         const Pi f64 = 3.14159
@@ -464,7 +484,8 @@ fn exec_floats_widths_casts_bitwise_const_var_compound_and_3clause_for() {
             // 0 + 2 + 4 + 6 = 12
             return sum
         }
-    "#);
+    "#
+    );
 
     assert!((prog.call_f64("TestFloat64") - 8.0).abs() < 1e-9);
     assert!((prog.call_f32("TestFloat32") - 3.5).abs() < 1e-6);
@@ -513,7 +534,8 @@ fn exec_cross_package_const_and_fn_values() {
 
 #[test]
 fn aot_emits_valid_object_for_slice8_features() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         const Scale f64 = 2.0
@@ -535,7 +557,8 @@ fn aot_emits_valid_object_for_slice8_features() {
             }
             return int(f64(acc) * Scale)
         }
-    "#);
+    "#
+    );
 
     assert!(bytes.len() > 64, "object file unexpectedly small");
     assert_eq!(&bytes[0..4], b"\x7fELF", "expected valid ELF object header");

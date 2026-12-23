@@ -28,7 +28,11 @@ pub(crate) enum ImplMatch {
 }
 
 impl<'a> PackageChecker<'a> {
-    pub(crate) fn resolve_interface_ref(&mut self, pkg: PkgId, ty_id: TypeId) -> Option<InterfaceId> {
+    pub(crate) fn resolve_interface_ref(
+        &mut self,
+        pkg: PkgId,
+        ty_id: TypeId,
+    ) -> Option<InterfaceId> {
         let span = self.ast.type_span(ty_id);
         match self.ast.type_kind(ty_id) {
             TypeKind::Named(sym) => {
@@ -420,9 +424,14 @@ impl<'a> PackageChecker<'a> {
                 continue;
             };
 
-            let Some(fid) =
-                self.register_func(pkg, mid, None, Some(target_ty), Some(impl_id), &method_scope)
-            else {
+            let Some(fid) = self.register_func(
+                pkg,
+                mid,
+                None,
+                Some(target_ty),
+                Some(impl_id),
+                &method_scope,
+            ) else {
                 continue;
             };
 
@@ -441,7 +450,10 @@ impl<'a> PackageChecker<'a> {
                     ))
                     .with_code("E0252")
                     .with_label(sig.name_span, "mismatched receiver")
-                    .with_secondary_label(iface_method.name_span, "interface requires this receiver"),
+                    .with_secondary_label(
+                        iface_method.name_span,
+                        "interface requires this receiver",
+                    ),
                 );
             }
 

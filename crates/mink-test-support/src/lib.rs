@@ -49,9 +49,8 @@ pub fn render_clif(source: &str) -> String {
         "unexpected compile errors:\n{}",
         out.render_diagnostics_plain()
     );
-    out.emit_clif_text().unwrap_or_else(|| {
-        panic!("CLIF lowering failed:\n{}", out.render_diagnostics_plain())
-    })
+    out.emit_clif_text()
+        .unwrap_or_else(|| panic!("CLIF lowering failed:\n{}", out.render_diagnostics_plain()))
 }
 
 pub fn compile_jit_from_source(source: &str) -> JitProgram {
@@ -62,7 +61,10 @@ pub fn compile_jit_from_source(source: &str) -> JitProgram {
         out.render_diagnostics_plain()
     );
     out.compile_jit().unwrap_or_else(|| {
-        panic!("JIT compilation failed:\n{}", out.render_diagnostics_plain())
+        panic!(
+            "JIT compilation failed:\n{}",
+            out.render_diagnostics_plain()
+        )
     })
 }
 
@@ -74,7 +76,10 @@ pub fn compile_object_from_source(source: &str) -> Vec<u8> {
         out.render_diagnostics_plain()
     );
     out.compile_to_object().unwrap_or_else(|| {
-        panic!("AOT compilation failed:\n{}", out.render_diagnostics_plain())
+        panic!(
+            "AOT compilation failed:\n{}",
+            out.render_diagnostics_plain()
+        )
     })
 }
 
@@ -264,7 +269,10 @@ pub fn compile_jit_from_packages(files: &[(&str, &str)]) -> JitProgram {
         out.render_diagnostics_plain()
     );
     out.compile_jit().unwrap_or_else(|| {
-        panic!("JIT compilation failed:\n{}", out.render_diagnostics_plain())
+        panic!(
+            "JIT compilation failed:\n{}",
+            out.render_diagnostics_plain()
+        )
     })
 }
 
@@ -276,7 +284,10 @@ pub fn compile_object_from_packages(files: &[(&str, &str)]) -> Vec<u8> {
         out.render_diagnostics_plain()
     );
     out.compile_to_object().unwrap_or_else(|| {
-        panic!("AOT compilation failed:\n{}", out.render_diagnostics_plain())
+        panic!(
+            "AOT compilation failed:\n{}",
+            out.render_diagnostics_plain()
+        )
     })
 }
 

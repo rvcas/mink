@@ -648,7 +648,10 @@ impl TypeArena {
     }
 
     pub fn is_float(&self, id: TyId) -> bool {
-        matches!(self.kind(id), TyKind::F32 | TyKind::F64 | TyKind::FloatVar(_))
+        matches!(
+            self.kind(id),
+            TyKind::F32 | TyKind::F64 | TyKind::FloatVar(_)
+        )
     }
 
     pub fn is_numeric(&self, id: TyId) -> bool {
@@ -658,12 +661,7 @@ impl TypeArena {
     pub fn is_signed_int(&self, id: TyId) -> bool {
         matches!(
             self.kind(id),
-            TyKind::Int
-                | TyKind::I8
-                | TyKind::I16
-                | TyKind::I32
-                | TyKind::I64
-                | TyKind::IntVar(_)
+            TyKind::Int | TyKind::I8 | TyKind::I16 | TyKind::I32 | TyKind::I64 | TyKind::IntVar(_)
         )
     }
 
@@ -675,7 +673,8 @@ impl TypeArena {
     }
 
     pub fn is_map_key(&self, id: TyId) -> bool {
-        self.is_integer(id) || matches!(self.kind(id), TyKind::Bool | TyKind::String | TyKind::Error)
+        self.is_integer(id)
+            || matches!(self.kind(id), TyKind::Bool | TyKind::String | TyKind::Error)
     }
 
     pub fn is_aggregate(&self, id: TyId) -> bool {

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use mink_ast::{Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp};
+use mink_ast::{
+    Ast, BinaryOp, ExprId, ExprKind, PatternId, ReceiverKind, StmtId, StmtKind, UnaryOp,
+};
 use mink_mono::{MonoFuncId, MonoPlan, VtableId};
 use mink_sema::{
     BuiltinCall, CaptureSource, ConstValue, FmtArgConv, FmtCallInfo, FmtCallKind, MethodDispatch,
@@ -142,7 +144,10 @@ pub struct MirLocal {
 pub enum Projection {
     Deref,
     Field(u32),
-    VariantField { variant_idx: u32, field_idx: u32 },
+    VariantField {
+        variant_idx: u32,
+        field_idx: u32,
+    },
     /// Bounds-checked slice element indexing `slice[index_local]`.
     Index(LocalId),
 }
@@ -724,8 +729,8 @@ impl<'a> FnBuilder<'a> {
                         method_idx,
                     } => {
                         let iface_ty = self.types.interface_ty(interface);
-                        let im = &self.typed.interfaces[interface.index()].methods
-                            [method_idx as usize];
+                        let im =
+                            &self.typed.interfaces[interface.index()].methods[method_idx as usize];
                         let mut tys = Vec::with_capacity(1 + im.params.len());
                         tys.push(iface_ty);
                         for &(_, pty, _) in &im.params {
@@ -1232,8 +1237,8 @@ impl<'a> FnBuilder<'a> {
                 self.current = exit_bb;
             }
             StmtKind::ForRange { iter, body, .. } => {
-                let (index_local, value_local) = self.typed.stmt_for_range_locals[id.index()]
-                    .unwrap_or((None, None));
+                let (index_local, value_local) =
+                    self.typed.stmt_for_range_locals[id.index()].unwrap_or((None, None));
                 let iter_ty = self.expr_ty(iter);
                 let iter_tmp = self.new_temp(iter_ty);
                 self.lower_expr_into(iter, Place::local(iter_tmp));
@@ -1279,12 +1284,8 @@ impl<'a> FnBuilder<'a> {
                     if let Some(val_lid) = index_local {
                         if self.locals[val_lid.index()].storage == Storage::Heap {
                             let ty = self.locals[val_lid.index()].ty;
-                            let layout = layout_of(
-                                ty,
-                                self.types,
-                                &self.typed.structs,
-                                &self.typed.enums,
-                            );
+                            let layout =
+                                layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
                             self.push_stmt(MirStmt::HeapAlloc {
                                 dst: val_lid,
                                 layout,
@@ -1459,8 +1460,7 @@ impl<'a> FnBuilder<'a> {
             }
             ResolvedPattern::Binding(lid) => {
                 if self.locals[lid.index()].storage == Storage::Heap {
-                    let layout =
-                        layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
+                    let layout = layout_of(ty, self.types, &self.typed.structs, &self.typed.enums);
                     self.push_stmt(MirStmt::HeapAlloc { dst: lid, layout });
                 }
                 self.push_stmt(MirStmt::Assign {
@@ -1592,8 +1592,7 @@ impl<'a> FnBuilder<'a> {
                             );
                         }
                         MethodDispatch::Dynamic { .. } => {
-                            let recv_op =
-                                self.lower_dynamic_receiver(receiver, info.receiver_mode);
+                            let recv_op = self.lower_dynamic_receiver(receiver, info.receiver_mode);
                             arg_ops.push(recv_op);
                         }
                     }
@@ -2195,8 +2194,11 @@ impl<'a> FnBuilder<'a> {
                     rvalue: Rvalue::EnumTag(Operand::Place(tmp_place.clone())),
                 });
 
-                let (ok_variant, err_variant) =
-                    if info.is_option { (1u32, 0u32) } else { (0u32, 1u32) };
+                let (ok_variant, err_variant) = if info.is_option {
+                    (1u32, 0u32)
+                } else {
+                    (0u32, 1u32)
+                };
                 let is_ok = self.new_temp(TyId::BOOL);
                 self.push_stmt(MirStmt::Assign {
                     dst: Place::local(is_ok),
@@ -2685,11 +2687,18 @@ impl<'a> FnBuilder<'a> {
                             let spec = &self.plan.functions[callee.index()];
                             let sig = &self.typed.functions[spec.orig_func.index()];
                             sig.receiver_ty(self.types)
-                                .map(|t| substitute_ty(self.types, t, &spec.type_args, &self.typed.impls))
+                                .map(|t| {
+                                    substitute_ty(self.types, t, &spec.type_args, &self.typed.impls)
+                                })
                                 .unwrap_or_else(|| self.expr_ty(receiver))
                         };
                         let before = arg_ops.len();
-                        self.push_method_receiver(receiver, callee, info.receiver_mode, &mut arg_ops);
+                        self.push_method_receiver(
+                            receiver,
+                            callee,
+                            info.receiver_mode,
+                            &mut arg_ops,
+                        );
                         if arg_ops.len() > before {
                             arg_tys.push(recv_ty);
                         }

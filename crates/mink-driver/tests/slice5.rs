@@ -5,7 +5,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_packages_strings_slices_maps_and_range() {
-    snapshot_ast!("ast_packages_strings_slices_maps_and_range", r#"
+    snapshot_ast!(
+        "ast_packages_strings_slices_maps_and_range",
+        r#"
         package main
 
         import "math"
@@ -24,7 +26,8 @@ fn ast_packages_strings_slices_maps_and_range() {
             }
             return s
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
@@ -116,7 +119,9 @@ fn diag_orphan_rule_across_packages() {
 
 #[test]
 fn diag_map_key_and_make_errors() {
-    snapshot_diag!("diag_map_key_and_make_errors", r#"
+    snapshot_diag!(
+        "diag_map_key_and_make_errors",
+        r#"
         package main
 
         fn Bad() int {
@@ -125,7 +130,8 @@ fn diag_map_key_and_make_errors() {
             bad := make(int)
             return 0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
@@ -151,7 +157,9 @@ fn diag_import_cycle() {
 
 #[test]
 fn mir_slices_maps_and_range() {
-    snapshot_mir!("mir_slices_maps_and_range", r#"
+    snapshot_mir!(
+        "mir_slices_maps_and_range",
+        r#"
         package main
 
         fn SumAndLookup(k string) int {
@@ -168,12 +176,15 @@ fn mir_slices_maps_and_range() {
                 None => { return 0 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_string_and_map_lookup() {
-    snapshot_clif!("clif_string_and_map_lookup", r#"
+    snapshot_clif!(
+        "clif_string_and_map_lookup",
+        r#"
         package main
 
         fn Check(a string, b string) int {
@@ -184,12 +195,14 @@ fn clif_string_and_map_lookup() {
                 None => { return 0 }
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_strings_concat_eq_index_slice_and_range() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         fn TestStrings() int {
@@ -246,14 +259,16 @@ fn exec_strings_concat_eq_index_slice_and_range() {
             // 'h' at i=0 gives +100, remaining 4 bytes give +4 => 104
             return sum
         }
-    "#);
+    "#
+    );
 
     assert_eq!(jit.call_i64("TestStrings"), 104);
 }
 
 #[test]
 fn exec_slices_literals_make_append_growth_mutation_subslice_and_range() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         fn TestSlices() int {
@@ -321,7 +336,8 @@ fn exec_slices_literals_make_append_growth_mutation_subslice_and_range() {
             // 0 + 1 + 2 + 3 = 6
             return total + idxSum + buf[20] + buf[21]
         }
-    "#);
+    "#
+    );
 
     // 45 + 6 + 100 + 200 = 351
     assert_eq!(jit.call_i64("TestSlices"), 351);
@@ -329,7 +345,8 @@ fn exec_slices_literals_make_append_growth_mutation_subslice_and_range() {
 
 #[test]
 fn exec_slices_of_structs_and_dynamic_interfaces() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -379,7 +396,8 @@ fn exec_slices_of_structs_and_dynamic_interfaces() {
             shapes = append(shapes, Rect{W: 2, H: 6})
             return ptSum + TotalArea(shapes)
         }
-    "#);
+    "#
+    );
 
     // ptSum = 10 + 2 + 3 + 4 = 19; areas = 12 + 25 + 12 = 49 => 68
     assert_eq!(jit.call_i64("Run"), 68);
@@ -387,7 +405,8 @@ fn exec_slices_of_structs_and_dynamic_interfaces() {
 
 #[test]
 fn exec_maps_option_lookup_try_delete_resize_and_ref_semantics() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         type Pair struct {
@@ -487,7 +506,8 @@ fn exec_maps_option_lookup_try_delete_resize_and_ref_semantics() {
             // Remaining = 4785 - 1485 = 3300
             return got + sum
         }
-    "#);
+    "#
+    );
 
     // 45 + 3300 = 3345
     assert_eq!(jit.call_i64("TestMaps"), 3345);

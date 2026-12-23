@@ -295,7 +295,11 @@ pub extern "C" fn mink_macro_ast_field_count(handle: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mink_macro_ast_field_name(handle: i64, idx: i64, out: *mut MinkString) {
+pub(crate) unsafe extern "C" fn mink_macro_ast_field_name(
+    handle: i64,
+    idx: i64,
+    out: *mut MinkString,
+) {
     let name = with_state(|st| {
         if idx < 0 {
             return String::new();
@@ -307,7 +311,10 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_field_name(handle: i64, idx: i64,
         if let DeclKind::Struct { fields, .. } = ast.decl_kind(*did)
             && let Some(&fid) = ast.field_slice(fields).get(idx as usize)
         {
-            return st.interner().resolve(ast.fields.name()[fid.index()]).to_owned();
+            return st
+                .interner()
+                .resolve(ast.fields.name()[fid.index()])
+                .to_owned();
         }
         String::new()
     });
@@ -315,7 +322,11 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_field_name(handle: i64, idx: i64,
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mink_macro_ast_field_type(handle: i64, idx: i64, out: *mut MinkString) {
+pub(crate) unsafe extern "C" fn mink_macro_ast_field_type(
+    handle: i64,
+    idx: i64,
+    out: *mut MinkString,
+) {
     let ty_s = with_state(|st| {
         if idx < 0 {
             return String::new();
@@ -348,7 +359,11 @@ pub extern "C" fn mink_macro_ast_variant_count(handle: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mink_macro_ast_variant_name(handle: i64, idx: i64, out: *mut MinkString) {
+pub(crate) unsafe extern "C" fn mink_macro_ast_variant_name(
+    handle: i64,
+    idx: i64,
+    out: *mut MinkString,
+) {
     let name = with_state(|st| {
         if idx < 0 {
             return String::new();

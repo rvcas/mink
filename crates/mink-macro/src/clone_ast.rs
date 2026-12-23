@@ -245,7 +245,11 @@ pub(crate) fn build_macro_jit_ast(src_ast: &Ast) -> Ast {
                 referenced_names.insert(name);
                 collect_stmt_names(&jit_ast, body, &mut referenced_names);
                 for &pid in jit_ast.param_slice(params) {
-                    collect_type_names(&jit_ast, jit_ast.params.ty()[pid.index()], &mut referenced_names);
+                    collect_type_names(
+                        &jit_ast,
+                        jit_ast.params.ty()[pid.index()],
+                        &mut referenced_names,
+                    );
                 }
                 if let Some(rt) = return_type {
                     collect_type_names(&jit_ast, rt, &mut referenced_names);
@@ -346,11 +350,12 @@ fn type_mentions_ast(ast: &Ast, ty: TypeId, interner: &Interner) -> bool {
         TypeKind::Map { key, val } => {
             type_mentions_ast(ast, key, interner) || type_mentions_ast(ast, val, interner)
         }
-        TypeKind::Tuple(range) | TypeKind::Generic { args: range, .. } | TypeKind::Qualified { args: range, .. } => {
-            ast.type_slice(range)
-                .iter()
-                .any(|&t| type_mentions_ast(ast, t, interner))
-        }
+        TypeKind::Tuple(range)
+        | TypeKind::Generic { args: range, .. }
+        | TypeKind::Qualified { args: range, .. } => ast
+            .type_slice(range)
+            .iter()
+            .any(|&t| type_mentions_ast(ast, t, interner)),
         TypeKind::Func {
             params,
             return_type,

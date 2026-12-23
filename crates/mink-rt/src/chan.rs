@@ -86,7 +86,10 @@ impl WaitToken {
     fn wake(&self, case_idx: usize, recv_ok: bool, send_panic: bool) {
         self.recv_ok.store(recv_ok, Ordering::Release);
         self.closed_send_panic.store(send_panic, Ordering::Release);
-        *self.winning_case.lock().expect("winning_case lock poisoned") = Some(case_idx);
+        *self
+            .winning_case
+            .lock()
+            .expect("winning_case lock poisoned") = Some(case_idx);
         match &self.kind {
             WaiterKind::Goroutine(g) => sched::schedule_goroutine(*g),
             WaiterKind::OsThread(sync) => {
@@ -345,11 +348,7 @@ fn wait_os_thread(sync: &(Mutex<bool>, Condvar)) {
 
 /// Allocates a new GC-managed Mink channel (`make(chan T)` or `make(chan T, cap)`).
 #[unsafe(no_mangle)]
-pub extern "C" fn mink_rt_chan_new(
-    elem_size: i64,
-    cap: i64,
-    elem_ptr_bitmap: u64,
-) -> *mut u8 {
+pub extern "C" fn mink_rt_chan_new(elem_size: i64, cap: i64, elem_ptr_bitmap: u64) -> *mut u8 {
     if cap < 0 {
         let msg = b"negative channel capacity in make";
         unsafe { mink_rt_panic(msg.as_ptr(), msg.len()) };
@@ -735,8 +734,7 @@ pub unsafe extern "C" fn mink_rt_select(
             });
             match res {
                 Ok(winner) => {
-                    *holder_cb.lock().expect("select holder poisoned") =
-                        Some((winner, false, tok));
+                    *holder_cb.lock().expect("select holder poisoned") = Some((winner, false, tok));
                     sched::schedule_goroutine(g_ptr);
                 }
                 Err(()) => {

@@ -57,7 +57,8 @@ pub fn check_exhaustiveness(
                         Some(ResolvedPattern::Wildcard | ResolvedPattern::Binding(_))
                     )
                 });
-                if all_irrefutable && let Some(slot) = covered_variants.get_mut(*variant_idx as usize)
+                if all_irrefutable
+                    && let Some(slot) = covered_variants.get_mut(*variant_idx as usize)
                 {
                     *slot = true;
                 }
@@ -90,7 +91,9 @@ pub fn check_exhaustiveness(
                     ))
                     .with_code("E0248")
                     .with_label(match_span, format!("not covered: {}", missing.join(", ")))
-                    .with_help("handle the missing variant(s) or add a wildcard arm `_ => { ... }`"),
+                    .with_help(
+                        "handle the missing variant(s) or add a wildcard arm `_ => { ... }`",
+                    ),
                 );
                 false
             }

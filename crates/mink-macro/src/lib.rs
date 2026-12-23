@@ -124,7 +124,10 @@ pub fn expand_macros(
                 let link_name = if pkg_id == PkgId::ROOT {
                     name_str.clone()
                 } else {
-                    format!("{}__{name_str}", interner.resolve(pkg_names[pkg_id.index()]))
+                    format!(
+                        "{}__{name_str}",
+                        interner.resolve(pkg_names[pkg_id.index()])
+                    )
                 };
                 let def = MacroDef {
                     name,
@@ -261,8 +264,9 @@ fn validate_macro_sig(
     interner: &Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> Option<ParamShape> {
-    let ret_ok = return_type
-        .is_some_and(|rt| matches!(ast.type_kind(rt), TypeKind::Named(s) if interner.resolve(s) == "Ast"));
+    let ret_ok = return_type.is_some_and(
+        |rt| matches!(ast.type_kind(rt), TypeKind::Named(s) if interner.resolve(s) == "Ast"),
+    );
     if !ret_ok {
         diagnostics.push(
             Diagnostic::error(format!("macro `{name}` must declare return type `Ast`"))
@@ -319,7 +323,8 @@ fn validate_macro_sig(
 
     for &pid in pslice {
         let pty = ast.params.ty()[pid.index()];
-        let is_ast = matches!(ast.type_kind(pty), TypeKind::Named(s) if interner.resolve(s) == "Ast");
+        let is_ast =
+            matches!(ast.type_kind(pty), TypeKind::Named(s) if interner.resolve(s) == "Ast");
         if !is_ast {
             let got = ast.format_type(pty, interner);
             diagnostics.push(
@@ -450,9 +455,9 @@ impl<'a> Expander<'a> {
                     let call_span = self.ast.decl_span(did);
                     let call_ctx = self.ast.decl_context(did);
                     let arg_ids = self.ast.expr_slice(args).to_vec();
-                    if let Some(generated) =
-                        self.expand_decl_macro(pkg_id, pkg, name, name_span, call_span, call_ctx, &arg_ids)
-                    {
+                    if let Some(generated) = self.expand_decl_macro(
+                        pkg_id, pkg, name, name_span, call_span, call_ctx, &arg_ids,
+                    ) {
                         new_decls.extend(generated);
                         self.total_expansions += 1;
                     }
@@ -467,13 +472,19 @@ impl<'a> Expander<'a> {
                     let attr_ids = self.ast.attr_slice(attrs).to_vec();
                     let mut had_derive = false;
                     for aid in attr_ids {
-                        let aname = self.interner.resolve(self.ast.attrs.name()[aid.index()]).to_owned();
+                        let aname = self
+                            .interner
+                            .resolve(self.ast.attrs.name()[aid.index()])
+                            .to_owned();
                         if aname != "derive" {
                             continue;
                         }
                         had_derive = true;
                         let attr_span = self.ast.attrs.span()[aid.index()];
-                        let arg_ids = self.ast.attr_arg_slice(self.ast.attrs.args()[aid.index()]).to_vec();
+                        let arg_ids = self
+                            .ast
+                            .attr_arg_slice(self.ast.attrs.args()[aid.index()])
+                            .to_vec();
                         for arg_id in arg_ids {
                             let dpkg = self.ast.attr_args.pkg()[arg_id.index()];
                             let dname_sym = self.ast.attr_args.name()[arg_id.index()];
@@ -504,12 +515,7 @@ impl<'a> Expander<'a> {
 
                             // Custom JIT-compiled `#[derive_macro]`.
                             if let Some(gen_decls) = self.expand_custom_derive(
-                                pkg_id,
-                                did,
-                                dpkg,
-                                dname_sym,
-                                dname_span,
-                                attr_span,
+                                pkg_id, did, dpkg, dname_sym, dname_span, attr_span,
                             ) {
                                 new_decls.extend(gen_decls);
                                 self.total_expansions += 1;
@@ -656,7 +662,10 @@ impl<'a> Expander<'a> {
                 ))
                 .with_code("E0275")
                 .with_label(name_span, "cannot be used in `#[derive(...)]`")
-                .with_secondary_label(def.name_span, "macro defined here without `#[derive_macro]`"),
+                .with_secondary_label(
+                    def.name_span,
+                    "macro defined here without `#[derive_macro]`",
+                ),
             );
             return None;
         }
@@ -740,7 +749,8 @@ impl<'a> Expander<'a> {
                 }
                 let initial: Vec<HostNode> = arg_ids.iter().map(|&e| HostNode::Expr(e)).collect();
                 let handles: Vec<i64> = (1..=arg_ids.len() as i64).collect();
-                let Some(node) = self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
+                let Some(node) =
+                    self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
                 else {
                     return;
                 };
@@ -883,7 +893,8 @@ impl<'a> Expander<'a> {
                 }
                 let initial: Vec<HostNode> = arg_ids.iter().map(|&e| HostNode::Expr(e)).collect();
                 let handles: Vec<i64> = (1..=arg_ids.len() as i64).collect();
-                let Some(node) = self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
+                let Some(node) =
+                    self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
                 else {
                     return;
                 };

@@ -112,10 +112,7 @@ pub trait StatusObserver {
 
     fn on_failed(&mut self, subject: &str, elapsed: Duration, error_count: usize) {
         let noun = if error_count == 1 { "error" } else { "errors" };
-        let detail = format!(
-            "after {} ({error_count} {noun})",
-            format_duration(elapsed)
-        );
+        let detail = format!("after {} ({error_count} {noun})", format_duration(elapsed));
         self.on_status(StatusKind::Error, "Failed", subject, Some(&detail));
     }
 }
@@ -125,7 +122,8 @@ pub trait StatusObserver {
 pub struct NullObserver;
 
 impl StatusObserver for NullObserver {
-    fn on_status(&mut self, _kind: StatusKind, _verb: &str, _subject: &str, _detail: Option<&str>) {}
+    fn on_status(&mut self, _kind: StatusKind, _verb: &str, _subject: &str, _detail: Option<&str>) {
+    }
 }
 
 /// Cargo-inspired, Mink-styled status reporter writing to any [`Write`] sink.

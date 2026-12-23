@@ -136,9 +136,7 @@ impl CompileOutput {
             | mink_sema::TyKind::U64 => jit.call_i64("main") as i32,
             _ => {
                 mink_rt::clear_program_args();
-                return Err(
-                    "`main` must return unit or an integer exit code".to_owned(),
-                );
+                return Err("`main` must return unit or an integer exit code".to_owned());
             }
         };
         mink_rt::mink_rt_flush_stdio();
@@ -526,11 +524,7 @@ fn load_std_packages(
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) {
-    let mut loaded: HashSet<String> = ast
-        .packages
-        .iter()
-        .map(|p| p.import_path.clone())
-        .collect();
+    let mut loaded: HashSet<String> = ast.packages.iter().map(|p| p.import_path.clone()).collect();
     let mut cursor = 0usize;
     while cursor < ast.packages.len() {
         let import_ids = ast.packages[cursor].imports.clone();
@@ -556,14 +550,7 @@ fn load_std_packages(
                 decls: Vec::new(),
             });
             let file_id = sources.add_file(filename, src);
-            mink_parser::parse_file_into_package(
-                file_id,
-                src,
-                pkg_id,
-                ast,
-                interner,
-                diagnostics,
-            );
+            mink_parser::parse_file_into_package(file_id, src, pkg_id, ast, interner, diagnostics);
         }
     }
 }
@@ -614,7 +601,15 @@ fn detect_import_cycles(ast: &Ast, interner: &Interner, diagnostics: &mut Diagno
                         .with_label(span, "this import creates a dependency cycle"),
                 );
             } else if state[target.index()] == 0 {
-                dfs(target, ast, interner, path_to_pkg, state, stack, diagnostics);
+                dfs(
+                    target,
+                    ast,
+                    interner,
+                    path_to_pkg,
+                    state,
+                    stack,
+                    diagnostics,
+                );
             }
         }
         stack.pop();

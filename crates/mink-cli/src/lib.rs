@@ -31,7 +31,11 @@ impl From<ColorChoice> for ColorMode {
 
 /// The Mink programming language compiler CLI.
 #[derive(Parser, Debug)]
-#[command(name = "mink", version, about = "The Mink programming language compiler")]
+#[command(
+    name = "mink",
+    version,
+    about = "The Mink programming language compiler"
+)]
 pub struct Cli {
     /// Suppress progress output; still prints warnings and errors.
     #[arg(short, long, global = true, conflicts_with = "verbose")]

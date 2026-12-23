@@ -4,7 +4,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_structs_impl_pointers_tuples() {
-    snapshot_ast!("ast_structs_impl_pointers_tuples", r#"
+    snapshot_ast!(
+        "ast_structs_impl_pointers_tuples",
+        r#"
         package main
 
         type Point struct {
@@ -30,12 +32,15 @@ fn ast_structs_impl_pointers_tuples() {
         fn Swap(pair (int, int)) (int, int) {
             return (pair.1, pair.0)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_missing_struct_fields_no_zero_init() {
-    snapshot_diag!("diag_missing_struct_fields_no_zero_init", r#"
+    snapshot_diag!(
+        "diag_missing_struct_fields_no_zero_init",
+        r#"
         package main
 
         type Point struct {
@@ -46,24 +51,30 @@ fn diag_missing_struct_fields_no_zero_init() {
         fn Bad() Point {
             return Point{X: 1}
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_recursive_value_struct() {
-    snapshot_diag!("diag_recursive_value_struct", r#"
+    snapshot_diag!(
+        "diag_recursive_value_struct",
+        r#"
         package main
 
         type Node struct {
             Val int
             Next Node
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_pointer_and_addressability_errors() {
-    snapshot_diag!("diag_pointer_and_addressability_errors", r#"
+    snapshot_diag!(
+        "diag_pointer_and_addressability_errors",
+        r#"
         package main
 
         type Point struct {
@@ -81,24 +92,30 @@ fn diag_pointer_and_addressability_errors() {
             p := &(n + 1)
             return *n
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_tuple_index_out_of_bounds() {
-    snapshot_diag!("diag_tuple_index_out_of_bounds", r#"
+    snapshot_diag!(
+        "diag_tuple_index_out_of_bounds",
+        r#"
         package main
 
         fn Bad() int {
             t := (10, true)
             return t.2
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn mir_escape_analysis_and_ptr_bitmap() {
-    snapshot_mir!("mir_escape_analysis_and_ptr_bitmap", r#"
+    snapshot_mir!(
+        "mir_escape_analysis_and_ptr_bitmap",
+        r#"
         package main
 
         type Node struct {
@@ -122,12 +139,15 @@ fn mir_escape_analysis_and_ptr_bitmap() {
             n.Bump(5)
             return n.Val
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_struct_heap_escape() {
-    snapshot_clif!("clif_struct_heap_escape", r#"
+    snapshot_clif!(
+        "clif_struct_heap_escape",
+        r#"
         package main
 
         type Point struct {
@@ -139,12 +159,14 @@ fn clif_struct_heap_escape() {
             p := Point{X: x, Y: y}
             return &p
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_structs_nested_and_value_semantics() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -170,13 +192,15 @@ fn exec_structs_nested_and_value_semantics() {
             // copy_sum = 1003, p.X stays 3 (value semantics), r.Origin.Y = 4, r.Size.Y = 30
             return copy_sum + p.X + r.Origin.Y + r.Size.Y
         }
-    "#);
+    "#
+    );
     assert_eq!(prog.call_i64("Run"), 1003 + 3 + 4 + 30);
 }
 
 #[test]
 fn exec_impl_methods_auto_deref_and_static_ctor() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -213,13 +237,15 @@ fn exec_impl_methods_auto_deref_and_static_ctor() {
             ptr.X = ptr.X + 1
             return a + b + p.X + p.Y
         }
-    "#);
+    "#
+    );
     assert_eq!(prog.call_i64("Run"), 107 + 114 + 7 + 8);
 }
 
 #[test]
 fn exec_tuples_access_mutation_and_return() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -237,14 +263,16 @@ fn exec_tuples_access_mutation_and_return() {
             pair.1.X = pair.1.X + 5
             return pair.0 + pair.1.X + pair.1.Y
         }
-    "#);
+    "#
+    );
     // x=3, y=7 => MakePair => (10, Point{3, 7}) => pair.0=20, pair.1.X=8 => 20 + 8 + 7 = 35
     assert_eq!(prog.call_i64_2("Run", 3, 7), 35);
 }
 
 #[test]
 fn exec_pointers_and_deref_assignment() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         fn AddViaPtr(dst *int, delta int) {
@@ -258,13 +286,15 @@ fn exec_pointers_and_deref_assignment() {
             AddViaPtr(*pp, 32)
             return x
         }
-    "#);
+    "#
+    );
     assert_eq!(prog.call_i64("Run"), 42);
 }
 
 #[test]
 fn exec_escape_analysis_heap_vs_stack_allocs() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -303,7 +333,8 @@ fn exec_escape_analysis_heap_vs_stack_allocs() {
             p.Scale(5)
             return p.X + p.Y
         }
-    "#);
+    "#
+    );
 
     let before_stack = mink_rt::thread_alloc_stats();
     assert_eq!(prog.call_i64("UseStackOnly"), 35);
@@ -326,7 +357,8 @@ fn exec_escape_analysis_heap_vs_stack_allocs() {
 
 #[test]
 fn aot_emits_valid_object_for_structs_and_heap_alloc() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         type Point struct {
@@ -349,7 +381,8 @@ fn aot_emits_valid_object_for_structs_and_heap_alloc() {
             p := NewHeap(20, 22)
             return p.Sum()
         }
-    "#);
+    "#
+    );
     assert!(!bytes.is_empty());
     #[cfg(target_os = "linux")]
     assert_eq!(&bytes[..4], b"\x7fELF");

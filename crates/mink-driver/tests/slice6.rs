@@ -5,7 +5,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_macros_attributes_and_invocations() {
-    snapshot_ast!("ast_macros_attributes_and_invocations", r#"
+    snapshot_ast!(
+        "ast_macros_attributes_and_invocations",
+        r#"
         package main
 
         #[derive(Clone, Eq)]
@@ -34,12 +36,15 @@ fn ast_macros_attributes_and_invocations() {
             Swap!(a, b)
             return Double!(a + 1) + util.Scale!(b)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn expanded_ast_derive_and_macros() {
-    snapshot_expanded_ast!("expanded_ast_derive_and_macros", r#"
+    snapshot_expanded_ast!(
+        "expanded_ast_derive_and_macros",
+        r#"
         package main
 
         #[derive(Clone, Eq)]
@@ -56,12 +61,15 @@ fn expanded_ast_derive_and_macros() {
         fn Compute(a int) int {
             return Double!(a + 1)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_macro_errors_and_arity() {
-    snapshot_diag!("diag_macro_errors_and_arity", r#"
+    snapshot_diag!(
+        "diag_macro_errors_and_arity",
+        r#"
         package main
 
         macro RequirePositive(x Ast) Ast {
@@ -80,19 +88,23 @@ fn diag_macro_errors_and_arity() {
             b := Pair!(1)
             return a + b
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_macro_intrinsic_in_runtime_fn() {
-    snapshot_diag!("diag_macro_intrinsic_in_runtime_fn", r#"
+    snapshot_diag!(
+        "diag_macro_intrinsic_in_runtime_fn",
+        r#"
         package main
 
         fn Bad() int {
             x := ast_parse_expr("1 + 2")
             return 0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
@@ -128,7 +140,9 @@ fn diag_macro_visibility_and_derive_errors() {
 
 #[test]
 fn diag_macro_recursion_limit() {
-    snapshot_diag!("diag_macro_recursion_limit", r#"
+    snapshot_diag!(
+        "diag_macro_recursion_limit",
+        r#"
         package main
 
         macro Loop(x Ast) Ast {
@@ -138,12 +152,15 @@ fn diag_macro_recursion_limit() {
         fn Run() int {
             return Loop!(1)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn mir_expanded_derive_eq_and_macro() {
-    snapshot_mir!("mir_expanded_derive_eq_and_macro", r#"
+    snapshot_mir!(
+        "mir_expanded_derive_eq_and_macro",
+        r#"
         package main
 
         #[derive(Eq)]
@@ -160,12 +177,15 @@ fn mir_expanded_derive_eq_and_macro() {
             c := Vec2{X: AddOne!(a.X), Y: a.Y}
             return c.Eq(&b)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_expanded_derive_eq_and_macro() {
-    snapshot_clif!("clif_expanded_derive_eq_and_macro", r#"
+    snapshot_clif!(
+        "clif_expanded_derive_eq_and_macro",
+        r#"
         package main
 
         #[derive(Eq)]
@@ -182,12 +202,14 @@ fn clif_expanded_derive_eq_and_macro() {
             c := Vec2{X: AddOne!(a.X), Y: a.Y}
             return c.Eq(&b)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_builtin_derive_clone_and_eq_struct_and_enum() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         #[derive(Clone, Eq)]
@@ -275,7 +297,8 @@ fn exec_builtin_derive_clone_and_eq_struct_and_enum() {
             if !x.Eq(&z) { score = score + 100 }
             return score
         }
-    "#);
+    "#
+    );
 
     assert_eq!(jit.call_i64("TestStruct"), 111);
     assert_eq!(jit.call_i64("TestGenericStruct"), 11);
@@ -285,7 +308,8 @@ fn exec_builtin_derive_clone_and_eq_struct_and_enum() {
 
 #[test]
 fn exec_expr_and_variadic_macros_with_precedence() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         macro Double(x Ast) Ast {
@@ -324,7 +348,8 @@ fn exec_expr_and_variadic_macros_with_precedence() {
         fn Variadic() int {
             return SumAll!(1, 2, 3, 4, 5) + SumAll!()
         }
-    "#);
+    "#
+    );
 
     assert_eq!(jit.call_i64("Precedence"), 18);
     assert_eq!(jit.call_i64_1("Nested", 7), 28);
@@ -333,7 +358,8 @@ fn exec_expr_and_variadic_macros_with_precedence() {
 
 #[test]
 fn exec_hygienic_stmt_macro_no_capture_or_shadowing() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         macro Swap(a Ast, b Ast) Ast {
@@ -375,7 +401,8 @@ fn exec_hygienic_stmt_macro_no_capture_or_shadowing() {
             SetCallerTarget!(77)
             return target
         }
-    "#);
+    "#
+    );
 
     assert_eq!(jit.call_i64("TestSwapHygiene"), 2510);
     assert_eq!(jit.call_i64("TestNoShadowing"), 15);
@@ -384,7 +411,8 @@ fn exec_hygienic_stmt_macro_no_capture_or_shadowing() {
 
 #[test]
 fn exec_custom_jit_derive_macro_struct_and_enum() {
-    let jit = jit!(r#"
+    let jit = jit!(
+        r#"
         package main
 
         fn build_sum_body(item Ast) string {
@@ -445,7 +473,8 @@ fn exec_custom_jit_derive_macro_struct_and_enum() {
             // SumInts = 42, Count = 3, FirstLen("Crimson") = 7, Answer() = 42
             return m.SumInts() * 1000 + c.Count() * 100 + c.FirstLen() * 10 + Answer()
         }
-    "#);
+    "#
+    );
 
     assert_eq!(jit.call_i64("Run"), 42000 + 300 + 70 + 42);
 }
@@ -502,7 +531,8 @@ fn exec_cross_package_macros_and_derives() {
 
 #[test]
 fn aot_emits_valid_object_with_macros_and_derives() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         #[derive(Clone, Eq)]
@@ -524,7 +554,8 @@ fn aot_emits_valid_object_with_macros_and_derives() {
             }
             return 0
         }
-    "#);
+    "#
+    );
 
     assert!(bytes.len() > 64, "expected non-empty ELF object file");
     assert_eq!(&bytes[..4], b"\x7fELF", "expected valid ELF magic bytes");

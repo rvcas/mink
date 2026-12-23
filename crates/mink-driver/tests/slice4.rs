@@ -4,7 +4,9 @@ use mink_test_support::{
 
 #[test]
 fn ast_generics_interfaces_and_impls() {
-    snapshot_ast!("ast_generics_interfaces_and_impls", r#"
+    snapshot_ast!(
+        "ast_generics_interfaces_and_impls",
+        r#"
         package main
 
         type Box[T] struct {
@@ -34,12 +36,15 @@ fn ast_generics_interfaces_and_impls() {
         fn Id[T](x T) T {
             return x
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_unsatisfied_interface_bound() {
-    snapshot_diag!("diag_unsatisfied_interface_bound", r#"
+    snapshot_diag!(
+        "diag_unsatisfied_interface_bound",
+        r#"
         package main
 
         type Ord interface {
@@ -62,12 +67,15 @@ fn diag_unsatisfied_interface_bound() {
             b := Tag{Id: 2}
             return Max(a, b)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_missing_interface_method_and_assoc() {
-    snapshot_diag!("diag_missing_interface_method_and_assoc", r#"
+    snapshot_diag!(
+        "diag_missing_interface_method_and_assoc",
+        r#"
         package main
 
         type Metric interface {
@@ -81,12 +89,15 @@ fn diag_missing_interface_method_and_assoc() {
 
         impl Metric for Meter {
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_non_object_safe_interface_value() {
-    snapshot_diag!("diag_non_object_safe_interface_value", r#"
+    snapshot_diag!(
+        "diag_non_object_safe_interface_value",
+        r#"
         package main
 
         type Ord interface {
@@ -105,12 +116,15 @@ fn diag_non_object_safe_interface_value() {
         fn BadMetric(m Metric) int {
             return 0
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn diag_conflicting_interface_impls() {
-    snapshot_diag!("diag_conflicting_interface_impls", r#"
+    snapshot_diag!(
+        "diag_conflicting_interface_impls",
+        r#"
         package main
 
         type Area interface {
@@ -132,12 +146,15 @@ fn diag_conflicting_interface_impls() {
                 return self.R
             }
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn mir_generic_mono_and_vtable_dispatch() {
-    snapshot_mir!("mir_generic_mono_and_vtable_dispatch", r#"
+    snapshot_mir!(
+        "mir_generic_mono_and_vtable_dispatch",
+        r#"
         package main
 
         type Area interface {
@@ -166,12 +183,15 @@ fn mir_generic_mono_and_vtable_dispatch() {
             sq := Square{Side: Id(6)}
             return Measure(sq)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn clif_vtable_dynamic_dispatch() {
-    snapshot_clif!("clif_vtable_dynamic_dispatch", r#"
+    snapshot_clif!(
+        "clif_vtable_dynamic_dispatch",
+        r#"
         package main
 
         type Area interface {
@@ -196,12 +216,14 @@ fn clif_vtable_dynamic_dispatch() {
             sq := Square{Side: 5}
             return Measure(sq)
         }
-    "#);
+    "#
+    );
 }
 
 #[test]
 fn exec_generic_functions_structs_enums_and_impls() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Point struct {
@@ -269,7 +291,8 @@ fn exec_generic_functions_structs_enums_and_impls() {
 
             return bi.Get() + p.X + p.Y + EvalEither(e1) + EvalEither(e2)
         }
-    "#);
+    "#
+    );
 
     // bi.Get()=20, p.X=3, p.Y=4, EvalEither(Left(2))=20, EvalEither(Right(true))=7 -> 54
     assert_eq!(prog.call_i64("RunAll"), 54);
@@ -277,7 +300,8 @@ fn exec_generic_functions_structs_enums_and_impls() {
 
 #[test]
 fn exec_bounded_generics_and_associated_types() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Ord interface {
@@ -360,7 +384,8 @@ fn exec_bounded_generics_and_associated_types() {
             }
             return area
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64_2("TestMaxInt", 17, 42), 42);
     assert_eq!(prog.call_i64_2("TestMaxInt", 99, 12), 99);
@@ -370,7 +395,8 @@ fn exec_bounded_generics_and_associated_types() {
 
 #[test]
 fn exec_interface_default_methods_inherited_and_overridden() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Scorer interface {
@@ -419,14 +445,16 @@ fn exec_interface_default_methods_inherited_and_overridden() {
             // Dynamic vtable: 11 + 50
             return a.Total() + b.Total() + EvalStatic(&a) + EvalStatic(&b) + EvalDyn(a) + EvalDyn(b)
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64("Run"), (11 + 50) * 3);
 }
 
 #[test]
 fn exec_dynamic_dispatch_fat_pointer_no_dyn() {
-    let prog = jit!(r#"
+    let prog = jit!(
+        r#"
         package main
 
         type Shape interface {
@@ -522,7 +550,8 @@ fn exec_dynamic_dispatch_fat_pointer_no_dyn() {
             s3 := Erase(Rect{W: 2, H: 9})
             return Measure(s0) + Measure(s1) + Measure(s2) + Measure(s3)
         }
-    "#);
+    "#
+    );
 
     assert_eq!(prog.call_i64("TestValueBoxingDoesNotMutateCaller"), 3609);
     assert_eq!(prog.call_i64("TestPointerCoercionMutatesCaller"), 3636);
@@ -532,7 +561,8 @@ fn exec_dynamic_dispatch_fat_pointer_no_dyn() {
 
 #[test]
 fn aot_emits_valid_object_for_generics_and_vtables() {
-    let bytes = compile_aot_object!(r#"
+    let bytes = compile_aot_object!(
+        r#"
         package main
 
         type Area interface {
@@ -560,8 +590,13 @@ fn aot_emits_valid_object_for_generics_and_vtables() {
             b := Box[int]{Val: 21}
             return Read(b)
         }
-    "#);
+    "#
+    );
 
     assert!(bytes.len() > 64, "object file unexpectedly tiny");
-    assert_eq!(&bytes[0..4], b"\x7fELF", "expected ELF object output on Linux");
+    assert_eq!(
+        &bytes[0..4],
+        b"\x7fELF",
+        "expected ELF object output on Linux"
+    );
 }

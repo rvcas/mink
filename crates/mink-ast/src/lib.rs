@@ -1478,10 +1478,7 @@ impl Ast {
         let mut out = String::new();
         if self.packages.len() > 1 {
             for pkg in &self.packages {
-                let name = pkg
-                    .name
-                    .map(|s| interner.resolve(s))
-                    .unwrap_or("<missing>");
+                let name = pkg.name.map(|s| interner.resolve(s)).unwrap_or("<missing>");
                 let _ = writeln!(out, "Package {name} ({})", pkg.import_path);
                 for &imp in &pkg.imports {
                     self.fmt_import(imp, interner, 1, &mut out);
@@ -1611,7 +1608,8 @@ impl Ast {
                     .iter()
                     .map(|&fid| {
                         let fnm = interner.resolve(self.field_inits.name()[fid.index()]);
-                        let fval = self.format_expr_source(self.field_inits.value()[fid.index()], interner);
+                        let fval = self
+                            .format_expr_source(self.field_inits.value()[fid.index()], interner);
                         format!("{fnm}: {fval}")
                     })
                     .collect();
@@ -1638,9 +1636,10 @@ impl Ast {
                     .map_entry_slice(entries)
                     .iter()
                     .map(|&eid| {
-                        let k = self.format_expr_source(self.map_entries.key()[eid.index()], interner);
-                        let v =
-                            self.format_expr_source(self.map_entries.value()[eid.index()], interner);
+                        let k =
+                            self.format_expr_source(self.map_entries.key()[eid.index()], interner);
+                        let v = self
+                            .format_expr_source(self.map_entries.value()[eid.index()], interner);
                         format!("{k}: {v}")
                     })
                     .collect();
@@ -1949,7 +1948,8 @@ impl Ast {
                 let member_pad = "  ".repeat(indent + 1);
                 for &bid in self.assoc_type_bind_slice(assoc_bindings) {
                     let bname = interner.resolve(self.assoc_type_binds.name()[bid.index()]);
-                    let bty = self.fmt_type_inline(self.assoc_type_binds.ty()[bid.index()], interner);
+                    let bty =
+                        self.fmt_type_inline(self.assoc_type_binds.ty()[bid.index()], interner);
                     let _ = writeln!(out, "{member_pad}AssocType {bname} = {bty}");
                 }
                 for &mid in self.decl_slice(methods) {
@@ -2169,7 +2169,11 @@ impl Ast {
                 for &aid in self.match_arm_slice(arms) {
                     let pat = self.match_arms.pattern()[aid.index()];
                     let body = self.match_arms.body()[aid.index()];
-                    let _ = writeln!(out, "{arm_pad}Arm {}", self.fmt_pattern_inline(pat, interner));
+                    let _ = writeln!(
+                        out,
+                        "{arm_pad}Arm {}",
+                        self.fmt_pattern_inline(pat, interner)
+                    );
                     self.fmt_stmt(body, interner, indent + 2, out);
                 }
             }
@@ -2182,7 +2186,8 @@ impl Ast {
                     match kind {
                         SelectArmKind::Recv { binding, chan } => {
                             if let Some((sym, _)) = binding {
-                                let _ = writeln!(out, "{arm_pad}Recv {} := <-", interner.resolve(sym));
+                                let _ =
+                                    writeln!(out, "{arm_pad}Recv {} := <-", interner.resolve(sym));
                             } else {
                                 let _ = writeln!(out, "{arm_pad}Recv <-");
                             }
@@ -2224,9 +2229,7 @@ impl Ast {
                 iter,
                 body,
             } => {
-                let idx_s = index_name
-                    .map(|(s, _)| interner.resolve(s))
-                    .unwrap_or("_");
+                let idx_s = index_name.map(|(s, _)| interner.resolve(s)).unwrap_or("_");
                 if let Some((vs, _)) = value_name {
                     let _ = writeln!(out, "{pad}ForRange {idx_s}, {}", interner.resolve(vs));
                 } else {
@@ -2349,7 +2352,11 @@ impl Ast {
                 }
             }
             ExprKind::SliceLit { elem_ty, elems } => {
-                let _ = writeln!(out, "{pad}SliceLit []{}", self.fmt_type_inline(elem_ty, interner));
+                let _ = writeln!(
+                    out,
+                    "{pad}SliceLit []{}",
+                    self.fmt_type_inline(elem_ty, interner)
+                );
                 for &elem in self.expr_slice(elems) {
                     self.fmt_expr(elem, interner, indent + 1, out);
                 }
@@ -2368,7 +2375,12 @@ impl Ast {
                 let entry_pad = "  ".repeat(indent + 1);
                 for &eid in self.map_entry_slice(entries) {
                     let _ = writeln!(out, "{entry_pad}Entry");
-                    self.fmt_expr(self.map_entries.key()[eid.index()], interner, indent + 2, out);
+                    self.fmt_expr(
+                        self.map_entries.key()[eid.index()],
+                        interner,
+                        indent + 2,
+                        out,
+                    );
                     self.fmt_expr(
                         self.map_entries.value()[eid.index()],
                         interner,

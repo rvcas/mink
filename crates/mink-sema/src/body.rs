@@ -346,7 +346,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         // Thread capture through any intermediate enclosing closures between `owner_idx` and `self`.
         for mid_idx in (owner_idx + 1)..self.outer_frames.len() {
             let frame = &mut self.outer_frames[mid_idx];
-            let next_idx = if let Some(&(existing_idx, _, _)) = frame.capture_map.get(&(name, ctx)) {
+            let next_idx = if let Some(&(existing_idx, _, _)) = frame.capture_map.get(&(name, ctx))
+            {
                 existing_idx
             } else {
                 let cap_local = LocalId(frame.locals.len() as u32);
@@ -567,7 +568,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         if a == TyId::ERROR || b == TyId::ERROR {
             return Ok(TyId::ERROR);
         }
-        match (self.pkg.types.kind(a).clone(), self.pkg.types.kind(b).clone()) {
+        match (
+            self.pkg.types.kind(a).clone(),
+            self.pkg.types.kind(b).clone(),
+        ) {
             (TyKind::TypeVar(v), _) => {
                 self.type_vars[v as usize] = Some(b);
                 Ok(b)
@@ -757,7 +761,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             .with_code("E0204")
                             .with_label(name_span, "redeclared here")
                             .with_secondary_label(prev_span, "first declared here")
-                            .with_help(format!("use `{s} = ...` to assign to the existing variable")),
+                            .with_help(format!(
+                                "use `{s} = ...` to assign to the existing variable"
+                            )),
                     );
                 }
 
@@ -868,7 +874,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                     "mismatched map key type: expected `{exp_s}`, found `{got_s}`"
                                 ))
                                 .with_code("E0206")
-                                .with_label(idx_span, format!("expected `{exp_s}`, found `{got_s}`")),
+                                .with_label(
+                                    idx_span,
+                                    format!("expected `{exp_s}`, found `{got_s}`"),
+                                ),
                             );
                         }
                         self.pkg.expr_types[target.index()] = v_ty;
@@ -883,7 +892,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                     "mismatched map value type: expected `{exp_s}`, found `{got_s}`"
                                 ))
                                 .with_code("E0206")
-                                .with_label(val_span, format!("expected `{exp_s}`, found `{got_s}`")),
+                                .with_label(
+                                    val_span,
+                                    format!("expected `{exp_s}`, found `{got_s}`"),
+                                ),
                             );
                         }
                         return false;
@@ -945,12 +957,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     if target_ty != TyId::ERROR && !self.pkg.types.is_integer(target_ty) {
                         let s = self.pkg.ty_name(target_ty);
                         self.pkg.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot apply `{}=` to `{s}`",
-                                op.as_str()
-                            ))
-                            .with_code("E0213")
-                            .with_label(stmt_span, "expected integer target"),
+                            Diagnostic::error(format!("cannot apply `{}=` to `{s}`", op.as_str()))
+                                .with_code("E0213")
+                                .with_label(stmt_span, "expected integer target"),
                         );
                     }
                     if val_ty != TyId::ERROR && !self.pkg.types.is_integer(val_ty) {
@@ -960,7 +969,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                 "shift amount must be an integer, found `{s}`"
                             ))
                             .with_code("E0213")
-                            .with_label(self.pkg.ast.expr_span(value), "expected integer shift count"),
+                            .with_label(
+                                self.pkg.ast.expr_span(value),
+                                "expected integer shift count",
+                            ),
                         );
                     }
                 } else {
@@ -970,8 +982,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             let unified = self.resolve_ty(unified);
                             let ok = match op {
                                 BinaryOp::Add => {
-                                    unified == TyId::STRING
-                                        || self.pkg.types.is_numeric(unified)
+                                    unified == TyId::STRING || self.pkg.types.is_numeric(unified)
                                 }
                                 BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                                     self.pkg.types.is_numeric(unified)
@@ -990,7 +1001,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                         op.as_str()
                                     ))
                                     .with_code("E0213")
-                                    .with_label(stmt_span, "invalid operand type for compound assignment"),
+                                    .with_label(
+                                        stmt_span,
+                                        "invalid operand type for compound assignment",
+                                    ),
                                 );
                             }
                         }
@@ -1383,7 +1397,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 self.scopes.pop();
                 false
             }
-            StmtKind::MacroCall { name, name_span, .. } => {
+            StmtKind::MacroCall {
+                name, name_span, ..
+            } => {
                 let mname = self.pkg.interner.resolve(name);
                 self.pkg.diagnostics.push(
                     Diagnostic::error(format!("unexpanded macro invocation `{mname}!`"))
@@ -1441,10 +1457,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                                     "mismatched return type: expected `{exp_s}`, found `{got_s}`"
                                 ))
                                 .with_code("E0206")
-                                .with_label(
-                                    e_span,
-                                    format!("expected `{exp_s}`, found `{got_s}`"),
-                                )
+                                .with_label(e_span, format!("expected `{exp_s}`, found `{got_s}`"))
                                 .with_secondary_label(
                                     ret_span,
                                     format!("return type `{exp_s}` declared here"),
@@ -1836,7 +1849,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 let span = self.pkg.ast.expr_span(id);
                 // Allow explicitly instantiated generic function as a first-class function value: `f := Id[int]`.
                 let fn_res = match self.pkg.ast.expr_kind(base) {
-                    ExprKind::Ident(sym) => self.pkg.func_by_name.get(&(self.cur_pkg(), sym)).copied(),
+                    ExprKind::Ident(sym) => {
+                        self.pkg.func_by_name.get(&(self.cur_pkg(), sym)).copied()
+                    }
                     ExprKind::Field {
                         base: pkg_base,
                         field,
@@ -1879,15 +1894,21 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             substitute_ty(&mut self.pkg.types, pty, &targs, &self.pkg.impls)
                         })
                         .collect();
-                    let ret_ty =
-                        substitute_ty(&mut self.pkg.types, target.return_ty, &targs, &self.pkg.impls);
+                    let ret_ty = substitute_ty(
+                        &mut self.pkg.types,
+                        target.return_ty,
+                        &targs,
+                        &self.pkg.impls,
+                    );
                     self.pkg.types.func_ty(param_tys, ret_ty)
                 } else {
                     let _ = self.check_expr(base, None);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error("generic instantiation cannot be used as a value by itself")
-                            .with_code("E0214")
-                            .with_label(span, "call this function or construct a variant/struct"),
+                        Diagnostic::error(
+                            "generic instantiation cannot be used as a value by itself",
+                        )
+                        .with_code("E0214")
+                        .with_label(span, "call this function or construct a variant/struct"),
                     );
                     TyId::ERROR
                 }
@@ -2179,11 +2200,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let exp_s = self.pkg.ty_name(exp);
                     let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "slice index must be `int`, found `{got_s}`"
-                        ))
-                        .with_code("E0206")
-                        .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
+                        Diagnostic::error(format!("slice index must be `int`, found `{got_s}`"))
+                            .with_code("E0206")
+                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
                     );
                 }
                 elem_ty
@@ -2195,11 +2214,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let exp_s = self.pkg.ty_name(exp);
                     let got_s = self.pkg.ty_name(got);
                     self.pkg.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "string index must be `int`, found `{got_s}`"
-                        ))
-                        .with_code("E0206")
-                        .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
+                        Diagnostic::error(format!("string index must be `int`, found `{got_s}`"))
+                            .with_code("E0206")
+                            .with_label(span, format!("expected `{exp_s}`, found `{got_s}`")),
                     );
                 }
                 TyId::U8
@@ -2309,7 +2326,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             param_tys.push(pty);
         }
         let (ret_ty, ret_span) = match return_type {
-            Some(rt) => (self.pkg.resolve_type(rt, &scope), self.pkg.ast.type_span(rt)),
+            Some(rt) => (
+                self.pkg.resolve_type(rt, &scope),
+                self.pkg.ast.type_span(rt),
+            ),
             None => (TyId::UNIT, span),
         };
 
@@ -2377,7 +2397,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         self.pkg.functions[closure_fid.index()].captures = closure_captures;
 
         // Restore enclosing frame.
-        let restored = self.outer_frames.pop().expect("balanced closure frame stack");
+        let restored = self
+            .outer_frames
+            .pop()
+            .expect("balanced closure frame stack");
         self.scopes = restored.scopes;
         self.local_consts = restored.local_consts;
         self.self_local = restored.self_local;
@@ -2528,7 +2551,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
 
         match self.pkg.types.kind(inner_ty).clone() {
             TyKind::Option(ok_ty) => {
-                if !matches!(self.pkg.types.kind(fn_ret), TyKind::Option(_) | TyKind::Error) {
+                if !matches!(
+                    self.pkg.types.kind(fn_ret),
+                    TyKind::Option(_) | TyKind::Error
+                ) {
                     let ret_s = self.pkg.ty_name(fn_ret);
                     self.pkg.diagnostics.push(
                         Diagnostic::error(format!(
@@ -2539,10 +2565,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             span,
                             "`?` requires enclosing function to return `Option[...]`",
                         )
-                        .with_secondary_label(
-                            ret_span,
-                            format!("function returns `{ret_s}`"),
-                        ),
+                        .with_secondary_label(ret_span, format!("function returns `{ret_s}`")),
                     );
                     return TyId::ERROR;
                 }
@@ -2585,10 +2608,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             span,
                             "`?` requires enclosing function to return `Result[..., E]`",
                         )
-                        .with_secondary_label(
-                            ret_span,
-                            format!("function returns `{ret_s}`"),
-                        ),
+                        .with_secondary_label(ret_span, format!("function returns `{ret_s}`")),
                     );
                     TyId::ERROR
                 }
@@ -2701,13 +2721,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             }
 
             if let Some(fdef) = struct_def.fields.iter().find(|f| f.name == fname) {
-                self.pkg.check_exported(
-                    self.cur_pkg(),
-                    struct_def.pkg,
-                    fname,
-                    fname_span,
-                    "field",
-                );
+                self.pkg
+                    .check_exported(self.cur_pkg(), struct_def.pkg, fname, fname_span, "field");
                 let expected_fty = if resolved_type_args.is_empty() {
                     fdef.ty
                 } else {
@@ -2812,10 +2827,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     None
                 }
             }
-            ExprKind::GenericInst { base, args } => {
-                self.extract_type_receiver(base)
-                    .map(|(ow, _, sp)| (ow, Some(args), sp))
-            }
+            ExprKind::GenericInst { base, args } => self
+                .extract_type_receiver(base)
+                .map(|(ow, _, sp)| (ow, Some(args), sp)),
             _ => None,
         }
     }
@@ -2840,26 +2854,16 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         {
             self.pkg.expr_resolutions[base.index()] = Some(Resolution::Package(target_pkg));
             if let Some(&cid) = self.pkg.const_by_name.get(&(target_pkg, field)) {
-                self.pkg.check_exported(
-                    self.cur_pkg(),
-                    target_pkg,
-                    field,
-                    field_span,
-                    "constant",
-                );
+                self.pkg
+                    .check_exported(self.cur_pkg(), target_pkg, field, field_span, "constant");
                 let cdef = self.pkg.consts[cid.index()].clone();
                 self.pkg.expr_resolutions[expr_id.index()] = Some(Resolution::Const(cid));
                 self.pkg.expr_const_values[expr_id.index()] = Some(cdef.value);
                 return cdef.ty;
             }
             if let Some(&fid) = self.pkg.func_by_name.get(&(target_pkg, field)) {
-                self.pkg.check_exported(
-                    self.cur_pkg(),
-                    target_pkg,
-                    field,
-                    field_span,
-                    "function",
-                );
+                self.pkg
+                    .check_exported(self.cur_pkg(), target_pkg, field, field_span, "function");
                 self.pkg.expr_resolutions[expr_id.index()] = Some(Resolution::Func(fid));
                 let sig = self.pkg.functions[fid.index()].clone();
                 if sig.type_params.is_empty() {
@@ -2900,15 +2904,14 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let _ = self.unify(exp_r, enum_ty);
                 }
             }
-            if let Some((idx, vdef)) = def.variants.iter().enumerate().find(|(_, v)| v.name == field)
+            if let Some((idx, vdef)) = def
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, v)| v.name == field)
             {
-                self.pkg.check_exported(
-                    self.cur_pkg(),
-                    def.pkg,
-                    field,
-                    field_span,
-                    "enum variant",
-                );
+                self.pkg
+                    .check_exported(self.cur_pkg(), def.pkg, field, field_span, "enum variant");
                 if !vdef.fields.is_empty() {
                     let vn = self.pkg.interner.resolve(field);
                     self.pkg.diagnostics.push(
@@ -3026,14 +3029,12 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         } else {
             let cur_s = self.pkg.ty_name(cur);
             self.pkg.diagnostics.push(
-                Diagnostic::error(format!(
-                    "tuple index `{index}` out of bounds for `{cur_s}`"
-                ))
-                .with_code("E0232")
-                .with_label(
-                    index_span,
-                    format!("tuple has only {} element(s)", elems.len()),
-                ),
+                Diagnostic::error(format!("tuple index `{index}` out of bounds for `{cur_s}`"))
+                    .with_code("E0232")
+                    .with_label(
+                        index_span,
+                        format!("tuple has only {} element(s)", elems.len()),
+                    ),
             );
             TyId::ERROR
         }
@@ -3068,13 +3069,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     _ => None,
                 };
                 if let Some(kind) = fmt_kind
-                    && let Some(ret_ty) = self.try_check_std_fmt_call(
-                        call_id,
-                        target_pkg,
-                        kind,
-                        &arg_ids,
-                        call_span,
-                    )
+                    && let Some(ret_ty) =
+                        self.try_check_std_fmt_call(call_id, target_pkg, kind, &arg_ids, call_span)
                 {
                     return ret_ty;
                 }
@@ -3129,8 +3125,11 @@ impl<'a, 'b> FnChecker<'a, 'b> {
 
             if let OwnerType::Enum(eid) = owner {
                 let def = self.pkg.enums[eid.index()].clone();
-                if let Some((vidx, vdef)) =
-                    def.variants.iter().enumerate().find(|(_, v)| v.name == method)
+                if let Some((vidx, vdef)) = def
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == method)
                 {
                     self.pkg.check_exported(
                         self.cur_pkg(),
@@ -4120,7 +4119,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     let arg_ty = self.check_expr(arg_ids[0], None);
                     let arg_ty = self.resolve_ty(arg_ty);
                     if arg_ty != TyId::ERROR
-                        && !matches!(self.pkg.types.kind(arg_ty), TyKind::Slice(_) | TyKind::Chan(_))
+                        && !matches!(
+                            self.pkg.types.kind(arg_ty),
+                            TyKind::Slice(_) | TyKind::Chan(_)
+                        )
                     {
                         let s = self.pkg.ty_name(arg_ty);
                         self.pkg.diagnostics.push(
@@ -4157,14 +4159,12 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     {
                         let s = self.pkg.ty_name(arg_ty);
                         self.pkg.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot `close` non-channel type `{s}`"
-                            ))
-                            .with_code("E0282")
-                            .with_label(
-                                self.pkg.ast.expr_span(arg_ids[0]),
-                                "expected a channel `chan T`",
-                            ),
+                            Diagnostic::error(format!("cannot `close` non-channel type `{s}`"))
+                                .with_code("E0282")
+                                .with_label(
+                                    self.pkg.ast.expr_span(arg_ids[0]),
+                                    "expected a channel `chan T`",
+                                ),
                         );
                     }
                     self.pkg.expr_builtins[call_id.index()] = Some(BuiltinCall::Close);
@@ -4364,14 +4364,12 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         if src_ty != TyId::ERROR && !self.pkg.types.is_numeric(src_ty) {
                             let got_s = self.pkg.ty_name(src_ty);
                             self.pkg.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot convert `{got_s}` to `{name}`"
-                                ))
-                                .with_code("E0288")
-                                .with_label(
-                                    self.pkg.ast.expr_span(arg_ids[0]),
-                                    "expected a numeric expression",
-                                ),
+                                Diagnostic::error(format!("cannot convert `{got_s}` to `{name}`"))
+                                    .with_code("E0288")
+                                    .with_label(
+                                        self.pkg.ast.expr_span(arg_ids[0]),
+                                        "expected a numeric expression",
+                                    ),
                             );
                             return TyId::ERROR;
                         }
@@ -4535,13 +4533,8 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     self.pkg.expr_resolutions[base.index()] = Some(Resolution::Package(target_pkg));
                     match self.pkg.func_by_name.get(&(target_pkg, field)).copied() {
                         Some(fid) => {
-                            self.pkg.check_exported(
-                                pkg,
-                                target_pkg,
-                                field,
-                                field_span,
-                                "function",
-                            );
+                            self.pkg
+                                .check_exported(pkg, target_pkg, field, field_span, "function");
                             self.pkg.expr_resolutions[base_callee.index()] =
                                 Some(Resolution::Func(fid));
                             fid
@@ -4720,10 +4713,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     arg_ids.len()
                 ))
                 .with_code("E0215")
-                .with_label(
-                    call_span,
-                    format!("expected {} argument(s)", params.len()),
-                )
+                .with_label(call_span, format!("expected {} argument(s)", params.len()))
                 .with_secondary_label(fn_span, "function defined here"),
             );
         }

@@ -326,7 +326,8 @@ impl<'a> Collector<'a> {
                     self.walk_expr(mono_id, type_args, e);
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {
+            }
         }
     }
 
@@ -458,7 +459,8 @@ impl<'a> Collector<'a> {
                         self.typed.expr_resolutions[id.index()],
                         Some(Resolution::Func(_))
                     );
-                if !is_direct_fn && self.typed.expr_enum_inits[id.index()].is_none()
+                if !is_direct_fn
+                    && self.typed.expr_enum_inits[id.index()].is_none()
                     && self.typed.expr_builtins[id.index()].is_none()
                 {
                     self.walk_expr(mono_id, type_args, callee);

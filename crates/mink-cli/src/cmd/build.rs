@@ -31,11 +31,8 @@ impl Args {
         });
 
         let Some(obj_bytes) = out.compile_to_object_with_status(&mut ctx.reporter) else {
-            ctx.reporter.failed(
-                out.package_name(),
-                ctx.started.elapsed(),
-                out.error_count(),
-            );
+            ctx.reporter
+                .failed(out.package_name(), ctx.started.elapsed(), out.error_count());
             ctx.print_diagnostics(&out);
             return ExitCode::FAILURE;
         };

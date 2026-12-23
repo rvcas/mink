@@ -1,15 +1,18 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mink_test_support::{
-    compile_aot_object, jit, snapshot_clif, snapshot_diag, snapshot_mir,
-};
+use mink_test_support::{compile_aot_object, jit, snapshot_clif, snapshot_diag, snapshot_mir};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_path(label: &str) -> std::path::PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("mink_slice9_{}_{}_{}", std::process::id(), label, n))
+    std::env::temp_dir().join(format!(
+        "mink_slice9_{}_{}_{}",
+        std::process::id(),
+        label,
+        n
+    ))
 }
 
 #[test]
@@ -442,7 +445,11 @@ fn exec_run_main_entry_point_and_program_args() {
     );
 
     let (res, stdout) = mink_rt::capture_stdout_during(|| {
-        out.run_main(vec!["app.mink".to_owned(), "hello".to_owned(), "world".to_owned()])
+        out.run_main(vec![
+            "app.mink".to_owned(),
+            "hello".to_owned(),
+            "world".to_owned(),
+        ])
     });
     assert_eq!(res.expect("run_main failed"), 3);
     assert_eq!(stdout, "run: app.mink,hello,world\n");

@@ -33,8 +33,7 @@ pub use gc::{
     mink_rt_gc_safepoint, mink_rt_write_barrier, mink_rt_write_barrier_range,
 };
 pub use heap::{
-    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc,
-    thread_alloc_stats,
+    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc, thread_alloc_stats,
 };
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
@@ -51,10 +50,10 @@ pub use slice::{
 };
 pub use std_rt::{
     capture_stdout_during, clear_program_args, mink_rt_flush_stdio, mink_rt_fmt_float,
-    mink_rt_fmt_int, mink_rt_fmt_print, mink_rt_fmt_println, mink_rt_fmt_sprintf,
-    mink_rt_fmt_uint, mink_rt_init_args, mink_rt_os_args, mink_rt_os_exit, mink_rt_os_getenv,
-    mink_rt_os_read_file, mink_rt_os_remove, mink_rt_os_write_file, mink_rt_str_to_lower,
-    mink_rt_str_to_upper, mink_rt_time_after, mink_rt_time_now, set_program_args,
+    mink_rt_fmt_int, mink_rt_fmt_print, mink_rt_fmt_println, mink_rt_fmt_sprintf, mink_rt_fmt_uint,
+    mink_rt_init_args, mink_rt_os_args, mink_rt_os_exit, mink_rt_os_getenv, mink_rt_os_read_file,
+    mink_rt_os_remove, mink_rt_os_write_file, mink_rt_str_to_lower, mink_rt_str_to_upper,
+    mink_rt_time_after, mink_rt_time_now, set_program_args,
 };
 pub use string::{MinkString, mink_rt_str_concat, mink_rt_str_eq};
 

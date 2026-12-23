@@ -53,15 +53,13 @@ impl JitProgram {
             Ok(isa) => isa,
             Err(err) => {
                 diagnostics.push(
-                    Diagnostic::error(format!("failed to build JIT ISA: {err}"))
-                        .with_code("E0310"),
+                    Diagnostic::error(format!("failed to build JIT ISA: {err}")).with_code("E0310"),
                 );
                 return None;
             }
         };
 
-        let mut jit_builder =
-            JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         for (name, ptr) in mink_rt::jit_symbols() {
             jit_builder.symbol(name, ptr);
         }
@@ -240,16 +238,13 @@ impl JitProgram {
                 [a, b] => {
                     std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(ptr)(*a, *b)
                 }
-                [a, b, c] => {
-                    std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64) -> i64>(ptr)(
-                        *a, *b, *c,
-                    )
-                }
-                [a, b, c, d] => {
-                    std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64, i64) -> i64>(ptr)(
-                        *a, *b, *c, *d,
-                    )
-                }
+                [a, b, c] => std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64) -> i64>(
+                    ptr,
+                )(*a, *b, *c),
+                [a, b, c, d] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(i64, i64, i64, i64) -> i64,
+                >(ptr)(*a, *b, *c, *d),
                 [a, b, c, d, e] => std::mem::transmute::<
                     *const u8,
                     extern "C" fn(i64, i64, i64, i64, i64) -> i64,
