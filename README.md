@@ -12,6 +12,7 @@ It combines Go's simplicity, syntax, and concurrency/GC runtime model with:
 
 - `mink-span` — source files, byte spans, `SyntaxContext` hygiene marks, string interner
 - `mink-diagnostics` — shared `miette`-backed diagnostics crate (no per-pass error enums)
+- `mink-status` — Cargo-inspired terminal status reporter with Mink's glyph + rail style
 - `mink-lexer` — lexer with Go-style automatic semicolon insertion (ASI)
 - `mink-ast` — Data-Oriented Design Struct-of-Arrays (SoA) AST
 - `mink-parser` — recursive-descent + Pratt parser with error recovery

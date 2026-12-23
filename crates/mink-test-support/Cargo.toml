@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 mink-driver.workspace = true
 mink-codegen.workspace = true
+mink-status.workspace = true
 indoc.workspace = true
 insta.workspace = true

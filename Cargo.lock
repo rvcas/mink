@@ -631,6 +631,7 @@ version = "0.1.0"
 dependencies = [
  "mink-codegen",
  "mink-driver",
+ "mink-status",
 ]
 
 [[package]]
@@ -669,6 +670,7 @@ dependencies = [
  "mink-parser",
  "mink-sema",
  "mink-span",
+ "mink-status",
  "mink-test-support",
 ]
 
@@ -719,6 +721,10 @@ name = "mink-span"
 version = "0.1.0"
 
 [[package]]
+name = "mink-status"
+version = "0.1.0"
+
+[[package]]
 name = "mink-test-support"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +732,7 @@ dependencies = [
  "insta",
  "mink-codegen",
  "mink-driver",
+ "mink-status",
 ]
 
 [[package]]

@@ -1,0 +1,20 @@
+---
+source: crates/mink-driver/tests/status.rs
+---
+=== source ===
+package main
+
+fn Fib(n int) int {
+    if n <= 1 {
+        return n
+    }
+    return Fib(n - 1) + Fib(n - 2)
+}
+
+=== status ===
+  ◆  Parsing │ main.mink
+  ·      AST │ main 1 decls, 5 stmts, 15 exprs
+  ◆ Checking │ main
+  ◆ Lowering │ main (1 fn)
+  ·      MIR │ main 6 basic blocks
+  ✓ Finished │ main in 14.2ms

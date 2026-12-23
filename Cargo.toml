@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/mink-span",
     "crates/mink-diagnostics",
+    "crates/mink-status",
     "crates/mink-lexer",
     "crates/mink-ast",
     "crates/mink-parser",
@@ -23,6 +24,7 @@ license = "MIT"
 [workspace.dependencies]
 mink-span = { path = "crates/mink-span" }
 mink-diagnostics = { path = "crates/mink-diagnostics" }
+mink-status = { path = "crates/mink-status" }
 mink-lexer = { path = "crates/mink-lexer" }
 mink-ast = { path = "crates/mink-ast" }
 mink-parser = { path = "crates/mink-parser" }

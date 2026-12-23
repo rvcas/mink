@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 mink-span.workspace = true
 mink-diagnostics.workspace = true
+mink-status.workspace = true
 mink-ast.workspace = true
 mink-parser.workspace = true
 mink-sema.workspace = true

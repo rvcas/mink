@@ -135,6 +135,64 @@ macro_rules! snapshot_clif {
     }};
 }
 
+pub fn render_status_check(source: &str, verbosity: mink_status::Verbosity) -> String {
+    let mut reporter = mink_status::Reporter::new(Vec::new(), verbosity, false)
+        .with_fixed_elapsed(std::time::Duration::from_micros(14_200));
+    let out = mink_driver::check_source_with_status("main.mink", source, &mut reporter);
+    if !out.has_errors() {
+        reporter.finished(out.package_name(), std::time::Duration::from_micros(14_200));
+    }
+    String::from_utf8(reporter.into_inner()).expect("status output must be valid utf-8")
+}
+
+pub fn render_status_build(source: &str, verbosity: mink_status::Verbosity) -> String {
+    let mut reporter = mink_status::Reporter::new(Vec::new(), verbosity, false)
+        .with_fixed_elapsed(std::time::Duration::from_micros(14_200));
+    let mut out = mink_driver::check_source_with_status("main.mink", source, &mut reporter);
+    if !out.has_errors() && out.compile_to_object_with_status(&mut reporter).is_some() {
+        let pkg = out.package_name().to_owned();
+        reporter.linking(&pkg, "target/main");
+        reporter.finished(&pkg, std::time::Duration::from_micros(14_200));
+    }
+    String::from_utf8(reporter.into_inner()).expect("status output must be valid utf-8")
+}
+
+/// Snapshots status reporter output for a `check` run, embedding Mink source text.
+#[macro_export]
+macro_rules! snapshot_status_check {
+    ($name:expr, $verbosity:expr, $source:literal) => {{
+        let source = $crate::indoc::indoc!($source);
+        let rendered = $crate::format_snapshot(
+            "status",
+            source,
+            &$crate::render_status_check(source, $verbosity),
+        );
+        $crate::insta::with_settings!({
+            omit_expression => true,
+        }, {
+            $crate::insta::assert_snapshot!($name, rendered);
+        });
+    }};
+}
+
+/// Snapshots status reporter output for a full `build` run, embedding Mink source text.
+#[macro_export]
+macro_rules! snapshot_status_build {
+    ($name:expr, $verbosity:expr, $source:literal) => {{
+        let source = $crate::indoc::indoc!($source);
+        let rendered = $crate::format_snapshot(
+            "status",
+            source,
+            &$crate::render_status_build(source, $verbosity),
+        );
+        $crate::insta::with_settings!({
+            omit_expression => true,
+        }, {
+            $crate::insta::assert_snapshot!($name, rendered);
+        });
+    }};
+}
+
 /// Compiles dedented Mink source via the in-process Cranelift JIT runner.
 #[macro_export]
 macro_rules! jit {

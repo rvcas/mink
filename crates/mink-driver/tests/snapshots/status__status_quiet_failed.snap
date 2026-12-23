@@ -1,0 +1,12 @@
+---
+source: crates/mink-driver/tests/status.rs
+---
+=== source ===
+package main
+
+fn main() bool {
+    return 42
+}
+
+=== status ===
+  ✕   Failed │ main after 14.2ms (1 error)

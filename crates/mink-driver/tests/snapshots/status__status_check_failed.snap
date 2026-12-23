@@ -1,0 +1,16 @@
+---
+source: crates/mink-driver/tests/status.rs
+---
+=== source ===
+package main
+
+fn Bad(x int) bool {
+    y := 1
+    y := 2
+    return x
+}
+
+=== status ===
+  ◆  Parsing │ main.mink
+  ◆ Checking │ main
+  ✕   Failed │ main after 14.2ms (2 errors)
