@@ -1910,10 +1910,53 @@ fn find_loop_headers(func: &MirFunction) -> Vec<bool> {
 }
 
 fn std_intrinsic_may_safepoint(kind: StdIntrinsic) -> bool {
-    // `FmtPrint` and `FmtPrintln` enter `SyscallGuard` (`gc::leave_mutator()`) on uncaptured
-    // stdout writes, making them true STW GC safepoints; only `TimeNow` (pure clock read) and
-    // `OsExit` (diverging `-> !`) cannot allow STW GC to run and return to the caller.
-    !matches!(kind, StdIntrinsic::TimeNow | StdIntrinsic::OsExit)
+    !matches!(
+        kind,
+        StdIntrinsic::TimeNow
+            | StdIntrinsic::OsExit
+            | StdIntrinsic::StrconvParseFloat
+            | StdIntrinsic::MathSqrt
+            | StdIntrinsic::MathCbrt
+            | StdIntrinsic::MathPow
+            | StdIntrinsic::MathExp
+            | StdIntrinsic::MathLog
+            | StdIntrinsic::MathLog2
+            | StdIntrinsic::MathLog10
+            | StdIntrinsic::MathSin
+            | StdIntrinsic::MathCos
+            | StdIntrinsic::MathTan
+            | StdIntrinsic::MathAsin
+            | StdIntrinsic::MathAcos
+            | StdIntrinsic::MathAtan
+            | StdIntrinsic::MathAtan2
+            | StdIntrinsic::MathFloor
+            | StdIntrinsic::MathCeil
+            | StdIntrinsic::MathRound
+            | StdIntrinsic::MathTrunc
+            | StdIntrinsic::MathHypot
+            | StdIntrinsic::MathMod
+            | StdIntrinsic::MathFloat64bits
+            | StdIntrinsic::MathFloat64frombits
+            | StdIntrinsic::AtomicLoadI64
+            | StdIntrinsic::AtomicStoreI64
+            | StdIntrinsic::AtomicAddI64
+            | StdIntrinsic::AtomicSwapI64
+            | StdIntrinsic::AtomicCasI64
+            | StdIntrinsic::AtomicLoadU64
+            | StdIntrinsic::AtomicStoreU64
+            | StdIntrinsic::AtomicAddU64
+            | StdIntrinsic::AtomicSwapU64
+            | StdIntrinsic::AtomicCasU64
+            | StdIntrinsic::AtomicLoadI32
+            | StdIntrinsic::AtomicStoreI32
+            | StdIntrinsic::AtomicAddI32
+            | StdIntrinsic::AtomicSwapI32
+            | StdIntrinsic::AtomicCasI32
+            | StdIntrinsic::AtomicLoadBool
+            | StdIntrinsic::AtomicStoreBool
+            | StdIntrinsic::AtomicSwapBool
+            | StdIntrinsic::AtomicCasBool
+    )
 }
 
 fn stmt_may_safepoint(stmt: &MirStmt) -> bool {

@@ -1,0 +1,296 @@
+package bytes
+
+import "std/io"
+
+type Buffer struct {
+    data []byte
+    pos  int
+}
+
+fn NewBuffer(buf []byte) Buffer {
+    cp := Clone(buf)
+    return Buffer{data: cp, pos: 0}
+}
+
+fn NewBufferString(s string) Buffer {
+    return Buffer{data: []byte(s), pos: 0}
+}
+
+impl Buffer {
+    fn Len(self) int {
+        if self.pos >= len(self.data) {
+            return 0
+        }
+        return len(self.data) - self.pos
+    }
+
+    fn Bytes(self) []byte {
+        if self.pos >= len(self.data) {
+            return []byte{}
+        }
+        return self.data[self.pos:]
+    }
+
+    fn String(self) string {
+        return string(self.Bytes())
+    }
+
+    fn Reset(*self) {
+        self.data = []byte{}
+        self.pos = 0
+    }
+
+    fn WriteBytes(*self, p []byte) Result[int, string] {
+        for _, b := range p {
+            self.data = append(self.data, b)
+        }
+        return Ok(len(p))
+    }
+
+    fn WriteString(*self, s string) Result[int, string] {
+        return self.WriteBytes([]byte(s))
+    }
+
+    fn ReadBytes(*self, n int) []byte {
+        avail := self.Len()
+        if avail == 0 || n <= 0 {
+            return []byte{}
+        }
+        take := n
+        if take > avail {
+            take = avail
+        }
+        out := Clone(self.data[self.pos:self.pos + take])
+        self.pos += take
+        if self.pos == len(self.data) {
+            self.data = []byte{}
+            self.pos = 0
+        }
+        return out
+    }
+}
+
+impl io.Reader for Buffer {
+    fn Read(*self, n int) Result[string, string] {
+        chunk := self.ReadBytes(n)
+        return Ok(string(chunk))
+    }
+}
+
+impl io.Writer for Buffer {
+    fn Write(*self, data string) Result[int, string] {
+        return self.WriteString(data)
+    }
+}
+
+impl io.ReadWriter for Buffer {}
+
+impl io.ByteReader for Buffer {
+    fn ReadByte(*self) Result[Option[byte], string] {
+        if self.pos >= len(self.data) {
+            return Ok(None)
+        }
+        b := self.data[self.pos]
+        self.pos += 1
+        if self.pos == len(self.data) {
+            self.data = []byte{}
+            self.pos = 0
+        }
+        return Ok(Some(b))
+    }
+}
+
+impl io.ByteWriter for Buffer {
+    fn WriteByte(*self, b byte) Result[int, string] {
+        self.data = append(self.data, b)
+        return Ok(1)
+    }
+}
+
+fn Clone(b []byte) []byte {
+    out := []byte{}
+    for _, v := range b {
+        out = append(out, v)
+    }
+    return out
+}
+
+fn Equal(a []byte, b []byte) bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i := 0; i < len(a); i += 1 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn Compare(a []byte, b []byte) int {
+    n := len(a)
+    if len(b) < n {
+        n = len(b)
+    }
+    for i := 0; i < n; i += 1 {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if len(a) < len(b) {
+        return -1
+    }
+    if len(a) > len(b) {
+        return 1
+    }
+    return 0
+}
+
+fn HasPrefix(b []byte, prefix []byte) bool {
+    if len(prefix) > len(b) {
+        return false
+    }
+    return Equal(b[0:len(prefix)], prefix)
+}
+
+fn HasSuffix(b []byte, suffix []byte) bool {
+    if len(suffix) > len(b) {
+        return false
+    }
+    start := len(b) - len(suffix)
+    return Equal(b[start:], suffix)
+}
+
+fn IndexByte(b []byte, c byte) int {
+    for i := 0; i < len(b); i += 1 {
+        if b[i] == c {
+            return i
+        }
+    }
+    return -1
+}
+
+fn Index(b []byte, sub []byte) int {
+    n := len(b)
+    m := len(sub)
+    if m == 0 {
+        return 0
+    }
+    if m > n {
+        return -1
+    }
+    limit := n - m
+    for i := 0; i <= limit; i += 1 {
+        if Equal(b[i:i + m], sub) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn Contains(b []byte, sub []byte) bool {
+    return Index(b, sub) >= 0
+}
+
+fn Count(b []byte, sep []byte) int {
+    if len(sep) == 0 {
+        return len(b) + 1
+    }
+    n := len(b)
+    m := len(sep)
+    count := 0
+    i := 0
+    for i <= n - m {
+        if Equal(b[i:i + m], sep) {
+            count += 1
+            i += m
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+fn Split(b []byte, sep []byte) [][]byte {
+    out := [][]byte{}
+    n := len(b)
+    m := len(sep)
+    if m == 0 {
+        for i := 0; i < n; i += 1 {
+            out = append(out, Clone(b[i:i + 1]))
+        }
+        return out
+    }
+    start := 0
+    i := 0
+    for i <= n - m {
+        if Equal(b[i:i + m], sep) {
+            out = append(out, Clone(b[start:i]))
+            i += m
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out = append(out, Clone(b[start:n]))
+    return out
+}
+
+fn Join(parts [][]byte, sep []byte) []byte {
+    out := []byte{}
+    for idx, part := range parts {
+        if idx > 0 {
+            for _, sb := range sep {
+                out = append(out, sb)
+            }
+        }
+        for _, pb := range part {
+            out = append(out, pb)
+        }
+    }
+    return out
+}
+
+fn isSpaceByte(b byte) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn TrimSpace(b []byte) []byte {
+    start := 0
+    end := len(b)
+    for start < end && isSpaceByte(b[start]) {
+        start += 1
+    }
+    for end > start && isSpaceByte(b[end - 1]) {
+        end -= 1
+    }
+    return Clone(b[start:end])
+}
+
+fn Repeat(b []byte, count int) []byte {
+    out := []byte{}
+    for i := 0; i < count; i += 1 {
+        for _, v := range b {
+            out = append(out, v)
+        }
+    }
+    return out
+}
+
+fn ReplaceAll(b []byte, old []byte, replacement []byte) []byte {
+    if len(old) == 0 {
+        return Clone(b)
+    }
+    return Join(Split(b, old), replacement)
+}
+
+fn ToUpper(b []byte) []byte {
+    return []byte(__mink_str_to_upper(string(b)))
+}
+
+fn ToLower(b []byte) []byte {
+    return []byte(__mink_str_to_lower(string(b)))
+}

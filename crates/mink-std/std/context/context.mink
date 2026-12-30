@@ -1,0 +1,222 @@
+package context
+
+import "std/sync"
+import "std/time"
+
+const Canceled = "context canceled"
+const DeadlineExceeded = "context deadline exceeded"
+
+type Context interface {
+    fn Done(self) chan int
+    fn Err(self) Option[string]
+    fn Deadline(self) Option[int]
+    fn Value(self, key string) Option[string]
+}
+
+type emptyCtx struct {
+    done chan int
+}
+
+impl Context for emptyCtx {
+    fn Done(self) chan int {
+        return self.done
+    }
+
+    fn Err(self) Option[string] {
+        return None
+    }
+
+    fn Deadline(self) Option[int] {
+        return None
+    }
+
+    fn Value(self, key string) Option[string] {
+        _ = key
+        return None
+    }
+}
+
+fn Background() Context {
+    return emptyCtx{done: make(chan int, 1)}
+}
+
+fn TODO() Context {
+    return emptyCtx{done: make(chan int, 1)}
+}
+
+type cancelState struct {
+    mu       sync.Mutex
+    parent   Context
+    done     chan int
+    err      Option[string]
+    deadline Option[int]
+    closed   bool
+}
+
+impl cancelState {
+    fn cancel(*self, reason string) {
+        self.mu.Lock()
+        if !self.closed {
+            self.closed = true
+            self.err = Some(reason)
+            close(self.done)
+        }
+        self.mu.Unlock()
+    }
+}
+
+type cancelCtx struct {
+    st *cancelState
+}
+
+impl Context for cancelCtx {
+    fn Done(self) chan int {
+        return self.st.done
+    }
+
+    fn Err(self) Option[string] {
+        self.st.mu.Lock()
+        e := self.st.err
+        self.st.mu.Unlock()
+        return e
+    }
+
+    fn Deadline(self) Option[int] {
+        return self.st.deadline
+    }
+
+    fn Value(self, key string) Option[string] {
+        return self.st.parent.Value(key)
+    }
+}
+
+fn WithCancel(parent Context) (Context, fn()) {
+    raw := cancelState{
+        mu:       sync.NewMutex(),
+        parent:   parent,
+        done:     make(chan int, 1),
+        err:      None,
+        deadline: parent.Deadline(),
+        closed:   false,
+    }
+    st := &raw
+    match parent.Err() {
+        Some(pe) => {
+            st.cancel(pe)
+        }
+        None => {
+            parentDone := parent.Done()
+            childDone := st.done
+            go fn() {
+                select {
+                    <-parentDone => {
+                        match parent.Err() {
+                            Some(pe) => { st.cancel(pe) }
+                            None => { st.cancel(Canceled) }
+                        }
+                    }
+                    <-childDone => {}
+                }
+            }()
+        }
+    }
+    ctx := cancelCtx{st: st}
+    cancel := fn() {
+        st.cancel(Canceled)
+    }
+    return (ctx, cancel)
+}
+
+fn WithDeadline(parent Context, deadlineMs int) (Context, fn()) {
+    effective := deadlineMs
+    match parent.Deadline() {
+        Some(pd) => {
+            if pd < effective {
+                effective = pd
+            }
+        }
+        None => {}
+    }
+    raw := cancelState{
+        mu:       sync.NewMutex(),
+        parent:   parent,
+        done:     make(chan int, 1),
+        err:      None,
+        deadline: Some(effective),
+        closed:   false,
+    }
+    st := &raw
+    match parent.Err() {
+        Some(pe) => {
+            st.cancel(pe)
+        }
+        None => {
+            rem := effective - time.Now()
+            if rem <= 0 {
+                st.cancel(DeadlineExceeded)
+            } else {
+                parentDone := parent.Done()
+                childDone := st.done
+                timer := time.After(rem)
+                go fn() {
+                    select {
+                        <-parentDone => {
+                            match parent.Err() {
+                                Some(pe) => { st.cancel(pe) }
+                                None => { st.cancel(Canceled) }
+                            }
+                        }
+                        <-timer => {
+                            st.cancel(DeadlineExceeded)
+                        }
+                        <-childDone => {}
+                    }
+                }()
+            }
+        }
+    }
+    ctx := cancelCtx{st: st}
+    cancel := fn() {
+        st.cancel(Canceled)
+    }
+    return (ctx, cancel)
+}
+
+fn WithTimeout(parent Context, timeoutMs int) (Context, fn()) {
+    return WithDeadline(parent, time.Now() + timeoutMs)
+}
+
+type valueCtx struct {
+    parent Context
+    key    string
+    val    string
+}
+
+impl Context for valueCtx {
+    fn Done(self) chan int {
+        return self.parent.Done()
+    }
+
+    fn Err(self) Option[string] {
+        return self.parent.Err()
+    }
+
+    fn Deadline(self) Option[int] {
+        return self.parent.Deadline()
+    }
+
+    fn Value(self, key string) Option[string] {
+        if key == self.key {
+            return Some(self.val)
+        }
+        return self.parent.Value(key)
+    }
+}
+
+fn WithValue(parent Context, key string, val string) Context {
+    return valueCtx{
+        parent: parent,
+        key:    key,
+        val:    val,
+    }
+}

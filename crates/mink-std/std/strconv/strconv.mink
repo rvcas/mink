@@ -1,0 +1,278 @@
+package strconv
+
+fn digitVal(b byte) int {
+    if b >= 48 && b <= 57 {
+        return int(b) - 48
+    }
+    if b >= 97 && b <= 122 {
+        return int(b) - 97 + 10
+    }
+    if b >= 65 && b <= 90 {
+        return int(b) - 65 + 10
+    }
+    return 36
+}
+
+fn ParseUint(s string, base int, bitSize int) Result[u64, string] {
+    if len(s) == 0 {
+        return Err("strconv.ParseUint: empty string")
+    }
+    bs := bitSize
+    if bs == 0 {
+        bs = 64
+    }
+    if bs < 1 || bs > 64 {
+        return Err("strconv.ParseUint: invalid bit size")
+    }
+    b := base
+    pos := 0
+    if b == 0 {
+        if s[0] == 48 {
+            if len(s) >= 2 && (s[1] == 120 || s[1] == 88) {
+                b = 16
+                pos = 2
+            } else if len(s) >= 2 && (s[1] == 98 || s[1] == 66) {
+                b = 2
+                pos = 2
+            } else if len(s) >= 2 && (s[1] == 111 || s[1] == 79) {
+                b = 8
+                pos = 2
+            } else {
+                b = 10
+            }
+        } else {
+            b = 10
+        }
+    }
+    if b < 2 || b > 36 {
+        return Err("strconv.ParseUint: invalid base")
+    }
+    if pos >= len(s) {
+        return Err("strconv.ParseUint: invalid syntax")
+    }
+
+    var maxVal u64 = 18446744073709551615
+    if bs < 64 {
+        maxVal = (u64(1) << u64(bs)) - u64(1)
+    }
+    var ub u64 = u64(b)
+    cutoff := maxVal / ub
+    var acc u64 = 0
+    for i := pos; i < len(s); i += 1 {
+        d := digitVal(s[i])
+        if d >= b {
+            return Err("strconv.ParseUint: invalid syntax")
+        }
+        if acc > cutoff {
+            return Err("strconv.ParseUint: value out of range")
+        }
+        acc = acc * ub
+        var ud u64 = u64(d)
+        if acc > maxVal - ud {
+            return Err("strconv.ParseUint: value out of range")
+        }
+        acc = acc + ud
+    }
+    return Ok(acc)
+}
+
+fn ParseInt(s string, base int, bitSize int) Result[i64, string] {
+    if len(s) == 0 {
+        return Err("strconv.ParseInt: empty string")
+    }
+    bs := bitSize
+    if bs == 0 {
+        bs = 64
+    }
+    if bs < 1 || bs > 64 {
+        return Err("strconv.ParseInt: invalid bit size")
+    }
+    neg := false
+    start := 0
+    if s[0] == 45 {
+        neg = true
+        start = 1
+    } else if s[0] == 43 {
+        start = 1
+    }
+    if start >= len(s) {
+        return Err("strconv.ParseInt: invalid syntax")
+    }
+    u := ParseUint(s[start:], base, 64)?
+    var maxPos u64 = 9223372036854775807
+    var maxNeg u64 = 9223372036854775808
+    if bs < 64 {
+        maxNeg = u64(1) << u64(bs - 1)
+        maxPos = maxNeg - u64(1)
+    }
+    if neg {
+        if u > maxNeg {
+            return Err("strconv.ParseInt: value out of range")
+        }
+        if u == 9223372036854775808 {
+            return Ok(i64(-9223372036854775807) - i64(1))
+        }
+        return Ok(-i64(u))
+    }
+    if u > maxPos {
+        return Err("strconv.ParseInt: value out of range")
+    }
+    return Ok(i64(u))
+}
+
+fn Atoi(s string) Result[int, string] {
+    v := ParseInt(s, 10, 64)?
+    return Ok(int(v))
+}
+
+fn Itoa(i int) string {
+    return __mink_fmt_int(i)
+}
+
+fn FormatUint(v u64, base int) string {
+    if base < 2 || base > 36 {
+        panic("strconv.FormatUint: illegal base")
+    }
+    if base == 10 {
+        return __mink_fmt_uint(uint(v))
+    }
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+    if v == u64(0) {
+        return "0"
+    }
+    rev := []byte{}
+    var n u64 = v
+    var ub u64 = u64(base)
+    for n > u64(0) {
+        rem := int(n % ub)
+        rev = append(rev, digits[rem])
+        n = n / ub
+    }
+    out := []byte{}
+    for i := len(rev) - 1; i >= 0; i -= 1 {
+        out = append(out, rev[i])
+    }
+    return string(out)
+}
+
+fn FormatInt(v i64, base int) string {
+    if base < 2 || base > 36 {
+        panic("strconv.FormatInt: illegal base")
+    }
+    if base == 10 {
+        return __mink_fmt_int(int(v))
+    }
+    if v < i64(0) {
+        // Handle i64::MIN safely without signed overflow: `0u64.wrapping_sub(v as u64)` via split.
+        var mag u64 = u64(-(v + i64(1))) + u64(1)
+        return "-" + FormatUint(mag, base)
+    }
+    return FormatUint(u64(v), base)
+}
+
+fn ParseFloat(s string, bitSize int) Result[f64, string] {
+    if bitSize != 32 && bitSize != 64 {
+        return Err("strconv.ParseFloat: invalid bit size")
+    }
+    var out f64 = 0.0
+    if __mink_strconv_parse_float(s, &out) {
+        return Ok(out)
+    }
+    return Err("strconv.ParseFloat: invalid syntax")
+}
+
+fn FormatFloat(f f64) string {
+    return __mink_fmt_float(f)
+}
+
+fn ParseBool(s string) Result[bool, string] {
+    if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+        return Ok(true)
+    }
+    if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+        return Ok(false)
+    }
+    return Err("strconv.ParseBool: invalid syntax")
+}
+
+fn FormatBool(b bool) string {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn Quote(s string) string {
+    out := []byte{34}
+    for i := 0; i < len(s); i += 1 {
+        b := s[i]
+        if b == 34 {
+            out = append(out, 92)
+            out = append(out, 34)
+        } else if b == 92 {
+            out = append(out, 92)
+            out = append(out, 92)
+        } else if b == 10 {
+            out = append(out, 92)
+            out = append(out, 110)
+        } else if b == 13 {
+            out = append(out, 92)
+            out = append(out, 114)
+        } else if b == 9 {
+            out = append(out, 92)
+            out = append(out, 116)
+        } else {
+            out = append(out, b)
+        }
+    }
+    out = append(out, 34)
+    return string(out)
+}
+
+fn Unquote(s string) Result[string, string] {
+    n := len(s)
+    if n < 2 {
+        return Err("strconv.Unquote: invalid syntax")
+    }
+    quote := s[0]
+    if quote != s[n - 1] {
+        return Err("strconv.Unquote: invalid syntax")
+    }
+    if quote == 96 {
+        return Ok(s[1:n - 1])
+    }
+    if quote != 34 {
+        return Err("strconv.Unquote: invalid syntax")
+    }
+    out := []byte{}
+    i := 1
+    for i < n - 1 {
+        b := s[i]
+        if b == 92 {
+            if i + 1 >= n - 1 {
+                return Err("strconv.Unquote: invalid escape")
+            }
+            esc := s[i + 1]
+            if esc == 34 {
+                out = append(out, 34)
+            } else if esc == 92 {
+                out = append(out, 92)
+            } else if esc == 110 {
+                out = append(out, 10)
+            } else if esc == 114 {
+                out = append(out, 13)
+            } else if esc == 116 {
+                out = append(out, 9)
+            } else if esc == 48 {
+                out = append(out, 0)
+            } else {
+                return Err("strconv.Unquote: unknown escape sequence")
+            }
+            i += 2
+        } else {
+            out = append(out, b)
+            i += 1
+        }
+    }
+    return Ok(string(out))
+}

@@ -1,0 +1,188 @@
+package math
+
+const Pi = 3.14159265358979323846264338327950288
+const E = 2.71828182845904523536028747135266250
+const Phi = 1.61803398874989484820458683436563812
+const Sqrt2 = 1.41421356237309504880168872420969808
+const SqrtE = 1.64872127070012814684865078781416357
+const SqrtPi = 1.77245385090551602729816748334114518
+const SqrtPhi = 1.27201964951406896425242246173749149
+const Ln2 = 0.69314718055994530941723212145817657
+const Log2E = 1.44269504088896340735992468100189214
+const Ln10 = 2.30258509299404568401799145468436421
+const Log10E = 0.43429448190325182765112891891660508
+const MaxFloat64 = 1.7976931348623157e308
+const SmallestNonzeroFloat64 = 5e-324
+const MaxInt64 i64 = 9223372036854775807
+const MinInt64 i64 = -9223372036854775807 - 1
+const MaxInt32 i32 = 2147483647
+const MinInt32 i32 = -2147483648
+
+const uvnan u64 = 9221120237041090561
+const uvinf u64 = 9218868437227405312
+const uvneginf u64 = 18442240474082181120
+const signMask u64 = 9223372036854775808
+
+fn Float64bits(f f64) u64 {
+    return __mink_math_float64bits(f)
+}
+
+fn Float64frombits(b u64) f64 {
+    return __mink_math_float64frombits(b)
+}
+
+fn NaN() f64 {
+    return Float64frombits(uvnan)
+}
+
+fn Inf(sign int) f64 {
+    if sign >= 0 {
+        return Float64frombits(uvinf)
+    }
+    return Float64frombits(uvneginf)
+}
+
+fn IsNaN(f f64) bool {
+    return f != f
+}
+
+fn IsInf(f f64, sign int) bool {
+    b := Float64bits(f)
+    if sign > 0 {
+        return b == uvinf
+    }
+    if sign < 0 {
+        return b == uvneginf
+    }
+    return b == uvinf || b == uvneginf
+}
+
+fn Signbit(x f64) bool {
+    return (Float64bits(x) & signMask) != u64(0)
+}
+
+fn Copysign(f f64, sign f64) f64 {
+    fb := Float64bits(f) & ^signMask
+    sb := Float64bits(sign) & signMask
+    return Float64frombits(fb | sb)
+}
+
+fn Abs(x f64) f64 {
+    return Float64frombits(Float64bits(x) & ^signMask)
+}
+
+fn Min(x f64, y f64) f64 {
+    if IsNaN(x) || IsNaN(y) {
+        return NaN()
+    }
+    if x == 0.0 && y == 0.0 {
+        if Signbit(x) {
+            return x
+        }
+        return y
+    }
+    if x < y {
+        return x
+    }
+    return y
+}
+
+fn Max(x f64, y f64) f64 {
+    if IsNaN(x) || IsNaN(y) {
+        return NaN()
+    }
+    if x == 0.0 && y == 0.0 {
+        if Signbit(x) {
+            return y
+        }
+        return x
+    }
+    if x > y {
+        return x
+    }
+    return y
+}
+
+fn Dim(x f64, y f64) f64 {
+    return Max(x - y, 0.0)
+}
+
+fn Floor(x f64) f64 {
+    return __mink_math_floor(x)
+}
+
+fn Ceil(x f64) f64 {
+    return __mink_math_ceil(x)
+}
+
+fn Round(x f64) f64 {
+    return __mink_math_round(x)
+}
+
+fn Trunc(x f64) f64 {
+    return __mink_math_trunc(x)
+}
+
+fn Sqrt(x f64) f64 {
+    return __mink_math_sqrt(x)
+}
+
+fn Cbrt(x f64) f64 {
+    return __mink_math_cbrt(x)
+}
+
+fn Pow(x f64, y f64) f64 {
+    return __mink_math_pow(x, y)
+}
+
+fn Exp(x f64) f64 {
+    return __mink_math_exp(x)
+}
+
+fn Log(x f64) f64 {
+    return __mink_math_log(x)
+}
+
+fn Log2(x f64) f64 {
+    return __mink_math_log2(x)
+}
+
+fn Log10(x f64) f64 {
+    return __mink_math_log10(x)
+}
+
+fn Sin(x f64) f64 {
+    return __mink_math_sin(x)
+}
+
+fn Cos(x f64) f64 {
+    return __mink_math_cos(x)
+}
+
+fn Tan(x f64) f64 {
+    return __mink_math_tan(x)
+}
+
+fn Asin(x f64) f64 {
+    return __mink_math_asin(x)
+}
+
+fn Acos(x f64) f64 {
+    return __mink_math_acos(x)
+}
+
+fn Atan(x f64) f64 {
+    return __mink_math_atan(x)
+}
+
+fn Atan2(y f64, x f64) f64 {
+    return __mink_math_atan2(y, x)
+}
+
+fn Hypot(x f64, y f64) f64 {
+    return __mink_math_hypot(x, y)
+}
+
+fn Mod(x f64, y f64) f64 {
+    return __mink_math_mod(x, y)
+}

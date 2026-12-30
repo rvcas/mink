@@ -514,11 +514,62 @@ pub enum StdIntrinsic {
     OsArgs,
     OsExit,
     OsGetenv,
+    OsGetwd,
+    OsMkdir,
+    OsMkdirAll,
+    OsReadDir,
     OsReadFile,
     OsWriteFile,
     OsRemove,
+    OsRemoveAll,
+    OsStat,
+    OsTempDir,
+    OsSetenv,
+    OsUnsetenv,
     StrToUpper,
     StrToLower,
+    StrconvParseFloat,
+    MathSqrt,
+    MathCbrt,
+    MathPow,
+    MathExp,
+    MathLog,
+    MathLog2,
+    MathLog10,
+    MathSin,
+    MathCos,
+    MathTan,
+    MathAsin,
+    MathAcos,
+    MathAtan,
+    MathAtan2,
+    MathFloor,
+    MathCeil,
+    MathRound,
+    MathTrunc,
+    MathHypot,
+    MathMod,
+    MathFloat64bits,
+    MathFloat64frombits,
+    AtomicLoadI64,
+    AtomicStoreI64,
+    AtomicAddI64,
+    AtomicSwapI64,
+    AtomicCasI64,
+    AtomicLoadU64,
+    AtomicStoreU64,
+    AtomicAddU64,
+    AtomicSwapU64,
+    AtomicCasU64,
+    AtomicLoadI32,
+    AtomicStoreI32,
+    AtomicAddI32,
+    AtomicSwapI32,
+    AtomicCasI32,
+    AtomicLoadBool,
+    AtomicStoreBool,
+    AtomicSwapBool,
+    AtomicCasBool,
 }
 
 impl StdIntrinsic {
@@ -535,11 +586,62 @@ impl StdIntrinsic {
             "__mink_os_args" => Some(Self::OsArgs),
             "__mink_os_exit" => Some(Self::OsExit),
             "__mink_os_getenv" => Some(Self::OsGetenv),
+            "__mink_os_getwd" => Some(Self::OsGetwd),
+            "__mink_os_mkdir" => Some(Self::OsMkdir),
+            "__mink_os_mkdir_all" => Some(Self::OsMkdirAll),
+            "__mink_os_read_dir" => Some(Self::OsReadDir),
             "__mink_os_read_file" => Some(Self::OsReadFile),
             "__mink_os_write_file" => Some(Self::OsWriteFile),
             "__mink_os_remove" => Some(Self::OsRemove),
+            "__mink_os_remove_all" => Some(Self::OsRemoveAll),
+            "__mink_os_stat" => Some(Self::OsStat),
+            "__mink_os_temp_dir" => Some(Self::OsTempDir),
+            "__mink_os_setenv" => Some(Self::OsSetenv),
+            "__mink_os_unsetenv" => Some(Self::OsUnsetenv),
             "__mink_str_to_upper" => Some(Self::StrToUpper),
             "__mink_str_to_lower" => Some(Self::StrToLower),
+            "__mink_strconv_parse_float" => Some(Self::StrconvParseFloat),
+            "__mink_math_sqrt" => Some(Self::MathSqrt),
+            "__mink_math_cbrt" => Some(Self::MathCbrt),
+            "__mink_math_pow" => Some(Self::MathPow),
+            "__mink_math_exp" => Some(Self::MathExp),
+            "__mink_math_log" => Some(Self::MathLog),
+            "__mink_math_log2" => Some(Self::MathLog2),
+            "__mink_math_log10" => Some(Self::MathLog10),
+            "__mink_math_sin" => Some(Self::MathSin),
+            "__mink_math_cos" => Some(Self::MathCos),
+            "__mink_math_tan" => Some(Self::MathTan),
+            "__mink_math_asin" => Some(Self::MathAsin),
+            "__mink_math_acos" => Some(Self::MathAcos),
+            "__mink_math_atan" => Some(Self::MathAtan),
+            "__mink_math_atan2" => Some(Self::MathAtan2),
+            "__mink_math_floor" => Some(Self::MathFloor),
+            "__mink_math_ceil" => Some(Self::MathCeil),
+            "__mink_math_round" => Some(Self::MathRound),
+            "__mink_math_trunc" => Some(Self::MathTrunc),
+            "__mink_math_hypot" => Some(Self::MathHypot),
+            "__mink_math_mod" => Some(Self::MathMod),
+            "__mink_math_float64bits" => Some(Self::MathFloat64bits),
+            "__mink_math_float64frombits" => Some(Self::MathFloat64frombits),
+            "__mink_atomic_load_i64" => Some(Self::AtomicLoadI64),
+            "__mink_atomic_store_i64" => Some(Self::AtomicStoreI64),
+            "__mink_atomic_add_i64" => Some(Self::AtomicAddI64),
+            "__mink_atomic_swap_i64" => Some(Self::AtomicSwapI64),
+            "__mink_atomic_cas_i64" => Some(Self::AtomicCasI64),
+            "__mink_atomic_load_u64" => Some(Self::AtomicLoadU64),
+            "__mink_atomic_store_u64" => Some(Self::AtomicStoreU64),
+            "__mink_atomic_add_u64" => Some(Self::AtomicAddU64),
+            "__mink_atomic_swap_u64" => Some(Self::AtomicSwapU64),
+            "__mink_atomic_cas_u64" => Some(Self::AtomicCasU64),
+            "__mink_atomic_load_i32" => Some(Self::AtomicLoadI32),
+            "__mink_atomic_store_i32" => Some(Self::AtomicStoreI32),
+            "__mink_atomic_add_i32" => Some(Self::AtomicAddI32),
+            "__mink_atomic_swap_i32" => Some(Self::AtomicSwapI32),
+            "__mink_atomic_cas_i32" => Some(Self::AtomicCasI32),
+            "__mink_atomic_load_bool" => Some(Self::AtomicLoadBool),
+            "__mink_atomic_store_bool" => Some(Self::AtomicStoreBool),
+            "__mink_atomic_swap_bool" => Some(Self::AtomicSwapBool),
+            "__mink_atomic_cas_bool" => Some(Self::AtomicCasBool),
             _ => None,
         }
     }
@@ -557,11 +659,62 @@ impl StdIntrinsic {
             Self::OsArgs => "__mink_os_args",
             Self::OsExit => "__mink_os_exit",
             Self::OsGetenv => "__mink_os_getenv",
+            Self::OsGetwd => "__mink_os_getwd",
+            Self::OsMkdir => "__mink_os_mkdir",
+            Self::OsMkdirAll => "__mink_os_mkdir_all",
+            Self::OsReadDir => "__mink_os_read_dir",
             Self::OsReadFile => "__mink_os_read_file",
             Self::OsWriteFile => "__mink_os_write_file",
             Self::OsRemove => "__mink_os_remove",
+            Self::OsRemoveAll => "__mink_os_remove_all",
+            Self::OsStat => "__mink_os_stat",
+            Self::OsTempDir => "__mink_os_temp_dir",
+            Self::OsSetenv => "__mink_os_setenv",
+            Self::OsUnsetenv => "__mink_os_unsetenv",
             Self::StrToUpper => "__mink_str_to_upper",
             Self::StrToLower => "__mink_str_to_lower",
+            Self::StrconvParseFloat => "__mink_strconv_parse_float",
+            Self::MathSqrt => "__mink_math_sqrt",
+            Self::MathCbrt => "__mink_math_cbrt",
+            Self::MathPow => "__mink_math_pow",
+            Self::MathExp => "__mink_math_exp",
+            Self::MathLog => "__mink_math_log",
+            Self::MathLog2 => "__mink_math_log2",
+            Self::MathLog10 => "__mink_math_log10",
+            Self::MathSin => "__mink_math_sin",
+            Self::MathCos => "__mink_math_cos",
+            Self::MathTan => "__mink_math_tan",
+            Self::MathAsin => "__mink_math_asin",
+            Self::MathAcos => "__mink_math_acos",
+            Self::MathAtan => "__mink_math_atan",
+            Self::MathAtan2 => "__mink_math_atan2",
+            Self::MathFloor => "__mink_math_floor",
+            Self::MathCeil => "__mink_math_ceil",
+            Self::MathRound => "__mink_math_round",
+            Self::MathTrunc => "__mink_math_trunc",
+            Self::MathHypot => "__mink_math_hypot",
+            Self::MathMod => "__mink_math_mod",
+            Self::MathFloat64bits => "__mink_math_float64bits",
+            Self::MathFloat64frombits => "__mink_math_float64frombits",
+            Self::AtomicLoadI64 => "__mink_atomic_load_i64",
+            Self::AtomicStoreI64 => "__mink_atomic_store_i64",
+            Self::AtomicAddI64 => "__mink_atomic_add_i64",
+            Self::AtomicSwapI64 => "__mink_atomic_swap_i64",
+            Self::AtomicCasI64 => "__mink_atomic_cas_i64",
+            Self::AtomicLoadU64 => "__mink_atomic_load_u64",
+            Self::AtomicStoreU64 => "__mink_atomic_store_u64",
+            Self::AtomicAddU64 => "__mink_atomic_add_u64",
+            Self::AtomicSwapU64 => "__mink_atomic_swap_u64",
+            Self::AtomicCasU64 => "__mink_atomic_cas_u64",
+            Self::AtomicLoadI32 => "__mink_atomic_load_i32",
+            Self::AtomicStoreI32 => "__mink_atomic_store_i32",
+            Self::AtomicAddI32 => "__mink_atomic_add_i32",
+            Self::AtomicSwapI32 => "__mink_atomic_swap_i32",
+            Self::AtomicCasI32 => "__mink_atomic_cas_i32",
+            Self::AtomicLoadBool => "__mink_atomic_load_bool",
+            Self::AtomicStoreBool => "__mink_atomic_store_bool",
+            Self::AtomicSwapBool => "__mink_atomic_swap_bool",
+            Self::AtomicCasBool => "__mink_atomic_cas_bool",
         }
     }
 
@@ -578,44 +731,202 @@ impl StdIntrinsic {
             Self::OsArgs => "mink_rt_os_args",
             Self::OsExit => "mink_rt_os_exit",
             Self::OsGetenv => "mink_rt_os_getenv",
+            Self::OsGetwd => "mink_rt_os_getwd",
+            Self::OsMkdir => "mink_rt_os_mkdir",
+            Self::OsMkdirAll => "mink_rt_os_mkdir_all",
+            Self::OsReadDir => "mink_rt_os_read_dir",
             Self::OsReadFile => "mink_rt_os_read_file",
             Self::OsWriteFile => "mink_rt_os_write_file",
             Self::OsRemove => "mink_rt_os_remove",
+            Self::OsRemoveAll => "mink_rt_os_remove_all",
+            Self::OsStat => "mink_rt_os_stat",
+            Self::OsTempDir => "mink_rt_os_temp_dir",
+            Self::OsSetenv => "mink_rt_os_setenv",
+            Self::OsUnsetenv => "mink_rt_os_unsetenv",
             Self::StrToUpper => "mink_rt_str_to_upper",
             Self::StrToLower => "mink_rt_str_to_lower",
+            Self::StrconvParseFloat => "mink_rt_strconv_parse_float",
+            Self::MathSqrt => "mink_rt_math_sqrt",
+            Self::MathCbrt => "mink_rt_math_cbrt",
+            Self::MathPow => "mink_rt_math_pow",
+            Self::MathExp => "mink_rt_math_exp",
+            Self::MathLog => "mink_rt_math_log",
+            Self::MathLog2 => "mink_rt_math_log2",
+            Self::MathLog10 => "mink_rt_math_log10",
+            Self::MathSin => "mink_rt_math_sin",
+            Self::MathCos => "mink_rt_math_cos",
+            Self::MathTan => "mink_rt_math_tan",
+            Self::MathAsin => "mink_rt_math_asin",
+            Self::MathAcos => "mink_rt_math_acos",
+            Self::MathAtan => "mink_rt_math_atan",
+            Self::MathAtan2 => "mink_rt_math_atan2",
+            Self::MathFloor => "mink_rt_math_floor",
+            Self::MathCeil => "mink_rt_math_ceil",
+            Self::MathRound => "mink_rt_math_round",
+            Self::MathTrunc => "mink_rt_math_trunc",
+            Self::MathHypot => "mink_rt_math_hypot",
+            Self::MathMod => "mink_rt_math_mod",
+            Self::MathFloat64bits => "mink_rt_math_float64bits",
+            Self::MathFloat64frombits => "mink_rt_math_float64frombits",
+            Self::AtomicLoadI64 => "mink_rt_atomic_load_i64",
+            Self::AtomicStoreI64 => "mink_rt_atomic_store_i64",
+            Self::AtomicAddI64 => "mink_rt_atomic_add_i64",
+            Self::AtomicSwapI64 => "mink_rt_atomic_swap_i64",
+            Self::AtomicCasI64 => "mink_rt_atomic_cas_i64",
+            Self::AtomicLoadU64 => "mink_rt_atomic_load_u64",
+            Self::AtomicStoreU64 => "mink_rt_atomic_store_u64",
+            Self::AtomicAddU64 => "mink_rt_atomic_add_u64",
+            Self::AtomicSwapU64 => "mink_rt_atomic_swap_u64",
+            Self::AtomicCasU64 => "mink_rt_atomic_cas_u64",
+            Self::AtomicLoadI32 => "mink_rt_atomic_load_i32",
+            Self::AtomicStoreI32 => "mink_rt_atomic_store_i32",
+            Self::AtomicAddI32 => "mink_rt_atomic_add_i32",
+            Self::AtomicSwapI32 => "mink_rt_atomic_swap_i32",
+            Self::AtomicCasI32 => "mink_rt_atomic_cas_i32",
+            Self::AtomicLoadBool => "mink_rt_atomic_load_bool",
+            Self::AtomicStoreBool => "mink_rt_atomic_store_bool",
+            Self::AtomicSwapBool => "mink_rt_atomic_swap_bool",
+            Self::AtomicCasBool => "mink_rt_atomic_cas_bool",
         }
     }
 
     pub fn param_tys(self, types: &mut TypeArena) -> Vec<TyId> {
         match self {
-            Self::FmtPrint | Self::FmtPrintln | Self::StrToUpper | Self::StrToLower => {
-                vec![TyId::STRING]
-            }
+            Self::FmtPrint
+            | Self::FmtPrintln
+            | Self::StrToUpper
+            | Self::StrToLower
+            | Self::OsUnsetenv => vec![TyId::STRING],
             Self::FmtInt | Self::TimeAfter | Self::OsExit => vec![TyId::INT],
             Self::FmtUint => vec![TyId::UINT],
-            Self::FmtFloat => vec![TyId::F64],
-            Self::FmtSprintf => vec![TyId::STRING, types.slice_ty(TyId::STRING)],
-            Self::TimeNow | Self::OsArgs => Vec::new(),
-            Self::OsGetenv | Self::OsReadFile | Self::OsRemove => {
-                vec![TyId::STRING, types.ptr(TyId::STRING)]
+            Self::FmtFloat
+            | Self::MathSqrt
+            | Self::MathCbrt
+            | Self::MathExp
+            | Self::MathLog
+            | Self::MathLog2
+            | Self::MathLog10
+            | Self::MathSin
+            | Self::MathCos
+            | Self::MathTan
+            | Self::MathAsin
+            | Self::MathAcos
+            | Self::MathAtan
+            | Self::MathFloor
+            | Self::MathCeil
+            | Self::MathRound
+            | Self::MathTrunc
+            | Self::MathFloat64bits => vec![TyId::F64],
+            Self::MathPow | Self::MathAtan2 | Self::MathHypot | Self::MathMod => {
+                vec![TyId::F64, TyId::F64]
             }
+            Self::MathFloat64frombits => vec![TyId::U64],
+            Self::FmtSprintf => vec![TyId::STRING, types.slice_ty(TyId::STRING)],
+            Self::TimeNow | Self::OsArgs | Self::OsTempDir => Vec::new(),
+            Self::OsGetwd => vec![types.ptr(TyId::STRING)],
+            Self::OsGetenv
+            | Self::OsMkdir
+            | Self::OsMkdirAll
+            | Self::OsReadDir
+            | Self::OsReadFile
+            | Self::OsRemove
+            | Self::OsRemoveAll => vec![TyId::STRING, types.ptr(TyId::STRING)],
+            Self::OsSetenv => vec![TyId::STRING, TyId::STRING],
             Self::OsWriteFile => vec![TyId::STRING, TyId::STRING, types.ptr(TyId::STRING)],
+            Self::OsStat => vec![
+                TyId::STRING,
+                types.ptr(TyId::INT),
+                types.ptr(TyId::BOOL),
+                types.ptr(TyId::INT),
+                types.ptr(TyId::STRING),
+            ],
+            Self::StrconvParseFloat => vec![TyId::STRING, types.ptr(TyId::F64)],
+            Self::AtomicLoadI64 => vec![types.ptr(TyId::I64)],
+            Self::AtomicStoreI64 | Self::AtomicAddI64 | Self::AtomicSwapI64 => {
+                vec![types.ptr(TyId::I64), TyId::I64]
+            }
+            Self::AtomicCasI64 => vec![types.ptr(TyId::I64), TyId::I64, TyId::I64],
+            Self::AtomicLoadU64 => vec![types.ptr(TyId::U64)],
+            Self::AtomicStoreU64 | Self::AtomicAddU64 | Self::AtomicSwapU64 => {
+                vec![types.ptr(TyId::U64), TyId::U64]
+            }
+            Self::AtomicCasU64 => vec![types.ptr(TyId::U64), TyId::U64, TyId::U64],
+            Self::AtomicLoadI32 => vec![types.ptr(TyId::I32)],
+            Self::AtomicStoreI32 | Self::AtomicAddI32 | Self::AtomicSwapI32 => {
+                vec![types.ptr(TyId::I32), TyId::I32]
+            }
+            Self::AtomicCasI32 => vec![types.ptr(TyId::I32), TyId::I32, TyId::I32],
+            Self::AtomicLoadBool => vec![types.ptr(TyId::BOOL)],
+            Self::AtomicStoreBool | Self::AtomicSwapBool => {
+                vec![types.ptr(TyId::BOOL), TyId::BOOL]
+            }
+            Self::AtomicCasBool => vec![types.ptr(TyId::BOOL), TyId::BOOL, TyId::BOOL],
         }
     }
 
     pub fn return_ty(self, types: &mut TypeArena) -> TyId {
         match self {
-            Self::FmtPrint | Self::FmtPrintln | Self::OsExit => TyId::UNIT,
+            Self::FmtPrint
+            | Self::FmtPrintln
+            | Self::OsExit
+            | Self::AtomicStoreI64
+            | Self::AtomicStoreU64
+            | Self::AtomicStoreI32
+            | Self::AtomicStoreBool => TyId::UNIT,
             Self::FmtInt
             | Self::FmtUint
             | Self::FmtFloat
             | Self::FmtSprintf
             | Self::StrToUpper
-            | Self::StrToLower => TyId::STRING,
+            | Self::StrToLower
+            | Self::OsTempDir => TyId::STRING,
             Self::TimeNow | Self::OsWriteFile => TyId::INT,
             Self::TimeAfter => types.chan_ty(TyId::INT),
-            Self::OsArgs => types.slice_ty(TyId::STRING),
-            Self::OsGetenv | Self::OsReadFile | Self::OsRemove => TyId::BOOL,
+            Self::OsArgs | Self::OsReadDir => types.slice_ty(TyId::STRING),
+            Self::OsGetenv
+            | Self::OsGetwd
+            | Self::OsMkdir
+            | Self::OsMkdirAll
+            | Self::OsReadFile
+            | Self::OsRemove
+            | Self::OsRemoveAll
+            | Self::OsStat
+            | Self::OsSetenv
+            | Self::OsUnsetenv
+            | Self::StrconvParseFloat
+            | Self::AtomicCasI64
+            | Self::AtomicCasU64
+            | Self::AtomicCasI32
+            | Self::AtomicLoadBool
+            | Self::AtomicSwapBool
+            | Self::AtomicCasBool => TyId::BOOL,
+            Self::MathSqrt
+            | Self::MathCbrt
+            | Self::MathPow
+            | Self::MathExp
+            | Self::MathLog
+            | Self::MathLog2
+            | Self::MathLog10
+            | Self::MathSin
+            | Self::MathCos
+            | Self::MathTan
+            | Self::MathAsin
+            | Self::MathAcos
+            | Self::MathAtan
+            | Self::MathAtan2
+            | Self::MathFloor
+            | Self::MathCeil
+            | Self::MathRound
+            | Self::MathTrunc
+            | Self::MathHypot
+            | Self::MathMod
+            | Self::MathFloat64frombits => TyId::F64,
+            Self::MathFloat64bits
+            | Self::AtomicLoadU64
+            | Self::AtomicAddU64
+            | Self::AtomicSwapU64 => TyId::U64,
+            Self::AtomicLoadI64 | Self::AtomicAddI64 | Self::AtomicSwapI64 => TyId::I64,
+            Self::AtomicLoadI32 | Self::AtomicAddI32 | Self::AtomicSwapI32 => TyId::I32,
         }
     }
 }

@@ -4,18 +4,47 @@
 //! interaction is required) and resolved automatically when user code imports `"std/<pkg>"`.
 
 /// Looks up the embedded Mink source files `(virtual_filename, source_text)` for a built-in
-/// standard library import path (e.g. `"std/fmt"`, `"std/time"`, `"std/sync"`, `"std/os"`,
-/// `"std/io"`, `"std/strings"`).
+/// standard library import path (e.g. `"std/fmt"`, `"std/bytes"`, `"std/math"`, `"std/sort"`, etc.).
 pub fn lookup_std_package(import_path: &str) -> Option<&'static [(&'static str, &'static str)]> {
     match import_path {
         "std/fmt" => Some(&[("std/fmt/fmt.mink", include_str!("../std/fmt/fmt.mink"))]),
         "std/time" => Some(&[("std/time/time.mink", include_str!("../std/time/time.mink"))]),
         "std/sync" => Some(&[("std/sync/sync.mink", include_str!("../std/sync/sync.mink"))]),
+        "std/sync/atomic" => Some(&[(
+            "std/sync/atomic/atomic.mink",
+            include_str!("../std/sync/atomic/atomic.mink"),
+        )]),
         "std/os" => Some(&[("std/os/os.mink", include_str!("../std/os/os.mink"))]),
         "std/io" => Some(&[("std/io/io.mink", include_str!("../std/io/io.mink"))]),
         "std/strings" => Some(&[(
             "std/strings/strings.mink",
             include_str!("../std/strings/strings.mink"),
+        )]),
+        "std/bytes" => Some(&[(
+            "std/bytes/bytes.mink",
+            include_str!("../std/bytes/bytes.mink"),
+        )]),
+        "std/bufio" => Some(&[(
+            "std/bufio/bufio.mink",
+            include_str!("../std/bufio/bufio.mink"),
+        )]),
+        "std/strconv" => Some(&[(
+            "std/strconv/strconv.mink",
+            include_str!("../std/strconv/strconv.mink"),
+        )]),
+        "std/math" => Some(&[("std/math/math.mink", include_str!("../std/math/math.mink"))]),
+        "std/sort" => Some(&[("std/sort/sort.mink", include_str!("../std/sort/sort.mink"))]),
+        "std/path/filepath" => Some(&[(
+            "std/path/filepath/filepath.mink",
+            include_str!("../std/path/filepath/filepath.mink"),
+        )]),
+        "std/context" => Some(&[(
+            "std/context/context.mink",
+            include_str!("../std/context/context.mink"),
+        )]),
+        "std/testing" => Some(&[(
+            "std/testing/testing.mink",
+            include_str!("../std/testing/testing.mink"),
         )]),
         _ => None,
     }
@@ -27,9 +56,18 @@ pub const fn std_package_paths() -> &'static [&'static str] {
         "std/fmt",
         "std/time",
         "std/sync",
+        "std/sync/atomic",
         "std/os",
         "std/io",
         "std/strings",
+        "std/bytes",
+        "std/bufio",
+        "std/strconv",
+        "std/math",
+        "std/sort",
+        "std/path/filepath",
+        "std/context",
+        "std/testing",
     ]
 }
 

@@ -1,0 +1,211 @@
+package sort
+
+type Ord interface {
+    fn Cmp(self, other Self) int
+}
+
+impl Ord for int {
+    fn Cmp(self, other int) int {
+        if self < other {
+            return -1
+        }
+        if self > other {
+            return 1
+        }
+        return 0
+    }
+}
+
+impl Ord for f64 {
+    fn Cmp(self, other f64) int {
+        // NaN sorts before non-NaN for total ordering.
+        if self != self {
+            if other != other {
+                return 0
+            }
+            return -1
+        }
+        if other != other {
+            return 1
+        }
+        if self < other {
+            return -1
+        }
+        if self > other {
+            return 1
+        }
+        return 0
+    }
+}
+
+fn cmpStrings(a string, b string) int {
+    n := len(a)
+    if len(b) < n {
+        n = len(b)
+    }
+    for i := 0; i < n; i += 1 {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if len(a) < len(b) {
+        return -1
+    }
+    if len(a) > len(b) {
+        return 1
+    }
+    return 0
+}
+
+impl Ord for string {
+    fn Cmp(self, other string) int {
+        return cmpStrings(self, other)
+    }
+}
+
+// Stable O(n log n) merge sort on index ranges using an auxiliary index array.
+fn mergeSortIndices(idx []int, tmp []int, lo int, hi int, less fn(int, int) bool) {
+    if hi - lo <= 1 {
+        return
+    }
+    mid := lo + (hi - lo) / 2
+    mergeSortIndices(idx, tmp, lo, mid, less)
+    mergeSortIndices(idx, tmp, mid, hi, less)
+
+    i := lo
+    j := mid
+    k := lo
+    for i < mid && j < hi {
+        if less(idx[j], idx[i]) {
+            tmp[k] = idx[j]
+            j += 1
+        } else {
+            tmp[k] = idx[i]
+            i += 1
+        }
+        k += 1
+    }
+    for i < mid {
+        tmp[k] = idx[i]
+        i += 1
+        k += 1
+    }
+    for j < hi {
+        tmp[k] = idx[j]
+        j += 1
+        k += 1
+    }
+    for p := lo; p < hi; p += 1 {
+        idx[p] = tmp[p]
+    }
+}
+
+fn SliceStable[T](s []T, less fn(int, int) bool) {
+    n := len(s)
+    if n <= 1 {
+        return
+    }
+    idx := []int{}
+    tmp := []int{}
+    orig := []T{}
+    for i := 0; i < n; i += 1 {
+        idx = append(idx, i)
+        tmp = append(tmp, i)
+        orig = append(orig, s[i])
+    }
+    mergeSortIndices(idx, tmp, 0, n, less)
+    for i := 0; i < n; i += 1 {
+        s[i] = orig[idx[i]]
+    }
+}
+
+fn Slice[T](s []T, less fn(int, int) bool) {
+    SliceStable[T](s, less)
+}
+
+fn SliceIsSorted[T](s []T, less fn(int, int) bool) bool {
+    for i := 1; i < len(s); i += 1 {
+        if less(i, i - 1) {
+            return false
+        }
+    }
+    return true
+}
+
+fn Sort[T Ord](s []T) {
+    n := len(s)
+    if n <= 1 {
+        return
+    }
+    SliceStable[T](s, fn(i int, j int) bool {
+        return s[i].Cmp(s[j]) < 0
+    })
+}
+
+fn IsSorted[T Ord](s []T) bool {
+    for i := 1; i < len(s); i += 1 {
+        if s[i].Cmp(s[i - 1]) < 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn Ints(s []int) {
+    Sort[int](s)
+}
+
+fn IntsAreSorted(s []int) bool {
+    return IsSorted[int](s)
+}
+
+fn Float64s(s []f64) {
+    Sort[f64](s)
+}
+
+fn Float64sAreSorted(s []f64) bool {
+    return IsSorted[f64](s)
+}
+
+fn Strings(s []string) {
+    Sort[string](s)
+}
+
+fn StringsAreSorted(s []string) bool {
+    return IsSorted[string](s)
+}
+
+fn Search(n int, f fn(int) bool) int {
+    lo := 0
+    hi := n
+    for lo < hi {
+        mid := lo + (hi - lo) / 2
+        if !f(mid) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn SearchInts(s []int, x int) int {
+    return Search(len(s), fn(i int) bool {
+        return s[i] >= x
+    })
+}
+
+fn SearchFloat64s(s []f64, x f64) int {
+    return Search(len(s), fn(i int) bool {
+        return s[i] >= x
+    })
+}
+
+fn SearchStrings(s []string, x string) int {
+    return Search(len(s), fn(i int) bool {
+        return cmpStrings(s[i], x) >= 0
+    })
+}

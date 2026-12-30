@@ -565,6 +565,356 @@ pub unsafe extern "C" fn mink_rt_str_to_lower(s: *const MinkString, out: *mut Mi
     unsafe { write_mink_string(out, ms) };
 }
 
+#[inline(never)]
+fn std_env_current_dir() -> Result<String, String> {
+    env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}
+
+#[inline(never)]
+fn std_fs_create_dir(path: &str) -> Result<(), String> {
+    fs::create_dir(path).map_err(|e| e.to_string())
+}
+
+#[inline(never)]
+fn std_fs_create_dir_all(path: &str) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
+#[inline(never)]
+fn std_fs_remove_dir_all(path: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+#[inline(never)]
+fn std_fs_read_dir_names(path: &str) -> Result<Vec<String>, String> {
+    let rd = fs::read_dir(path).map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[inline(never)]
+fn std_fs_stat_meta(path: &str) -> Result<(i64, bool, i64), String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    let size = meta.len() as i64;
+    let is_dir = meta.is_dir();
+    let mod_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((size, is_dir, mod_ms))
+}
+
+/// Returns current working directory (`std/os.Getwd`).
+///
+/// # Safety
+/// `out_str` must be a valid writable [`MinkString`] pointer.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_getwd(out_str: *mut MinkString) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_env_current_dir()
+    };
+    match res {
+        Ok(dir) => {
+            let s = alloc_mink_string(&dir);
+            unsafe { write_mink_string(out_str, s) };
+            1
+        }
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_str, s) };
+            0
+        }
+    }
+}
+
+/// Creates a single directory (`std/os.Mkdir`).
+///
+/// # Safety
+/// `path` and `out_err` must be valid [`MinkString`] pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_mkdir(path: *const MinkString, out_err: *mut MinkString) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_create_dir(&path_owned)
+    };
+    match res {
+        Ok(()) => 1,
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_err, s) };
+            0
+        }
+    }
+}
+
+/// Creates a directory and all missing parents (`std/os.MkdirAll`).
+///
+/// # Safety
+/// `path` and `out_err` must be valid [`MinkString`] pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_mkdir_all(
+    path: *const MinkString,
+    out_err: *mut MinkString,
+) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_create_dir_all(&path_owned)
+    };
+    match res {
+        Ok(()) => 1,
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_err, s) };
+            0
+        }
+    }
+}
+
+/// Removes a file or directory tree (`std/os.RemoveAll`).
+///
+/// # Safety
+/// `path` and `out_err` must be valid [`MinkString`] pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_remove_all(
+    path: *const MinkString,
+    out_err: *mut MinkString,
+) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_remove_dir_all(&path_owned)
+    };
+    match res {
+        Ok(()) => 1,
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_err, s) };
+            0
+        }
+    }
+}
+
+/// Reads sorted entry names from directory `path` (`std/os.ReadDir`).
+/// On failure, writes a non-empty error string into `*out_err` and writes an empty slice to `*out`.
+///
+/// # Safety
+/// `path`, `out_err`, and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_read_dir(
+    path: *const MinkString,
+    out_err: *mut MinkString,
+    out: *mut MinkSlice,
+) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_read_dir_names(&path_owned)
+    };
+    let names = match res {
+        Ok(names) => names,
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_err, s) };
+            if !out.is_null() {
+                unsafe {
+                    mink_rt_write_barrier(out as *mut *mut u8, ptr::null_mut());
+                    *out = MinkSlice {
+                        ptr: ptr::null_mut(),
+                        len: 0,
+                        cap: 0,
+                    };
+                }
+            }
+            return;
+        }
+    };
+
+    let n = names.len();
+    if n == 0 {
+        if !out.is_null() {
+            unsafe {
+                mink_rt_write_barrier(out as *mut *mut u8, ptr::null_mut());
+                *out = MinkSlice {
+                    ptr: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                };
+            }
+        }
+        return;
+    }
+    let elem_size = std::mem::size_of::<MinkString>();
+    let buf = alloc_array_bytes(
+        n * elem_size,
+        8,
+        elem_size,
+        crate::heap::PtrBitmap::Inline(1),
+    );
+    let slot_ptr = buf as *mut MinkString;
+    for (i, name) in names.iter().enumerate() {
+        let s = alloc_mink_string(name);
+        unsafe { write_mink_string(slot_ptr.add(i), s) };
+    }
+    if !out.is_null() {
+        unsafe {
+            mink_rt_write_barrier(out as *mut *mut u8, buf);
+            *out = MinkSlice {
+                ptr: buf,
+                len: n as i64,
+                cap: n as i64,
+            };
+        }
+    }
+}
+
+/// Queries file metadata for `path` (`std/os.Stat`, `Exists`, `IsDir`).
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_stat(
+    path: *const MinkString,
+    out_size: *mut i64,
+    out_is_dir: *mut u8,
+    out_mod_ms: *mut i64,
+    out_err: *mut MinkString,
+) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_stat_meta(&path_owned)
+    };
+    match res {
+        Ok((size, is_dir, mod_ms)) => {
+            if !out_size.is_null() {
+                unsafe { *out_size = size };
+            }
+            if !out_is_dir.is_null() {
+                unsafe { *out_is_dir = u8::from(is_dir) };
+            }
+            if !out_mod_ms.is_null() {
+                unsafe { *out_mod_ms = mod_ms };
+            }
+            1
+        }
+        Err(err) => {
+            let s = alloc_mink_string(&err);
+            unsafe { write_mink_string(out_err, s) };
+            0
+        }
+    }
+}
+
+/// Returns the OS temporary directory path (`std/os.TempDir`).
+///
+/// # Safety
+/// `out` must be a valid writable [`MinkString`] pointer.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_temp_dir(out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let dir = env::temp_dir().to_string_lossy().into_owned();
+    let s = alloc_mink_string(&dir);
+    unsafe { write_mink_string(out, s) };
+}
+
+/// Sets environment variable `key=val` (`std/os.Setenv`).
+///
+/// # Safety
+/// `key` and `val` must be valid [`MinkString`] pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_setenv(key: *const MinkString, val: *const MinkString) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let Ok(k) = std::str::from_utf8(unsafe { (*key).as_bytes() }) else {
+        return 0;
+    };
+    let Ok(v) = std::str::from_utf8(unsafe { (*val).as_bytes() }) else {
+        return 0;
+    };
+    if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+        return 0;
+    }
+    // SAFETY: Mink `os.Setenv` exposes process environment mutation explicitly to the caller.
+    unsafe { env::set_var(k, v) };
+    1
+}
+
+/// Removes environment variable `key` (`std/os.Unsetenv`).
+///
+/// # Safety
+/// `key` must be a valid [`MinkString`] pointer.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_os_unsetenv(key: *const MinkString) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    let Ok(k) = std::str::from_utf8(unsafe { (*key).as_bytes() }) else {
+        return 0;
+    };
+    if k.is_empty() || k.contains('=') || k.contains('\0') {
+        return 0;
+    }
+    // SAFETY: Mink `os.Unsetenv` exposes process environment mutation explicitly to the caller.
+    unsafe { env::remove_var(k) };
+    1
+}
+
+/// Parses an IEEE-754 `f64` from UTF-8 string `s` (`std/strconv.ParseFloat`).
+///
+/// # Safety
+/// `s` and `out_val` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mink_rt_strconv_parse_float(
+    s: *const MinkString,
+    out_val: *mut f64,
+) -> u8 {
+    let Ok(text) = std::str::from_utf8(unsafe { (*s).as_bytes() }) else {
+        return 0;
+    };
+    let trimmed = text.trim();
+    if trimmed != text || text.is_empty() {
+        return 0;
+    }
+    match text.parse::<f64>() {
+        Ok(v) => {
+            if !out_val.is_null() {
+                unsafe { *out_val = v };
+            }
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;

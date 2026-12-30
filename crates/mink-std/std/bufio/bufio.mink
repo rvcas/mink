@@ -1,0 +1,383 @@
+package bufio
+
+import "std/io"
+
+const defaultBufSize = 4096
+
+type Reader struct {
+    rd      io.Reader
+    buf     string
+    pos     int
+    bufSize int
+    eof     bool
+}
+
+fn NewReader(r io.Reader) Reader {
+    return NewReaderSize(r, defaultBufSize)
+}
+
+fn NewReaderSize(r io.Reader, size int) Reader {
+    sz := size
+    if sz < 16 {
+        sz = 16
+    }
+    return Reader{
+        rd:      r,
+        buf:     "",
+        pos:     0,
+        bufSize: sz,
+        eof:     false,
+    }
+}
+
+impl Reader {
+    fn Buffered(self) int {
+        if self.pos >= len(self.buf) {
+            return 0
+        }
+        return len(self.buf) - self.pos
+    }
+
+    fn compact(*self) {
+        if self.pos > 0 {
+            if self.pos >= len(self.buf) {
+                self.buf = ""
+            } else {
+                self.buf = self.buf[self.pos:]
+            }
+            self.pos = 0
+        }
+    }
+
+    fn fill(*self) Result[int, string] {
+        self.compact()
+        if self.eof {
+            return Ok(0)
+        }
+        chunk := self.rd.Read(self.bufSize)?
+        if len(chunk) == 0 {
+            self.eof = true
+            return Ok(0)
+        }
+        self.buf += chunk
+        return Ok(len(chunk))
+    }
+
+    fn Peek(*self, n int) Result[string, string] {
+        if n <= 0 {
+            return Ok("")
+        }
+        for self.Buffered() < n && !self.eof {
+            got := self.fill()?
+            if got == 0 {
+                break
+            }
+        }
+        avail := self.Buffered()
+        take := n
+        if take > avail {
+            take = avail
+        }
+        return Ok(self.buf[self.pos:self.pos + take])
+    }
+
+    fn ReadString(*self, delim byte) Result[Option[string], string] {
+        out := ""
+        for {
+            for i := self.pos; i < len(self.buf); i += 1 {
+                if self.buf[i] == delim {
+                    part := self.buf[self.pos:i + 1]
+                    self.pos = i + 1
+                    return Ok(Some(out + part))
+                }
+            }
+            if self.pos < len(self.buf) {
+                out += self.buf[self.pos:]
+                self.buf = ""
+                self.pos = 0
+            }
+            got := self.fill()?
+            if got == 0 {
+                if len(out) == 0 {
+                    return Ok(None)
+                }
+                return Ok(Some(out))
+            }
+        }
+    }
+
+    fn ReadLine(*self) Result[Option[string], string] {
+        opt := self.ReadString(10)?
+        match opt {
+            None => { return Ok(None) }
+            Some(line) => {
+                end := len(line)
+                if end > 0 && line[end - 1] == 10 {
+                    end -= 1
+                }
+                if end > 0 && line[end - 1] == 13 {
+                    end -= 1
+                }
+                return Ok(Some(line[0:end]))
+            }
+        }
+    }
+}
+
+impl io.Reader for Reader {
+    fn Read(*self, n int) Result[string, string] {
+        if n <= 0 {
+            return Ok("")
+        }
+        if self.Buffered() == 0 {
+            got := self.fill()?
+            if got == 0 {
+                return Ok("")
+            }
+        }
+        avail := self.Buffered()
+        take := n
+        if take > avail {
+            take = avail
+        }
+        out := self.buf[self.pos:self.pos + take]
+        self.pos += take
+        return Ok(out)
+    }
+}
+
+impl io.ByteReader for Reader {
+    fn ReadByte(*self) Result[Option[byte], string] {
+        if self.Buffered() == 0 {
+            got := self.fill()?
+            if got == 0 {
+                return Ok(None)
+            }
+        }
+        b := self.buf[self.pos]
+        self.pos += 1
+        return Ok(Some(b))
+    }
+}
+
+type Writer struct {
+    wr      io.Writer
+    buf     string
+    bufSize int
+}
+
+fn NewWriter(w io.Writer) Writer {
+    return NewWriterSize(w, defaultBufSize)
+}
+
+fn NewWriterSize(w io.Writer, size int) Writer {
+    sz := size
+    if sz < 16 {
+        sz = 16
+    }
+    return Writer{
+        wr:      w,
+        buf:     "",
+        bufSize: sz,
+    }
+}
+
+impl Writer {
+    fn Buffered(self) int {
+        return len(self.buf)
+    }
+
+    fn Available(self) int {
+        rem := self.bufSize - len(self.buf)
+        if rem < 0 {
+            return 0
+        }
+        return rem
+    }
+
+    fn Flush(*self) Result[int, string] {
+        if len(self.buf) == 0 {
+            return Ok(0)
+        }
+        n := self.wr.Write(self.buf)?
+        self.buf = ""
+        return Ok(n)
+    }
+
+    fn WriteString(*self, s string) Result[int, string] {
+        return self.Write(s)
+    }
+}
+
+impl io.Writer for Writer {
+    fn Write(*self, data string) Result[int, string] {
+        if len(data) == 0 {
+            return Ok(0)
+        }
+        if len(self.buf) + len(data) >= self.bufSize {
+            _ = self.Flush()?
+            if len(data) >= self.bufSize {
+                return self.wr.Write(data)
+            }
+        }
+        self.buf += data
+        return Ok(len(data))
+    }
+}
+
+impl io.ByteWriter for Writer {
+    fn WriteByte(*self, b byte) Result[int, string] {
+        bs := []byte{b}
+        return self.Write(string(bs))
+    }
+}
+
+type Scanner struct {
+    rd    Reader
+    token string
+    err   Option[string]
+    done  bool
+    mode  int
+}
+
+// Scanner split modes: 0 = lines, 1 = words, 2 = bytes
+fn NewScanner(r io.Reader) Scanner {
+    return Scanner{
+        rd:    NewReader(r),
+        token: "",
+        err:   None,
+        done:  false,
+        mode:  0,
+    }
+}
+
+fn isSpace(b byte) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+impl Scanner {
+    fn SplitLines(*self) {
+        self.mode = 0
+    }
+
+    fn SplitWords(*self) {
+        self.mode = 1
+    }
+
+    fn SplitBytes(*self) {
+        self.mode = 2
+    }
+
+    fn Text(self) string {
+        return self.token
+    }
+
+    fn Bytes(self) []byte {
+        return []byte(self.token)
+    }
+
+    fn Err(self) Option[string] {
+        return self.err
+    }
+
+    fn Scan(*self) bool {
+        if self.done {
+            return false
+        }
+        if self.mode == 0 {
+            res := self.rd.ReadLine()
+            match res {
+                Err(e) => {
+                    self.err = Some(e)
+                    self.done = true
+                    return false
+                }
+                Ok(opt) => {
+                    match opt {
+                        None => {
+                            self.done = true
+                            return false
+                        }
+                        Some(line) => {
+                            self.token = line
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if self.mode == 2 {
+            res := self.rd.ReadByte()
+            match res {
+                Err(e) => {
+                    self.err = Some(e)
+                    self.done = true
+                    return false
+                }
+                Ok(opt) => {
+                    match opt {
+                        None => {
+                            self.done = true
+                            return false
+                        }
+                        Some(b) => {
+                            bs := []byte{b}
+                            self.token = string(bs)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        // mode == 1: words
+        // Skip leading whitespace
+        for {
+            res := self.rd.ReadByte()
+            match res {
+                Err(e) => {
+                    self.err = Some(e)
+                    self.done = true
+                    return false
+                }
+                Ok(opt) => {
+                    match opt {
+                        None => {
+                            self.done = true
+                            return false
+                        }
+                        Some(b) => {
+                            if !isSpace(b) {
+                                word := []byte{b}
+                                for {
+                                    nextRes := self.rd.ReadByte()
+                                    match nextRes {
+                                        Err(e2) => {
+                                            self.err = Some(e2)
+                                            self.done = true
+                                            return false
+                                        }
+                                        Ok(nextOpt) => {
+                                            match nextOpt {
+                                                None => {
+                                                    self.token = string(word)
+                                                    return true
+                                                }
+                                                Some(nb) => {
+                                                    if isSpace(nb) {
+                                                        self.token = string(word)
+                                                        return true
+                                                    }
+                                                    word = append(word, nb)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

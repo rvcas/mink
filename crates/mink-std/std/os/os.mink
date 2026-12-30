@@ -1,5 +1,12 @@
 package os
 
+type FileInfo struct {
+    Name      string
+    Size      int
+    IsDir     bool
+    ModTimeMs int
+}
+
 fn Args() []string {
     return __mink_os_args()
 }
@@ -14,6 +21,104 @@ fn Getenv(key string) Option[string] {
         return Some(out)
     }
     return None
+}
+
+fn Setenv(key string, val string) Result[int, string] {
+    if __mink_os_setenv(key, val) {
+        return Ok(0)
+    }
+    return Err("os.Setenv: invalid key or value")
+}
+
+fn Unsetenv(key string) Result[int, string] {
+    if __mink_os_unsetenv(key) {
+        return Ok(0)
+    }
+    return Err("os.Unsetenv: invalid key")
+}
+
+fn Getwd() Result[string, string] {
+    out := ""
+    if __mink_os_getwd(&out) {
+        return Ok(out)
+    }
+    return Err(out)
+}
+
+fn TempDir() string {
+    return __mink_os_temp_dir()
+}
+
+fn Mkdir(path string) Result[int, string] {
+    err := ""
+    if __mink_os_mkdir(path, &err) {
+        return Ok(0)
+    }
+    return Err(err)
+}
+
+fn MkdirAll(path string) Result[int, string] {
+    err := ""
+    if __mink_os_mkdir_all(path, &err) {
+        return Ok(0)
+    }
+    return Err(err)
+}
+
+fn ReadDir(path string) Result[[]string, string] {
+    err := ""
+    entries := __mink_os_read_dir(path, &err)
+    if len(err) > 0 {
+        return Err(err)
+    }
+    return Ok(entries)
+}
+
+fn baseNameOf(path string) string {
+    end := len(path)
+    for end > 1 && path[end - 1] == 47 {
+        end -= 1
+    }
+    p := path[0:end]
+    for i := len(p) - 1; i >= 0; i -= 1 {
+        if p[i] == 47 {
+            if i + 1 < len(p) {
+                return p[i + 1:]
+            }
+            return "/"
+        }
+    }
+    return p
+}
+
+fn Stat(path string) Result[FileInfo, string] {
+    size := 0
+    isDir := false
+    modMs := 0
+    err := ""
+    if __mink_os_stat(path, &size, &isDir, &modMs, &err) {
+        return Ok(FileInfo{
+            Name:      baseNameOf(path),
+            Size:      size,
+            IsDir:     isDir,
+            ModTimeMs: modMs,
+        })
+    }
+    return Err(err)
+}
+
+fn Exists(path string) bool {
+    match Stat(path) {
+        Ok(_) => { return true }
+        Err(_) => { return false }
+    }
+}
+
+fn IsDir(path string) bool {
+    match Stat(path) {
+        Ok(info) => { return info.IsDir }
+        Err(_) => { return false }
+    }
 }
 
 fn ReadFile(path string) Result[string, string] {
@@ -36,6 +141,14 @@ fn WriteFile(path string, content string) Result[int, string] {
 fn Remove(path string) Result[int, string] {
     err := ""
     if __mink_os_remove(path, &err) {
+        return Ok(0)
+    }
+    return Err(err)
+}
+
+fn RemoveAll(path string) Result[int, string] {
+    err := ""
+    if __mink_os_remove_all(path, &err) {
         return Ok(0)
     }
     return Err(err)

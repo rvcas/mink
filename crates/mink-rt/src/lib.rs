@@ -9,11 +9,13 @@
 //! - Typed unbuffered/buffered channels and deadlock-free fair `select` (`chan`)
 //! - Runtime helpers for strings, slices, and GC-managed maps
 
+pub mod atomic;
 pub mod chan;
 pub mod debug;
 pub mod gc;
 pub mod heap;
 pub mod map;
+pub mod math;
 pub mod net;
 pub mod netpoller;
 pub mod panic;
@@ -30,6 +32,15 @@ use std::process;
 use std::slice as std_slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use atomic::{
+    mink_rt_atomic_add_i32, mink_rt_atomic_add_i64, mink_rt_atomic_add_u64,
+    mink_rt_atomic_cas_bool, mink_rt_atomic_cas_i32, mink_rt_atomic_cas_i64,
+    mink_rt_atomic_cas_u64, mink_rt_atomic_load_bool, mink_rt_atomic_load_i32,
+    mink_rt_atomic_load_i64, mink_rt_atomic_load_u64, mink_rt_atomic_store_bool,
+    mink_rt_atomic_store_i32, mink_rt_atomic_store_i64, mink_rt_atomic_store_u64,
+    mink_rt_atomic_swap_bool, mink_rt_atomic_swap_i32, mink_rt_atomic_swap_i64,
+    mink_rt_atomic_swap_u64,
+};
 pub use chan::{
     MinkSelectCase, SELECT_RECV, SELECT_SEND, mink_rt_chan_cap, mink_rt_chan_close,
     mink_rt_chan_len, mink_rt_chan_new, mink_rt_chan_new_desc, mink_rt_chan_recv,
@@ -55,6 +66,13 @@ pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
     mink_rt_map_new, mink_rt_map_new_desc, mink_rt_map_set,
 };
+pub use math::{
+    mink_rt_math_acos, mink_rt_math_asin, mink_rt_math_atan, mink_rt_math_atan2, mink_rt_math_cbrt,
+    mink_rt_math_ceil, mink_rt_math_cos, mink_rt_math_exp, mink_rt_math_float64bits,
+    mink_rt_math_float64frombits, mink_rt_math_floor, mink_rt_math_hypot, mink_rt_math_log,
+    mink_rt_math_log2, mink_rt_math_log10, mink_rt_math_mod, mink_rt_math_pow, mink_rt_math_round,
+    mink_rt_math_sin, mink_rt_math_sqrt, mink_rt_math_tan, mink_rt_math_trunc,
+};
 pub use netpoller::{NetpollStats, netpoll_stats};
 pub use panic::{
     MinkPanicFrame, PanicFrame, capture_panic_trace_during, capture_panic_traces_during,
@@ -70,9 +88,12 @@ pub use stack::{GStack, StackPoolStats, stack_pool_stats};
 pub use std_rt::{
     capture_stdout_during, clear_program_args, mink_rt_flush_stdio, mink_rt_fmt_float,
     mink_rt_fmt_int, mink_rt_fmt_print, mink_rt_fmt_println, mink_rt_fmt_sprintf, mink_rt_fmt_uint,
-    mink_rt_init_args, mink_rt_os_args, mink_rt_os_exit, mink_rt_os_getenv, mink_rt_os_read_file,
-    mink_rt_os_remove, mink_rt_os_write_file, mink_rt_str_to_lower, mink_rt_str_to_upper,
-    mink_rt_time_after, mink_rt_time_now, set_program_args,
+    mink_rt_init_args, mink_rt_os_args, mink_rt_os_exit, mink_rt_os_getenv, mink_rt_os_getwd,
+    mink_rt_os_mkdir, mink_rt_os_mkdir_all, mink_rt_os_read_dir, mink_rt_os_read_file,
+    mink_rt_os_remove, mink_rt_os_remove_all, mink_rt_os_setenv, mink_rt_os_stat,
+    mink_rt_os_temp_dir, mink_rt_os_unsetenv, mink_rt_os_write_file, mink_rt_str_to_lower,
+    mink_rt_str_to_upper, mink_rt_strconv_parse_float, mink_rt_time_after, mink_rt_time_now,
+    set_program_args,
 };
 pub use string::{
     MinkString, mink_rt_bytes_to_str, mink_rt_runes_to_str, mink_rt_str_concat,
@@ -216,8 +237,125 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_os_args", mink_rt_os_args as *const u8),
         ("mink_rt_os_exit", mink_rt_os_exit as *const u8),
         ("mink_rt_os_getenv", mink_rt_os_getenv as *const u8),
+        ("mink_rt_os_getwd", mink_rt_os_getwd as *const u8),
+        ("mink_rt_os_mkdir", mink_rt_os_mkdir as *const u8),
+        ("mink_rt_os_mkdir_all", mink_rt_os_mkdir_all as *const u8),
+        ("mink_rt_os_read_dir", mink_rt_os_read_dir as *const u8),
         ("mink_rt_os_read_file", mink_rt_os_read_file as *const u8),
         ("mink_rt_os_write_file", mink_rt_os_write_file as *const u8),
         ("mink_rt_os_remove", mink_rt_os_remove as *const u8),
+        ("mink_rt_os_remove_all", mink_rt_os_remove_all as *const u8),
+        ("mink_rt_os_stat", mink_rt_os_stat as *const u8),
+        ("mink_rt_os_temp_dir", mink_rt_os_temp_dir as *const u8),
+        ("mink_rt_os_setenv", mink_rt_os_setenv as *const u8),
+        ("mink_rt_os_unsetenv", mink_rt_os_unsetenv as *const u8),
+        (
+            "mink_rt_strconv_parse_float",
+            mink_rt_strconv_parse_float as *const u8,
+        ),
+        ("mink_rt_math_sqrt", mink_rt_math_sqrt as *const u8),
+        ("mink_rt_math_cbrt", mink_rt_math_cbrt as *const u8),
+        ("mink_rt_math_pow", mink_rt_math_pow as *const u8),
+        ("mink_rt_math_exp", mink_rt_math_exp as *const u8),
+        ("mink_rt_math_log", mink_rt_math_log as *const u8),
+        ("mink_rt_math_log2", mink_rt_math_log2 as *const u8),
+        ("mink_rt_math_log10", mink_rt_math_log10 as *const u8),
+        ("mink_rt_math_sin", mink_rt_math_sin as *const u8),
+        ("mink_rt_math_cos", mink_rt_math_cos as *const u8),
+        ("mink_rt_math_tan", mink_rt_math_tan as *const u8),
+        ("mink_rt_math_asin", mink_rt_math_asin as *const u8),
+        ("mink_rt_math_acos", mink_rt_math_acos as *const u8),
+        ("mink_rt_math_atan", mink_rt_math_atan as *const u8),
+        ("mink_rt_math_atan2", mink_rt_math_atan2 as *const u8),
+        ("mink_rt_math_floor", mink_rt_math_floor as *const u8),
+        ("mink_rt_math_ceil", mink_rt_math_ceil as *const u8),
+        ("mink_rt_math_round", mink_rt_math_round as *const u8),
+        ("mink_rt_math_trunc", mink_rt_math_trunc as *const u8),
+        ("mink_rt_math_hypot", mink_rt_math_hypot as *const u8),
+        ("mink_rt_math_mod", mink_rt_math_mod as *const u8),
+        (
+            "mink_rt_math_float64bits",
+            mink_rt_math_float64bits as *const u8,
+        ),
+        (
+            "mink_rt_math_float64frombits",
+            mink_rt_math_float64frombits as *const u8,
+        ),
+        (
+            "mink_rt_atomic_load_i64",
+            mink_rt_atomic_load_i64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_store_i64",
+            mink_rt_atomic_store_i64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_add_i64",
+            mink_rt_atomic_add_i64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_swap_i64",
+            mink_rt_atomic_swap_i64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_cas_i64",
+            mink_rt_atomic_cas_i64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_load_u64",
+            mink_rt_atomic_load_u64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_store_u64",
+            mink_rt_atomic_store_u64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_add_u64",
+            mink_rt_atomic_add_u64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_swap_u64",
+            mink_rt_atomic_swap_u64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_cas_u64",
+            mink_rt_atomic_cas_u64 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_load_i32",
+            mink_rt_atomic_load_i32 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_store_i32",
+            mink_rt_atomic_store_i32 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_add_i32",
+            mink_rt_atomic_add_i32 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_swap_i32",
+            mink_rt_atomic_swap_i32 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_cas_i32",
+            mink_rt_atomic_cas_i32 as *const u8,
+        ),
+        (
+            "mink_rt_atomic_load_bool",
+            mink_rt_atomic_load_bool as *const u8,
+        ),
+        (
+            "mink_rt_atomic_store_bool",
+            mink_rt_atomic_store_bool as *const u8,
+        ),
+        (
+            "mink_rt_atomic_swap_bool",
+            mink_rt_atomic_swap_bool as *const u8,
+        ),
+        (
+            "mink_rt_atomic_cas_bool",
+            mink_rt_atomic_cas_bool as *const u8,
+        ),
     ]
 }

@@ -346,7 +346,9 @@ fn exec_runtime_scheduler_dynamic_m_scaling_and_parking() {
 
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut after = mink_rt::sched_stats();
-    while after.parked_workers == 0 && Instant::now() < deadline {
+    while (after.parked_workers == 0 || after.total_completed < before.total_completed + n as u64)
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(5));
         after = mink_rt::sched_stats();
     }

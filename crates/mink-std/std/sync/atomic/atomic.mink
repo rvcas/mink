@@ -1,0 +1,117 @@
+package atomic
+
+type Int64 struct {
+    v i64
+}
+
+fn NewInt64(val i64) Int64 {
+    return Int64{v: val}
+}
+
+impl Int64 {
+    fn Load(*self) i64 {
+        return __mink_atomic_load_i64(&self.v)
+    }
+
+    fn Store(*self, val i64) {
+        __mink_atomic_store_i64(&self.v, val)
+    }
+
+    fn Add(*self, delta i64) i64 {
+        return __mink_atomic_add_i64(&self.v, delta)
+    }
+
+    fn Swap(*self, newVal i64) i64 {
+        return __mink_atomic_swap_i64(&self.v, newVal)
+    }
+
+    fn CompareAndSwap(*self, oldVal i64, newVal i64) bool {
+        return __mink_atomic_cas_i64(&self.v, oldVal, newVal)
+    }
+}
+
+type Uint64 struct {
+    v u64
+}
+
+fn NewUint64(val u64) Uint64 {
+    return Uint64{v: val}
+}
+
+impl Uint64 {
+    fn Load(*self) u64 {
+        return __mink_atomic_load_u64(&self.v)
+    }
+
+    fn Store(*self, val u64) {
+        __mink_atomic_store_u64(&self.v, val)
+    }
+
+    fn Add(*self, delta u64) u64 {
+        return __mink_atomic_add_u64(&self.v, delta)
+    }
+
+    fn Swap(*self, newVal u64) u64 {
+        return __mink_atomic_swap_u64(&self.v, newVal)
+    }
+
+    fn CompareAndSwap(*self, oldVal u64, newVal u64) bool {
+        return __mink_atomic_cas_u64(&self.v, oldVal, newVal)
+    }
+}
+
+type Int32 struct {
+    v i32
+}
+
+fn NewInt32(val i32) Int32 {
+    return Int32{v: val}
+}
+
+impl Int32 {
+    fn Load(*self) i32 {
+        return __mink_atomic_load_i32(&self.v)
+    }
+
+    fn Store(*self, val i32) {
+        __mink_atomic_store_i32(&self.v, val)
+    }
+
+    fn Add(*self, delta i32) i32 {
+        return __mink_atomic_add_i32(&self.v, delta)
+    }
+
+    fn Swap(*self, newVal i32) i32 {
+        return __mink_atomic_swap_i32(&self.v, newVal)
+    }
+
+    fn CompareAndSwap(*self, oldVal i32, newVal i32) bool {
+        return __mink_atomic_cas_i32(&self.v, oldVal, newVal)
+    }
+}
+
+type Bool struct {
+    v bool
+}
+
+fn NewBool(val bool) Bool {
+    return Bool{v: val}
+}
+
+impl Bool {
+    fn Load(*self) bool {
+        return __mink_atomic_load_bool(&self.v)
+    }
+
+    fn Store(*self, val bool) {
+        __mink_atomic_store_bool(&self.v, val)
+    }
+
+    fn Swap(*self, newVal bool) bool {
+        return __mink_atomic_swap_bool(&self.v, newVal)
+    }
+
+    fn CompareAndSwap(*self, oldVal bool, newVal bool) bool {
+        return __mink_atomic_cas_bool(&self.v, oldVal, newVal)
+    }
+}

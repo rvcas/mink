@@ -1,0 +1,146 @@
+package testing
+
+import "std/fmt"
+
+const failNowSentinel = "__mink_testing_fail_now__"
+const skipNowSentinel = "__mink_testing_skip_now__"
+
+type T struct {
+    name     string
+    failed   bool
+    skipped  bool
+    parallel bool
+    logs     []string
+}
+
+fn NewT(name string) T {
+    return T{
+        name:     name,
+        failed:   false,
+        skipped:  false,
+        parallel: false,
+        logs:     []string{},
+    }
+}
+
+impl T {
+    fn Name(self) string {
+        return self.name
+    }
+
+    fn Failed(self) bool {
+        return self.failed
+    }
+
+    fn Skipped(self) bool {
+        return self.skipped
+    }
+
+    fn IsParallel(self) bool {
+        return self.parallel
+    }
+
+    fn Parallel(*self) {
+        self.parallel = true
+    }
+
+    fn Logs(self) []string {
+        return self.logs
+    }
+
+    fn Log(*self, msg string) {
+        self.logs = append(self.logs, msg)
+    }
+
+    fn Logf(*self, format string, args ...string) {
+        self.logs = append(self.logs, fmt.Sprintf(format, args))
+    }
+
+    fn Fail(*self) {
+        self.failed = true
+    }
+
+    fn FailNow(*self) {
+        self.failed = true
+        panic(failNowSentinel)
+    }
+
+    fn Error(*self, msg string) {
+        self.Log(msg)
+        self.Fail()
+    }
+
+    fn Errorf(*self, format string, args ...string) {
+        self.Logf(format, args...)
+        self.Fail()
+    }
+
+    fn Fatal(*self, msg string) {
+        self.Log(msg)
+        self.FailNow()
+    }
+
+    fn Fatalf(*self, format string, args ...string) {
+        self.Logf(format, args...)
+        self.FailNow()
+    }
+
+    fn SkipNow(*self) {
+        self.skipped = true
+        panic(skipNowSentinel)
+    }
+
+    fn Skip(*self, msg string) {
+        self.Log(msg)
+        self.SkipNow()
+    }
+
+    fn Skipf(*self, format string, args ...string) {
+        self.Logf(format, args...)
+        self.SkipNow()
+    }
+
+    fn Assert(*self, cond bool, msg string) {
+        if !cond {
+            self.Error("assertion failed: " + msg)
+        }
+    }
+
+    fn AssertEq[V](*self, got V, want V) {
+        if got != want {
+            self.Error("assertion failed: values are not equal")
+        }
+    }
+
+    fn Run(*self, name string, f fn(*T)) bool {
+        sub := NewT(self.name + "/" + name)
+        runSubtest(&sub, f)
+        for _, line := range sub.logs {
+            self.logs = append(self.logs, name + ": " + line)
+        }
+        if sub.failed {
+            self.failed = true
+            return false
+        }
+        return true
+    }
+}
+
+fn runSubtest(sub *T, f fn(*T)) {
+    defer fn() {
+        match recover() {
+            Some(msg) => {
+                if msg == failNowSentinel {
+                    sub.failed = true
+                } else if msg == skipNowSentinel {
+                    sub.skipped = true
+                } else {
+                    sub.logs = append(sub.logs, "panic: " + msg)
+                    sub.failed = true
+                }
+            }
+            None => {}
+        }
+    }()
+    f(sub)
+}

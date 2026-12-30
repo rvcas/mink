@@ -10,6 +10,39 @@ type Writer interface {
     fn Write(*self, data string) Result[int, string]
 }
 
+type Closer interface {
+    fn Close(*self) Result[int, string]
+}
+
+type ReadWriter interface {
+    Reader
+    Writer
+}
+
+type ReadCloser interface {
+    Reader
+    Closer
+}
+
+type WriteCloser interface {
+    Writer
+    Closer
+}
+
+type ReadWriteCloser interface {
+    Reader
+    Writer
+    Closer
+}
+
+type ByteReader interface {
+    fn ReadByte(*self) Result[Option[byte], string]
+}
+
+type ByteWriter interface {
+    fn WriteByte(*self, b byte) Result[int, string]
+}
+
 fn WriteString(w Writer, s string) Result[int, string] {
     return w.Write(s)
 }
@@ -23,6 +56,37 @@ fn ReadAll(r Reader) Result[string, string] {
         }
         out += chunk
     }
+}
+
+fn Copy(dst Writer, src Reader) Result[int, string] {
+    total := 0
+    for {
+        chunk := src.Read(4096)?
+        if len(chunk) == 0 {
+            return Ok(total)
+        }
+        nw := dst.Write(chunk)?
+        total += nw
+    }
+}
+
+fn CopyN(dst Writer, src Reader, n int) Result[int, string] {
+    total := 0
+    remaining := n
+    for remaining > 0 {
+        want := remaining
+        if want > 4096 {
+            want = 4096
+        }
+        chunk := src.Read(want)?
+        if len(chunk) == 0 {
+            return Ok(total)
+        }
+        nw := dst.Write(chunk)?
+        total += nw
+        remaining -= len(chunk)
+    }
+    return Ok(total)
 }
 
 fn ReadFile(path string) Result[string, string] {
@@ -57,6 +121,17 @@ impl Reader for StringReader {
     }
 }
 
+impl ByteReader for StringReader {
+    fn ReadByte(*self) Result[Option[byte], string] {
+        if self.pos >= len(self.data) {
+            return Ok(None)
+        }
+        b := self.data[self.pos]
+        self.pos += 1
+        return Ok(Some(b))
+    }
+}
+
 type StringWriter struct {
     buf string
 }
@@ -69,6 +144,14 @@ impl Writer for StringWriter {
     fn Write(*self, data string) Result[int, string] {
         self.buf += data
         return Ok(len(data))
+    }
+}
+
+impl ByteWriter for StringWriter {
+    fn WriteByte(*self, b byte) Result[int, string] {
+        bs := []byte{b}
+        self.buf += string(bs)
+        return Ok(1)
     }
 }
 
