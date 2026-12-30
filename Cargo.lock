@@ -735,8 +735,11 @@ dependencies = [
  "mink-codegen",
  "mink-diagnostics",
  "mink-driver",
+ "mink-fmt",
+ "mink-manifest",
  "mink-span",
  "mink-status",
+ "mink-test",
  "object",
 ]
 
@@ -781,6 +784,7 @@ dependencies = [
  "mink-codegen",
  "mink-diagnostics",
  "mink-macro",
+ "mink-manifest",
  "mink-mir",
  "mink-mono",
  "mink-parser",
@@ -792,6 +796,20 @@ dependencies = [
  "mink-test-support",
  "object",
  "target-lexicon",
+]
+
+[[package]]
+name = "mink-fmt"
+version = "0.1.0"
+dependencies = [
+ "indoc",
+ "insta",
+ "mink-ast",
+ "mink-diagnostics",
+ "mink-lexer",
+ "mink-parser",
+ "mink-span",
+ "mink-std",
 ]
 
 [[package]]
@@ -818,6 +836,14 @@ dependencies = [
  "mink-sema",
  "mink-span",
  "mink-types",
+]
+
+[[package]]
+name = "mink-manifest"
+version = "0.1.0"
+dependencies = [
+ "mink-diagnostics",
+ "mink-span",
 ]
 
 [[package]]
@@ -880,6 +906,20 @@ version = "0.1.0"
 [[package]]
 name = "mink-std"
 version = "0.1.0"
+
+[[package]]
+name = "mink-test"
+version = "0.1.0"
+dependencies = [
+ "mink-ast",
+ "mink-diagnostics",
+ "mink-driver",
+ "mink-manifest",
+ "mink-parser",
+ "mink-rt",
+ "mink-span",
+ "mink-status",
+]
 
 [[package]]
 name = "mink-test-support"

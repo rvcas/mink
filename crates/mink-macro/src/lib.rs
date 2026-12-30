@@ -260,11 +260,12 @@ pub fn expand_macros(
 }
 
 fn is_ffi_attr(ast: &Ast, aid: AttrId, interner: &Interner) -> bool {
-    ast.attrs.pkg()[aid.index()].is_none()
-        && matches!(
-            interner.resolve(ast.attrs.name()[aid.index()]),
-            "link" | "link_name"
-        )
+    if ast.attrs.pkg()[aid.index()].is_some() {
+        return false;
+    }
+    let name = interner.resolve(ast.attrs.name()[aid.index()]);
+    matches!(name, "link" | "link_name")
+        || (name == "test" && matches!(ast.attrs.kind()[aid.index()], mink_ast::AttrKind::Marker))
 }
 
 #[derive(Default)]

@@ -1,0 +1,34 @@
+---
+source: crates/mink-fmt/src/lib.rs
+expression: formatted
+---
+package main
+
+import "std/fmt"
+import "std/strings"
+
+import "myapp/util"
+
+// Leading doc comment
+#[derive(Debug, Serialize)]
+type Point struct {
+    X int
+    Y int
+}
+
+impl Point {
+    fn Add(*self, dx int, dy int) int {
+        self.X += dx
+        self.Y += dy
+        return self.X + self.Y // inline comment
+    }
+}
+
+fn Main() {
+    p := Point{X: 1, Y: 2}
+    xs := make([]int, 0)
+    xs = append(xs, p.Add(3, 4))
+    if len(xs) > 0 && !false {
+        fmt.Println(strings.ToUpper("ok"))
+    }
+}

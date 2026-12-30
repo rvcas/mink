@@ -144,3 +144,10 @@ fn runSubtest(sub *T, f fn(*T)) {
     }()
     f(sub)
 }
+
+fn Execute(name string, f fn(*T)) T {
+    t := NewT(name)
+    runSubtest(&t, f)
+    return t
+}
+

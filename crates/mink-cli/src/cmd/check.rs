@@ -7,7 +7,8 @@ use crate::Context;
 /// Typecheck a Mink source file or package directory without emitting a binary.
 #[derive(clap::Args, Debug)]
 pub struct Args {
-    /// Input `.mink` source file or package directory.
+    /// Input `.mink` source file, package directory, or project root (defaults to `.`).
+    #[arg(default_value = ".")]
     pub file: PathBuf,
 }
 

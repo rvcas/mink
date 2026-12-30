@@ -15,7 +15,8 @@ use crate::{Context, EmitKind, OptLevelArg, resolve_opt_level};
 /// Compile and link a Mink source file or package directory into a native executable or artifact.
 #[derive(clap::Args, Debug)]
 pub struct Args {
-    /// Input `.mink` source file or package directory.
+    /// Input `.mink` source file, package directory, or project root (defaults to `.`).
+    #[arg(default_value = ".")]
     pub file: PathBuf,
 
     /// Output path (defaults based on input name, `--emit`, and `--target`).

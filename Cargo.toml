@@ -14,8 +14,11 @@ members = [
     "crates/mink-codegen",
     "crates/mink-rt",
     "crates/mink-std",
+    "crates/mink-manifest",
+    "crates/mink-fmt",
     "crates/mink-macro",
     "crates/mink-driver",
+    "crates/mink-test",
     "crates/mink-test-support",
     "crates/mink-cli",
 ]
@@ -39,8 +42,11 @@ mink-mir = { path = "crates/mink-mir" }
 mink-codegen = { path = "crates/mink-codegen" }
 mink-rt = { path = "crates/mink-rt" }
 mink-std = { path = "crates/mink-std" }
+mink-manifest = { path = "crates/mink-manifest" }
+mink-fmt = { path = "crates/mink-fmt" }
 mink-macro = { path = "crates/mink-macro" }
 mink-driver = { path = "crates/mink-driver" }
+mink-test = { path = "crates/mink-test" }
 mink-test-support = { path = "crates/mink-test-support" }
 
 miette = { version = "7.6.0", features = ["fancy"] }

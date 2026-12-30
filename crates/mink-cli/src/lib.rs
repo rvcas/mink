@@ -106,12 +106,18 @@ impl Default for Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Typecheck a Mink source file.
+    /// Typecheck a Mink source file, package directory, or project.
     Check(cmd::check::Args),
-    /// Compile and link a Mink source file into a native binary.
+    /// Compile and link a Mink source file, package directory, or project into a native binary.
     Build(cmd::build::Args),
-    /// Compile and run a Mink source file or package immediately.
+    /// Compile and run a Mink source file, package directory, or project immediately.
     Run(cmd::run::Args),
+    /// Discover and run `*_test.mink` tests.
+    Test(cmd::test::Args),
+    /// Format Mink source files canonically.
+    Fmt(cmd::fmt::Args),
+    /// Initialize a new Mink project (`mink.toml` + starter files).
+    Init(cmd::init::Args),
 }
 
 /// Shared execution context passed to every CLI subcommand.
@@ -199,6 +205,9 @@ impl Cli {
             Command::Check(args) => args.exec(ctx),
             Command::Build(args) => args.exec(ctx),
             Command::Run(args) => args.exec(ctx),
+            Command::Test(args) => args.exec(ctx),
+            Command::Fmt(args) => args.exec(ctx),
+            Command::Init(args) => args.exec(ctx),
         }
     }
 }

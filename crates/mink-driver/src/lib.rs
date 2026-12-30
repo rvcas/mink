@@ -529,14 +529,74 @@ pub fn check_path_with_opt_and_status(
     let mut diagnostics = DiagnosticBag::new();
     let mut ast = Ast::new();
 
-    let (root_dir, root_files) = if path.is_dir() {
-        match collect_mink_files(path, false) {
-            Ok(files) if !files.is_empty() => (path.to_path_buf(), files),
+    // If the user passed a `mink.toml` file directly or a project directory, discover the
+    // enclosing `mink.toml` manifest (if any) for entry directory and dependency resolution.
+    let mut active_project: Option<mink_manifest::Project> = None;
+    let effective_path: PathBuf = if path.is_file()
+        && path
+            .file_name()
+            .is_some_and(|n| n == mink_manifest::MANIFEST_FILE)
+    {
+        match mink_manifest::Project::load(path) {
+            Ok(proj) => {
+                let entry = proj.entry_dir();
+                active_project = Some(proj);
+                entry
+            }
+            Err((proj_sources, proj_diags)) => {
+                status.on_failed(&label, started.elapsed(), proj_diags.len().max(1));
+                return CompileOutput {
+                    sources: proj_sources,
+                    interner,
+                    ast,
+                    typed: None,
+                    mir: None,
+                    unoptimized_mir: None,
+                    mir_opt_level: OptLevel::O0,
+                    diagnostics: proj_diags,
+                };
+            }
+        }
+    } else {
+        if let Some(proj_res) = mink_manifest::Project::discover_and_load(path) {
+            match proj_res {
+                Ok(proj) => active_project = Some(proj),
+                Err((proj_sources, proj_diags)) => {
+                    status.on_failed(&label, started.elapsed(), proj_diags.len().max(1));
+                    return CompileOutput {
+                        sources: proj_sources,
+                        interner,
+                        ast,
+                        typed: None,
+                        mir: None,
+                        unoptimized_mir: None,
+                        mir_opt_level: OptLevel::O0,
+                        diagnostics: proj_diags,
+                    };
+                }
+            }
+        }
+        if path.is_dir()
+            && let Some(proj) = &active_project
+            && path == proj.root_dir
+            && collect_mink_files(path, false).is_ok_and(|f| f.is_empty())
+        {
+            proj.entry_dir()
+        } else {
+            path.to_path_buf()
+        }
+    };
+
+    let (root_dir, root_files) = if effective_path.is_dir() {
+        match collect_mink_files(&effective_path, false) {
+            Ok(files) if !files.is_empty() => (effective_path.clone(), files),
             Ok(_) => {
-                let diag = if collect_mink_files(path, true).is_ok_and(|all| !all.is_empty()) {
+                let diag = if collect_mink_files(&effective_path, true)
+                    .is_ok_and(|all| !all.is_empty())
+                {
                     Diagnostic::error(format!(
                         "directory `{}` contains no non-test `.mink` source files (only `*_test.mink` files were found)",
-                        path.display()
+                        effective_path.display()
                     ))
                     .with_code("E0001")
                     .with_help(
@@ -545,7 +605,7 @@ pub fn check_path_with_opt_and_status(
                 } else {
                     Diagnostic::error(format!(
                         "directory `{}` contains no `.mink` source files",
-                        path.display()
+                        effective_path.display()
                     ))
                     .with_code("E0001")
                 };
@@ -564,8 +624,11 @@ pub fn check_path_with_opt_and_status(
             }
             Err(err) => {
                 diagnostics.push(
-                    Diagnostic::error(format!("failed to read `{}`: {err}", path.display()))
-                        .with_code("E0001"),
+                    Diagnostic::error(format!(
+                        "failed to read `{}`: {err}",
+                        effective_path.display()
+                    ))
+                    .with_code("E0001"),
                 );
                 status.on_failed(&label, started.elapsed(), 1);
                 return CompileOutput {
@@ -581,12 +644,12 @@ pub fn check_path_with_opt_and_status(
             }
         }
     } else {
-        let dir = path
+        let dir = effective_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        (dir, vec![path.to_path_buf()])
+        (dir, vec![effective_path])
     };
 
     ast.packages.push(PackageUnit {
@@ -609,21 +672,169 @@ pub fn check_path_with_opt_and_status(
         );
     }
 
-    // Transitively load imported local package directories relative to `root_dir`.
+    load_transitive_disk_imports(
+        &root_dir,
+        active_project,
+        &mut sources,
+        &mut ast,
+        &mut interner,
+        &mut diagnostics,
+    );
+
+    sync_root_metadata(&mut ast);
+
+    let out = CompileOutput {
+        sources,
+        interner,
+        ast,
+        typed: None,
+        mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
+        diagnostics,
+    };
+    finish_pipeline(out, started, status, opt_level)
+}
+
+/// Compiles a root set of disk `.mink` files plus additional in-memory `(virtual_name, source)`
+/// files in the same root package, with full local and `mink.toml` dependency resolution.
+/// Used by `mink-test` to compile a package together with its `*_test.mink` files and
+/// synthesized test harness.
+pub fn check_root_files_with_extra_sources_and_status(
+    root_dir: &Path,
+    disk_files: &[PathBuf],
+    extra_sources: &[(&str, &str)],
+    opt_level: OptLevel,
+    status: &mut dyn StatusObserver,
+) -> CompileOutput {
+    let started = Instant::now();
+    let label = root_dir.display().to_string();
+    status.on_status(StatusKind::Active, "Parsing", &label, None);
+
+    let mut sources = SourceMap::new();
+    let mut interner = Interner::new();
+    let mut diagnostics = DiagnosticBag::new();
+    let mut ast = Ast::new();
+
+    let active_project = match mink_manifest::Project::discover_and_load(root_dir) {
+        Some(Ok(proj)) => Some(proj),
+        Some(Err((proj_sources, proj_diags))) => {
+            status.on_failed(&label, started.elapsed(), proj_diags.len().max(1));
+            return CompileOutput {
+                sources: proj_sources,
+                interner,
+                ast,
+                typed: None,
+                mir: None,
+                unoptimized_mir: None,
+                mir_opt_level: OptLevel::O0,
+                diagnostics: proj_diags,
+            };
+        }
+        None => None,
+    };
+
+    ast.packages.push(PackageUnit {
+        id: PkgId::ROOT,
+        name: None,
+        name_span: Span::DUMMY,
+        import_path: String::new(),
+        imports: Vec::new(),
+        decls: Vec::new(),
+    });
+
+    for file_path in disk_files {
+        parse_disk_file(
+            file_path,
+            PkgId::ROOT,
+            &mut sources,
+            &mut ast,
+            &mut interner,
+            &mut diagnostics,
+        );
+    }
+
+    for &(filename, source) in extra_sources {
+        let file_id = sources.add_file(filename, source);
+        mink_parser::parse_file_into_package(
+            file_id,
+            source,
+            PkgId::ROOT,
+            &mut ast,
+            &mut interner,
+            &mut diagnostics,
+        );
+    }
+
+    load_transitive_disk_imports(
+        root_dir,
+        active_project,
+        &mut sources,
+        &mut ast,
+        &mut interner,
+        &mut diagnostics,
+    );
+
+    sync_root_metadata(&mut ast);
+
+    let out = CompileOutput {
+        sources,
+        interner,
+        ast,
+        typed: None,
+        mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
+        diagnostics,
+    };
+    finish_pipeline(out, started, status, opt_level)
+}
+
+fn load_transitive_disk_imports(
+    root_dir: &Path,
+    root_project: Option<mink_manifest::Project>,
+    sources: &mut SourceMap,
+    ast: &mut Ast,
+    interner: &mut Interner,
+    diagnostics: &mut DiagnosticBag,
+) {
     let mut loaded_paths: HashSet<String> = HashSet::new();
     loaded_paths.insert(String::new());
+    let mut pkg_projects: Vec<Option<mink_manifest::Project>> = vec![root_project];
+    let mut pkg_dirs: Vec<PathBuf> = vec![root_dir.to_path_buf()];
     let mut pkg_cursor = 0usize;
+
     while pkg_cursor < ast.packages.len() {
         let import_ids = ast.packages[pkg_cursor].imports.clone();
+        let cur_dir = pkg_dirs[pkg_cursor].clone();
+        let cur_proj = pkg_projects[pkg_cursor].clone();
         pkg_cursor += 1;
+
         for imp_id in import_ids {
             let imp_path = interner
                 .resolve(ast.imports.path()[imp_id.index()])
                 .to_owned();
-            if loaded_paths.contains(&imp_path) {
+            if loaded_paths.contains(&imp_path) || imp_path.starts_with("std/") {
                 continue;
             }
-            let dir = root_dir.join(&imp_path);
+            let dir = {
+                let direct = cur_dir.join(&imp_path);
+                if direct.is_dir()
+                    && collect_mink_files(&direct, false).is_ok_and(|f| !f.is_empty())
+                {
+                    direct
+                } else if let Some(proj) = &cur_proj
+                    && let Some(resolved) = proj.resolve_import(&imp_path)
+                {
+                    resolved
+                } else if let Some(root_proj) = &pkg_projects[0]
+                    && let Some(resolved) = root_proj.resolve_import(&imp_path)
+                {
+                    resolved
+                } else {
+                    root_dir.join(&imp_path)
+                }
+            };
             let Ok(files) = collect_mink_files(&dir, false) else {
                 continue;
             };
@@ -640,32 +851,16 @@ pub fn check_path_with_opt_and_status(
                 imports: Vec::new(),
                 decls: Vec::new(),
             });
+            let dep_proj = mink_manifest::Project::discover_and_load(&dir)
+                .and_then(|r| r.ok())
+                .or_else(|| cur_proj.clone());
+            pkg_projects.push(dep_proj);
+            pkg_dirs.push(dir);
             for file_path in files {
-                parse_disk_file(
-                    &file_path,
-                    pkg_id,
-                    &mut sources,
-                    &mut ast,
-                    &mut interner,
-                    &mut diagnostics,
-                );
+                parse_disk_file(&file_path, pkg_id, sources, ast, interner, diagnostics);
             }
         }
     }
-
-    sync_root_metadata(&mut ast);
-
-    let out = CompileOutput {
-        sources,
-        interner,
-        ast,
-        typed: None,
-        mir: None,
-        unoptimized_mir: None,
-        mir_opt_level: OptLevel::O0,
-        diagnostics,
-    };
-    finish_pipeline(out, started, status, opt_level)
 }
 
 /// Returns `true` if `path`'s file name ends with `_test.mink`

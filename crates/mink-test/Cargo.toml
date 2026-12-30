@@ -1,0 +1,15 @@
+[package]
+name = "mink-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mink-ast = { workspace = true }
+mink-diagnostics = { workspace = true }
+mink-driver = { workspace = true }
+mink-manifest = { workspace = true }
+mink-parser = { workspace = true }
+mink-rt = { workspace = true }
+mink-span = { workspace = true }
+mink-status = { workspace = true }
