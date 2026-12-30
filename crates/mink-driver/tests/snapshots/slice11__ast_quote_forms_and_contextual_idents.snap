@@ -1,0 +1,78 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+macro Demo(a Ast, name string) Ast {
+    q1 := quote_expr { $a + $(a) }
+    q2 := quote_stmt { x := $a }
+    q3 := quote_decls { fn Make$name() int { return $(a) } }
+    q4 := quote { $$ + $a }
+    _ = q1
+    _ = q2
+    _ = q3
+    return q4
+}
+
+fn quote_expr(n int) int {
+    quote := true
+    if quote {
+        return n
+    }
+    return 0
+}
+
+=== ast ===
+Package main
+  Macro Demo(a Ast, name string) -> Ast
+    Block
+      ShortVarDecl q1
+        Quote(quote_expr)
+          Literal(" ")
+          Unquote
+            Ident(a)
+          Literal(" + ")
+          Unquote
+            Ident(a)
+          Literal(" ")
+      ShortVarDecl q2
+        Quote(quote_stmt)
+          Literal(" x := ")
+          Unquote
+            Ident(a)
+          Literal(" ")
+      ShortVarDecl q3
+        Quote(quote_decls)
+          Literal(" fn Make")
+          Unquote
+            Ident(name)
+          Literal("() int { return ")
+          Unquote
+            Ident(a)
+          Literal(" } ")
+      ShortVarDecl q4
+        Quote(quote)
+          Literal(" $ + ")
+          Unquote
+            Ident(a)
+          Literal(" ")
+      Assign _
+        Ident(q1)
+      Assign _
+        Ident(q2)
+      Assign _
+        Ident(q3)
+      Return
+        Ident(q4)
+  Func quote_expr(n int) -> int
+    Block
+      ShortVarDecl quote
+        Bool(true)
+      If
+        Ident(quote)
+        Block
+          Return
+            Ident(n)
+      Return
+        Int(0)

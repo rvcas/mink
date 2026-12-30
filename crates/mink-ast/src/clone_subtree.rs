@@ -6,8 +6,8 @@
 use crate::{
     AssocTypeBindId, AssocTypeDeclId, Ast, AttrArgId, AttrId, AttrKind, BindingId, DeclId,
     DeclKind, ExprId, ExprKind, FieldId, FieldInitId, FieldPatId, IdxRange, MapEntryId, MatchArmId,
-    ParamId, PatternId, PatternKind, SelectArmId, SelectArmKind, StmtId, StmtKind, TypeId,
-    TypeKind, TypeParamId, VariantId,
+    ParamId, PatternId, PatternKind, QuotePartId, QuotePartKind, SelectArmId, SelectArmKind,
+    StmtId, StmtKind, TypeId, TypeKind, TypeParamId, VariantId,
 };
 
 impl Ast {
@@ -237,6 +237,31 @@ impl Ast {
                     name,
                     name_span,
                     args: new_args,
+                }
+            }
+            ExprKind::Quote { kind, parts } => {
+                let new_parts = if parts.is_empty() {
+                    IdxRange::EMPTY
+                } else {
+                    let pids: Vec<QuotePartId> = self.quote_part_slice(parts).to_vec();
+                    let mut new_pids = Vec::with_capacity(pids.len());
+                    for pid in pids {
+                        let pk = self.quote_part_kind(pid);
+                        let pspan = self.quote_part_span(pid);
+                        let pctx = self.quote_part_context(pid);
+                        let new_pk = match pk {
+                            QuotePartKind::Literal(sym) => QuotePartKind::Literal(sym),
+                            QuotePartKind::Unquote(expr) => {
+                                QuotePartKind::Unquote(self.clone_expr(expr))
+                            }
+                        };
+                        new_pids.push(self.push_quote_part(new_pk, pspan, pctx));
+                    }
+                    self.push_quote_part_list(&new_pids)
+                };
+                ExprKind::Quote {
+                    kind,
+                    parts: new_parts,
                 }
             }
             ExprKind::Recv(inner) => ExprKind::Recv(self.clone_expr(inner)),

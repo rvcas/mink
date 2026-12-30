@@ -274,6 +274,9 @@ pub enum MacroIntrinsic {
     AstParseDecls,
     AstError,
     IntToString,
+    QuoteParse,
+    QuoteSpliceSlice,
+    QuoteFmtFloat,
 }
 
 impl MacroIntrinsic {
@@ -357,6 +360,9 @@ impl MacroIntrinsic {
             Self::AstParseDecls => "ast_parse_decls",
             Self::AstError => "ast_error",
             Self::IntToString => "int_to_string",
+            Self::QuoteParse => "quote_parse",
+            Self::QuoteSpliceSlice => "quote_splice_slice",
+            Self::QuoteFmtFloat => "quote_fmt_float",
         }
     }
 
@@ -398,10 +404,13 @@ impl MacroIntrinsic {
             Self::AstParseDecls => "mink_macro_ast_parse_decls",
             Self::AstError => "mink_macro_ast_error",
             Self::IntToString => "mink_macro_int_to_string",
+            Self::QuoteParse => "mink_macro_quote_parse",
+            Self::QuoteSpliceSlice => "mink_macro_quote_splice_slice",
+            Self::QuoteFmtFloat => "mink_macro_quote_fmt_float",
         }
     }
 
-    pub const fn param_tys(self) -> &'static [TyId] {
+    pub fn param_tys(self, types: &mut TypeArena) -> Vec<TyId> {
         match self {
             Self::AstKind
             | Self::AstName
@@ -416,7 +425,7 @@ impl MacroIntrinsic {
             | Self::AstAttrKey
             | Self::AstAttrValue
             | Self::AstStrValue
-            | Self::AstSplice => &[TyId::AST],
+            | Self::AstSplice => vec![TyId::AST],
             Self::AstFieldName
             | Self::AstFieldType
             | Self::AstVariantName
@@ -426,20 +435,23 @@ impl MacroIntrinsic {
             | Self::AstParamType
             | Self::AstTypeParamName
             | Self::AstTypeParamBounds
-            | Self::AstFieldAttrCount => &[TyId::AST, TyId::INT],
+            | Self::AstFieldAttrCount => vec![TyId::AST, TyId::INT],
             Self::AstVariantFieldType | Self::AstFieldAttrName | Self::AstFieldAttrArgCount => {
-                &[TyId::AST, TyId::INT, TyId::INT]
+                vec![TyId::AST, TyId::INT, TyId::INT]
             }
             Self::AstFieldAttrArgKey | Self::AstFieldAttrArg => {
-                &[TyId::AST, TyId::INT, TyId::INT, TyId::INT]
+                vec![TyId::AST, TyId::INT, TyId::INT, TyId::INT]
             }
             Self::AstIdent
             | Self::AstCallIdent
             | Self::AstParseExpr
             | Self::AstParseStmt
             | Self::AstParseDecls
-            | Self::AstError => &[TyId::STRING],
-            Self::IntToString => &[TyId::INT],
+            | Self::QuoteParse
+            | Self::AstError => vec![TyId::STRING],
+            Self::IntToString => vec![TyId::INT],
+            Self::QuoteSpliceSlice => vec![types.slice_ty(TyId::AST)],
+            Self::QuoteFmtFloat => vec![TyId::F64],
         }
     }
 
@@ -464,7 +476,9 @@ impl MacroIntrinsic {
             | Self::AstAttrKey
             | Self::AstStrValue
             | Self::AstSplice
-            | Self::IntToString => TyId::STRING,
+            | Self::IntToString
+            | Self::QuoteSpliceSlice
+            | Self::QuoteFmtFloat => TyId::STRING,
             Self::AstFieldCount
             | Self::AstVariantCount
             | Self::AstVariantFieldCount
@@ -479,7 +493,8 @@ impl MacroIntrinsic {
             | Self::AstCallIdent
             | Self::AstParseExpr
             | Self::AstParseStmt
-            | Self::AstParseDecls => TyId::AST,
+            | Self::AstParseDecls
+            | Self::QuoteParse => TyId::AST,
             Self::AstError => TyId::UNIT,
         }
     }

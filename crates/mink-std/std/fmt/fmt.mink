@@ -4,6 +4,10 @@ type Stringer interface {
     fn String(self) string
 }
 
+type Debug interface {
+    fn Debug(self) string
+}
+
 fn Print(s string) {
     __mink_fmt_print(s)
 }
@@ -33,4 +37,123 @@ fn FormatBool(b bool) string {
 
 fn Sprintf(format string, args []string) string {
     return __mink_fmt_sprintf(format, args)
+}
+
+#[derive_macro]
+macro Debug(item Ast) Ast {
+    kind := ast_kind(item)
+    name := ast_name(item)
+
+    tp_count := ast_type_param_count(item)
+    tp_decl := ""
+    tp_use := ""
+    if tp_count > 0 {
+        tp_decl = "["
+        tp_use = "["
+        for i := 0; i < tp_count; i = i + 1 {
+            if i > 0 {
+                tp_decl = tp_decl + ", "
+                tp_use = tp_use + ", "
+            }
+            tp_name := ast_type_param_name(item, i)
+            bounds := ast_type_param_bounds(item, i)
+            if bounds == "" || bounds == "fmt.Debug" {
+                tp_decl = tp_decl + tp_name + " fmt.Debug"
+            } else {
+                tp_decl = tp_decl + tp_name + " " + bounds + " + fmt.Debug"
+            }
+            tp_use = tp_use + tp_name
+        }
+        tp_decl = tp_decl + "]"
+        tp_use = tp_use + "]"
+    }
+
+    if kind == "struct" {
+        fcount := ast_field_count(item)
+        body := "out := \"" + name + "{\"\n"
+        for i := 0; i < fcount; i = i + 1 {
+            fname := ast_field_name(item, i)
+            fty := ast_field_type(item, i)
+            expr := "self." + fname
+            var formatted string = ""
+            if fty == "int" || fty == "i8" || fty == "i16" || fty == "i32" || fty == "i64" || fty == "rune" {
+                formatted = "fmt.FormatInt(int(" + expr + "))"
+            } else if fty == "uint" || fty == "u8" || fty == "u16" || fty == "u32" || fty == "u64" || fty == "byte" {
+                formatted = "fmt.FormatUint(uint(" + expr + "))"
+            } else if fty == "f32" || fty == "f64" {
+                formatted = "fmt.FormatFloat(f64(" + expr + "))"
+            } else if fty == "bool" {
+                formatted = "fmt.FormatBool(" + expr + ")"
+            } else if fty == "string" {
+                formatted = `"\"" + ` + expr + ` + "\""`
+            } else {
+                formatted = expr + ".Debug()"
+            }
+            if i > 0 {
+                body = body + "out = out + \", \"\n"
+            }
+            body = body + "out = out + \"" + fname + ": \" + " + formatted + "\n"
+        }
+        body = body + "return out + \"}\"\n"
+        return quote_decls {
+            impl$tp_decl fmt.Debug for $name$tp_use {
+                fn Debug(self) string {
+                    $body
+                }
+            }
+        }
+    }
+
+    if kind == "enum" {
+        vcount := ast_variant_count(item)
+        arms := ""
+        for vi := 0; vi < vcount; vi = vi + 1 {
+            vname := ast_variant_name(item, vi)
+            vfcount := ast_variant_field_count(item, vi)
+            if vfcount == 0 {
+                arms = arms + name + "." + vname + " => { return \"" + vname + "\" }\n"
+            } else {
+                pats := ""
+                arm_body := "out := \"" + vname + "(\"\n"
+                for fi := 0; fi < vfcount; fi = fi + 1 {
+                    if fi > 0 {
+                        pats = pats + ", "
+                        arm_body = arm_body + "out = out + \", \"\n"
+                    }
+                    bname := "_f" + int_to_string(fi)
+                    pats = pats + bname
+                    fty := ast_variant_field_type(item, vi, fi)
+                    var formatted string = ""
+                    if fty == "int" || fty == "i8" || fty == "i16" || fty == "i32" || fty == "i64" || fty == "rune" {
+                        formatted = "fmt.FormatInt(int(" + bname + "))"
+                    } else if fty == "uint" || fty == "u8" || fty == "u16" || fty == "u32" || fty == "u64" || fty == "byte" {
+                        formatted = "fmt.FormatUint(uint(" + bname + "))"
+                    } else if fty == "f32" || fty == "f64" {
+                        formatted = "fmt.FormatFloat(f64(" + bname + "))"
+                    } else if fty == "bool" {
+                        formatted = "fmt.FormatBool(" + bname + ")"
+                    } else if fty == "string" {
+                        formatted = `"\"" + ` + bname + ` + "\""`
+                    } else {
+                        formatted = bname + ".Debug()"
+                    }
+                    arm_body = arm_body + "out = out + " + formatted + "\n"
+                }
+                arm_body = arm_body + "return out + \")\"\n"
+                arms = arms + name + "." + vname + "(" + pats + ") => {\n" + arm_body + "}\n"
+            }
+        }
+        return quote_decls {
+            impl$tp_decl fmt.Debug for $name$tp_use {
+                fn Debug(self) string {
+                    match self {
+                        $arms
+                    }
+                }
+            }
+        }
+    }
+
+    ast_error("`#[derive(Debug)]` can only be applied to a `struct` or `enum`")
+    return quote_decls {}
 }

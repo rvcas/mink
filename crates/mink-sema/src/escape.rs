@@ -883,6 +883,14 @@ impl<'a> FnEscapeCtx<'a> {
                 Vec::new()
             }
             ExprKind::MacroCall { .. } => Vec::new(),
+            ExprKind::Quote { parts, .. } => {
+                for &pid in self.ast.quote_part_slice(parts) {
+                    if let mink_ast::QuotePartKind::Unquote(expr) = self.ast.quote_part_kind(pid) {
+                        let _ = self.walk_expr(expr);
+                    }
+                }
+                Vec::new()
+            }
         };
 
         // Boxing a value into an interface allocates a heap copy; passing a pointer into an

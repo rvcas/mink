@@ -5679,18 +5679,22 @@ fn call_macro_intrinsic<M: Module>(
     builder: &mut FunctionBuilder<'_>,
 ) -> Option<Value> {
     let call_conv = module.isa().default_call_conv();
-    let param_tys = kind.param_tys();
+    let param_tys = kind.param_tys(lctx.types);
     let ret_ty = kind.return_ty();
 
     let mut sig = Signature::new(call_conv);
     let mut call_args = Vec::with_capacity(args.len() + usize::from(sret_dst.is_some()));
 
     for (i, arg) in args.iter().enumerate() {
-        sig.params.push(AbiParam::new(types::I64));
-        if param_tys[i] == TyId::STRING {
+        let pty = param_tys[i];
+        if lctx.types.is_aggregate(pty) {
+            sig.params.push(AbiParam::new(types::I64));
             let addr = lower_aggregate_operand(arg, func, lctx, module, rt, backings, builder);
             call_args.push(addr);
         } else {
+            let clif_ty =
+                clif_scalar_type(pty, lctx.types).expect("macro intrinsic scalar param type");
+            sig.params.push(AbiParam::new(clif_ty));
             let val = lower_scalar_operand(arg, func, lctx, module, rt, backings, builder)
                 .expect("macro intrinsic scalar argument missing");
             call_args.push(val);

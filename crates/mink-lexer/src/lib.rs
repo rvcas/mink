@@ -92,6 +92,7 @@ pub enum TokenKind {
     DotDotDot,
     Semi,
     Hash,
+    Dollar,
 
     Eof,
 }
@@ -205,6 +206,7 @@ impl TokenKind {
             Self::DotDotDot => "`...`",
             Self::Semi => "`;`",
             Self::Hash => "`#`",
+            Self::Dollar => "`$`",
             Self::Eof => "end of file",
         }
     }
@@ -438,6 +440,7 @@ impl<'a, const TRACK_TRIVIA: bool> Lexer<'a, TRACK_TRIVIA> {
                 b';' => TokenKind::Semi,
                 b'?' => TokenKind::Question,
                 b'#' => TokenKind::Hash,
+                b'$' => TokenKind::Dollar,
                 b':' => {
                     if self.eat(b'=') {
                         TokenKind::ColonEq
@@ -2139,6 +2142,57 @@ mod tests {
                 TokenKind::Ident(int.lookup("external").unwrap()),
                 TokenKind::Ident(int.lookup("extern_fn").unwrap()),
                 TokenKind::Ident(int.lookup("_extern").unwrap()),
+                TokenKind::Semi,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn dollar_token_asi_and_unquote_forms() {
+        assert_eq!(TokenKind::Dollar.description(), "`$`");
+        assert!(!TokenKind::Dollar.ends_statement());
+
+        let (_int, diags, lexed) = lex_all("$");
+        assert!(!diags.has_errors());
+        assert_eq!(lexed.tokens.kind(), &[TokenKind::Dollar, TokenKind::Eof]);
+        assert!(!lexed.tokens.is_asi()[0]);
+
+        let (int, diags, lexed) = lex_all("$x\n$(a + b)\n$$");
+        assert!(!diags.has_errors());
+        assert_eq!(
+            lexed.tokens.kind(),
+            &[
+                TokenKind::Dollar,
+                TokenKind::Ident(int.lookup("x").unwrap()),
+                TokenKind::Semi,
+                TokenKind::Dollar,
+                TokenKind::LParen,
+                TokenKind::Ident(int.lookup("a").unwrap()),
+                TokenKind::Plus,
+                TokenKind::Ident(int.lookup("b").unwrap()),
+                TokenKind::RParen,
+                TokenKind::Semi,
+                TokenKind::Dollar,
+                TokenKind::Dollar,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(lexed.tokens.span()[0].end, lexed.tokens.span()[1].start);
+        assert_eq!(lexed.tokens.span()[3].end, lexed.tokens.span()[4].start);
+        assert_eq!(lexed.tokens.span()[10].end, lexed.tokens.span()[11].start);
+
+        let (int, diags, lexed) = lex_all("quote quote_expr quote_stmt quote_decls \"$x\" `$y`");
+        assert!(!diags.has_errors());
+        assert_eq!(
+            lexed.tokens.kind(),
+            &[
+                TokenKind::Ident(int.lookup("quote").unwrap()),
+                TokenKind::Ident(int.lookup("quote_expr").unwrap()),
+                TokenKind::Ident(int.lookup("quote_stmt").unwrap()),
+                TokenKind::Ident(int.lookup("quote_decls").unwrap()),
+                TokenKind::Str(int.lookup("$x").unwrap()),
+                TokenKind::Str(int.lookup("$y").unwrap()),
                 TokenKind::Semi,
                 TokenKind::Eof,
             ]

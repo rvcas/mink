@@ -54,6 +54,7 @@ enum ParamShape {
 
 #[derive(Debug, Clone)]
 struct MacroDef {
+    def_pkg: PkgId,
     name: Symbol,
     name_span: Span,
     link_name: String,
@@ -76,7 +77,15 @@ pub fn expand_macros(
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> ExpandStats {
-    if !has_macro_work(ast, interner) {
+    let work = classify_macro_work(ast, interner);
+    if !work.any_macros && !work.any_non_builtin_uses && !work.any_builtin_derives {
+        return ExpandStats::default();
+    }
+
+    // Zero-cost fast path: only `std/*` packages define macros and nothing in the
+    // compilation unit invokes any macro, custom derive, attribute, or built-in derive.
+    if !work.has_user_macros && !work.any_non_builtin_uses && !work.any_builtin_derives {
+        strip_macro_decls_only(ast);
         return ExpandStats::default();
     }
 
@@ -115,56 +124,61 @@ pub fn expand_macros(
         }
     }
 
-    // Collect and validate all user-defined `macro` declarations.
+    // Collect and validate all `macro` declarations (only compile JIT if user macros
+    // exist OR non-builtin macro/derive/attribute invocations actually need them).
+    let needs_jit = work.has_user_macros || work.any_non_builtin_uses;
     let mut macro_defs: HashMap<(PkgId, Symbol), MacroDef> = HashMap::new();
-    for p_idx in 0..ast.packages.len() {
-        let pkg_id = ast.packages[p_idx].id;
-        let decls = ast.packages[p_idx].decls.clone();
-        for did in decls {
-            if let DeclKind::Macro {
-                name,
-                name_span,
-                params,
-                return_type,
-                kind,
-                ..
-            } = ast.decl_kind(did)
-            {
-                let name_str = interner.resolve(name).to_owned();
-                if !validate_macro_decl_attrs(ast, did, &name_str, interner, diagnostics) {
-                    continue;
-                }
-                let Some(shape) = validate_macro_sig(
-                    ast,
+    if needs_jit {
+        for p_idx in 0..ast.packages.len() {
+            let pkg_id = ast.packages[p_idx].id;
+            let decls = ast.packages[p_idx].decls.clone();
+            for did in decls {
+                if let DeclKind::Macro {
+                    name,
                     name_span,
-                    &name_str,
                     params,
                     return_type,
                     kind,
-                    interner,
-                    diagnostics,
-                ) else {
-                    continue;
-                };
-                let link_name = mink_types::qualify_link_name(
-                    pkg_id,
-                    &ast.packages[p_idx].import_path,
-                    &name_str,
-                );
-                let def = MacroDef {
-                    name,
-                    name_span,
-                    link_name,
-                    kind,
-                    shape,
-                };
-                if let Some(prev) = macro_defs.insert((pkg_id, name), def) {
-                    diagnostics.push(
-                        Diagnostic::error(format!("duplicate macro `{name_str}`"))
-                            .with_code("E0271")
-                            .with_label(name_span, "redefined here")
-                            .with_secondary_label(prev.name_span, "first defined here"),
+                    ..
+                } = ast.decl_kind(did)
+                {
+                    let name_str = interner.resolve(name).to_owned();
+                    if !validate_macro_decl_attrs(ast, did, &name_str, interner, diagnostics) {
+                        continue;
+                    }
+                    let Some(shape) = validate_macro_sig(
+                        ast,
+                        name_span,
+                        &name_str,
+                        params,
+                        return_type,
+                        kind,
+                        interner,
+                        diagnostics,
+                    ) else {
+                        continue;
+                    };
+                    let link_name = mink_types::qualify_link_name(
+                        pkg_id,
+                        &ast.packages[p_idx].import_path,
+                        &name_str,
                     );
+                    let def = MacroDef {
+                        def_pkg: pkg_id,
+                        name,
+                        name_span,
+                        link_name,
+                        kind,
+                        shape,
+                    };
+                    if let Some(prev) = macro_defs.insert((pkg_id, name), def) {
+                        diagnostics.push(
+                            Diagnostic::error(format!("duplicate macro `{name_str}`"))
+                                .with_code("E0271")
+                                .with_label(name_span, "redefined here")
+                                .with_secondary_label(prev.name_span, "first defined here"),
+                        );
+                    }
                 }
             }
         }
@@ -174,7 +188,7 @@ pub fn expand_macros(
         return ExpandStats::default();
     }
 
-    // Compile all user macros once into an isolated pure Cranelift JIT sandbox.
+    // Compile all macros once into an isolated pure Cranelift JIT sandbox.
     let jit_macros = macro_defs.len();
     let jit = if !macro_defs.is_empty() {
         match compile_macro_jit(ast, sources, interner, diagnostics) {
@@ -225,13 +239,16 @@ pub fn expand_macros(
 
     // Strip compile-time macro declarations and Ast-typed compile-time helper declarations
     // only when user-defined macros exist in the compilation unit (Tier 1 fast path:
-    // built-in `#[derive]`-only files skip stripping completely and preserve `E0276`).
-    if !macro_defs.is_empty() {
+    // built-in `#[derive]`-only and `std/*`-only files strip `DeclKind::Macro` directly
+    // and preserve `E0276` on stray user code).
+    if work.has_user_macros {
         if had_errors {
             strip_macro_decls_only(ast);
         } else {
             strip_compile_time_decls(ast, interner);
         }
+    } else if work.any_macros {
+        strip_macro_decls_only(ast);
     } else if let Some(root) = ast.packages.first() {
         ast.top_level = root.decls.clone();
     }
@@ -250,25 +267,62 @@ fn is_ffi_attr(ast: &Ast, aid: AttrId, interner: &Interner) -> bool {
         )
 }
 
-fn has_macro_work(ast: &Ast, interner: &Interner) -> bool {
+#[derive(Default)]
+struct MacroWorkSummary {
+    any_macros: bool,
+    has_user_macros: bool,
+    any_non_builtin_uses: bool,
+    any_builtin_derives: bool,
+}
+
+fn classify_macro_work(ast: &Ast, interner: &Interner) -> MacroWorkSummary {
+    let mut work = MacroWorkSummary::default();
     for p in &ast.packages {
+        let is_std = p.import_path.starts_with("std/");
         for &did in &p.decls {
-            if matches!(
-                ast.decl_kind(did),
-                DeclKind::Macro { .. } | DeclKind::MacroCall { .. }
-            ) {
-                return true;
+            match ast.decl_kind(did) {
+                DeclKind::Macro { .. } => {
+                    work.any_macros = true;
+                    if !is_std {
+                        work.has_user_macros = true;
+                    }
+                    continue;
+                }
+                DeclKind::MacroCall { .. } => {
+                    work.any_non_builtin_uses = true;
+                }
+                _ => {}
             }
             for &aid in ast.attr_slice(ast.decl_attrs(did)) {
-                if !is_ffi_attr(ast, aid, interner) {
-                    return true;
+                if is_ffi_attr(ast, aid, interner) {
+                    continue;
+                }
+                let apkg = ast.attrs.pkg()[aid.index()];
+                let aname = interner.resolve(ast.attrs.name()[aid.index()]);
+                if apkg.is_none() && aname == "derive" {
+                    if let AttrKind::List(arg_range) = ast.attrs.kind()[aid.index()] {
+                        for &arg_id in ast.attr_arg_slice(arg_range) {
+                            if let Some((dpkg, dname_sym, _)) = ast.attr_arg_as_path(arg_id)
+                                && dpkg.is_none()
+                                && matches!(interner.resolve(dname_sym), "Clone" | "Eq")
+                            {
+                                work.any_builtin_derives = true;
+                            } else {
+                                work.any_non_builtin_uses = true;
+                            }
+                        }
+                    } else {
+                        work.any_non_builtin_uses = true;
+                    }
+                } else {
+                    work.any_non_builtin_uses = true;
                 }
             }
             if let DeclKind::ExternBlock { items, .. } = ast.decl_kind(did) {
                 for &item_id in ast.decl_slice(items) {
                     for &aid in ast.attr_slice(ast.decl_attrs(item_id)) {
                         if !is_ffi_attr(ast, aid, interner) {
-                            return true;
+                            work.any_non_builtin_uses = true;
                         }
                     }
                 }
@@ -277,15 +331,17 @@ fn has_macro_work(ast: &Ast, interner: &Interner) -> bool {
     }
     for &sk in ast.stmts.kind() {
         if matches!(sk, StmtKind::MacroCall { .. }) {
-            return true;
+            work.any_non_builtin_uses = true;
+            break;
         }
     }
     for &ek in ast.exprs.kind() {
         if matches!(ek, ExprKind::MacroCall { .. }) {
-            return true;
+            work.any_non_builtin_uses = true;
+            break;
         }
     }
-    false
+    work
 }
 
 fn validate_macro_decl_attrs(
@@ -756,6 +812,38 @@ impl<'a> Expander<'a> {
                     return None;
                 }
             }
+        } else if self.macro_defs.contains_key(&(from_pkg, name)) {
+            from_pkg
+        } else if ctx == InvokeContext::Derive && is_exported(self.interner.resolve(name)) {
+            // Unqualified `#[derive(Name)]`: if not shadowed locally, check imported `std/*`
+            // packages first, then any loaded `std/*` package (e.g. auto-loaded `std/fmt`).
+            let origin = self.ast.resolve_origin_file(name_span.file);
+            let mut found_std: Option<PkgId> = None;
+            if let Some(imports) = self.file_imports.get(&origin) {
+                for &imp_pkg in imports.values() {
+                    if self.ast.packages[imp_pkg.index()]
+                        .import_path
+                        .starts_with("std/")
+                        && let Some(def) = self.macro_defs.get(&(imp_pkg, name))
+                        && def.kind == MacroKind::Derive
+                    {
+                        found_std = Some(imp_pkg);
+                        break;
+                    }
+                }
+            }
+            if found_std.is_none() {
+                for p in &self.ast.packages {
+                    if p.import_path.starts_with("std/")
+                        && let Some(def) = self.macro_defs.get(&(p.id, name))
+                        && def.kind == MacroKind::Derive
+                    {
+                        found_std = Some(p.id);
+                        break;
+                    }
+                }
+            }
+            found_std.unwrap_or(from_pkg)
         } else {
             from_pkg
         };
@@ -1473,7 +1561,10 @@ impl<'a> Expander<'a> {
         };
 
         match node {
-            HostNode::Decls(decls) => Some(decls),
+            HostNode::Decls(decls)
+            | HostNode::Multi {
+                decls: Some(decls), ..
+            } => Some(decls),
             HostNode::Decl(d) => Some(vec![d]),
             _ => {
                 let name_s = self.interner.resolve(attr_name);
@@ -1541,9 +1632,12 @@ impl<'a> Expander<'a> {
             &[1],
             None,
         )?;
-        match node {
-            HostNode::Decls(decls) => Some(decls),
-            HostNode::Decl(d) => Some(vec![d]),
+        let decls = match node {
+            HostNode::Decls(decls)
+            | HostNode::Multi {
+                decls: Some(decls), ..
+            } => decls,
+            HostNode::Decl(d) => vec![d],
             _ => {
                 let dname = self.interner.resolve(name);
                 self.diagnostics.push(
@@ -1553,9 +1647,40 @@ impl<'a> Expander<'a> {
                     .with_code("E0272")
                     .with_label(attr_span, "expected declarations AST"),
                 );
-                None
+                return None;
+            }
+        };
+
+        // When a `std/*` derive macro (e.g. `std/fmt.Debug`) expands into another package,
+        // attach a synthetic per-file import scoped to each generated expansion `FileId` so
+        // generated code like `impl fmt.Debug` resolves cleanly without polluting the user file.
+        if from_pkg != def.def_pkg
+            && self.ast.packages[def.def_pkg.index()]
+                .import_path
+                .starts_with("std/")
+        {
+            let std_path = self.ast.packages[def.def_pkg.index()].import_path.clone();
+            let std_alias = self.pkg_names[def.def_pkg.index()];
+            let path_sym = self.interner.intern(&std_path);
+            let mut seen_files = std::collections::HashSet::new();
+            for &gdid in &decls {
+                let exp_file = self.ast.decl_span(gdid).file;
+                if seen_files.insert(exp_file) {
+                    let sp = Span::new(exp_file, 0, 0);
+                    let imp_id = self.ast.push_import(
+                        Some(std_alias),
+                        sp,
+                        path_sym,
+                        sp,
+                        sp,
+                        SyntaxContext::ROOT,
+                    );
+                    self.ast.packages[from_pkg.index()].imports.push(imp_id);
+                }
             }
         }
+
+        Some(decls)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1587,7 +1712,10 @@ impl<'a> Expander<'a> {
         let node =
             self.invoke_macro_jit(&def, call_span, call_ctx, None, initial, &handles, None)?;
         match node {
-            HostNode::Decls(decls) => Some(decls),
+            HostNode::Decls(decls)
+            | HostNode::Multi {
+                decls: Some(decls), ..
+            } => Some(decls),
             HostNode::Decl(d) => Some(vec![d]),
             _ => {
                 let mname = self.interner.resolve(name);
@@ -1633,7 +1761,11 @@ impl<'a> Expander<'a> {
                     return;
                 };
                 match node {
-                    HostNode::Stmt(new_sid) => {
+                    HostNode::Stmt(new_sid)
+                    | HostNode::Multi {
+                        stmt: Some(new_sid),
+                        ..
+                    } => {
                         let k = self.ast.stmt_kind(new_sid);
                         let sp = self.ast.stmt_span(new_sid);
                         let cx = self.ast.stmt_context(new_sid);
@@ -1642,7 +1774,12 @@ impl<'a> Expander<'a> {
                         self.ast.stmts.context_mut()[stmt_id.index()] = cx;
                         self.total_expansions += 1;
                     }
-                    HostNode::Expr(new_eid) => {
+                    HostNode::Expr(new_eid)
+                    | HostNode::Multi {
+                        stmt: None,
+                        expr: Some(new_eid),
+                        ..
+                    } => {
                         let sp = self.ast.expr_span(new_eid);
                         let cx = self.ast.expr_context(new_eid);
                         self.ast.stmts.kind_mut()[stmt_id.index()] = StmtKind::Expr(new_eid);
@@ -1847,7 +1984,11 @@ impl<'a> Expander<'a> {
                     return;
                 };
                 match node {
-                    HostNode::Expr(new_eid) => {
+                    HostNode::Expr(new_eid)
+                    | HostNode::Multi {
+                        expr: Some(new_eid),
+                        ..
+                    } => {
                         let k = self.ast.expr_kind(new_eid);
                         let sp = self.ast.expr_span(new_eid);
                         let cx = self.ast.expr_context(new_eid);
@@ -2007,6 +2148,14 @@ impl<'a> Expander<'a> {
                     self.expand_type(pkg_id, rt);
                 }
                 self.expand_stmt(pkg_id, body);
+            }
+            ExprKind::Quote { parts, .. } => {
+                let pids = self.ast.quote_part_slice(parts).to_vec();
+                for pid in pids {
+                    if let mink_ast::QuotePartKind::Unquote(expr) = self.ast.quote_part_kind(pid) {
+                        self.expand_expr(pkg_id, expr);
+                    }
+                }
             }
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
@@ -2484,6 +2633,14 @@ impl<'a> Expander<'a> {
                 .find_map(|&pid| self.first_unexpanded_in_type(self.ast.params.ty()[pid.index()]))
                 .or_else(|| return_type.and_then(|rt| self.first_unexpanded_in_type(rt)))
                 .or_else(|| self.first_unexpanded_in_stmt(body)),
+            ExprKind::Quote { parts, .. } => {
+                self.ast.quote_part_slice(parts).iter().find_map(|&pid| {
+                    match self.ast.quote_part_kind(pid) {
+                        mink_ast::QuotePartKind::Unquote(e) => self.first_unexpanded_in_expr(e),
+                        mink_ast::QuotePartKind::Literal(_) => None,
+                    }
+                })
+            }
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)

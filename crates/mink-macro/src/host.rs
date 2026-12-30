@@ -10,11 +10,12 @@ use std::ptr;
 
 use mink_ast::{
     Ast, AttrId, AttrKind, DeclId, DeclKind, ExprId, ExprKind, IdxRange, ParamId, ReceiverKind,
-    StmtId, TypeParamId,
+    StmtId, StmtKind, TypeParamId,
 };
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
+use mink_lexer::TokenKind;
 use mink_parser::SpliceNode;
-use mink_rt::{MinkString, mink_rt_alloc};
+use mink_rt::{MinkSlice, MinkString, mink_rt_alloc};
 use mink_span::{Interner, SourceMap, Span, Symbol, SyntaxContext};
 
 use crate::clone_ast::{clone_decl, clone_expr, clone_stmt};
@@ -25,6 +26,13 @@ pub(crate) enum HostNode {
     Stmt(StmtId),
     Decl(DeclId),
     Decls(Vec<DeclId>),
+    /// Context-agnostic fragment parsed by `quote { ... }` that may validly
+    /// expand into multiple syntactic categories depending on use site.
+    Multi {
+        expr: Option<ExprId>,
+        stmt: Option<StmtId>,
+        decls: Option<Vec<DeclId>>,
+    },
     /// Named key-value argument from a 2-arg `#[attr_macro]` invocation, e.g. `method = "GET"`.
     AttrKv {
         key: Symbol,
@@ -268,6 +276,7 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
                 ExprKind::Closure { .. } => "closure",
                 ExprKind::GenericInst { .. } => "generic_inst",
                 ExprKind::MacroCall { .. } => "macro_call",
+                ExprKind::Quote { .. } => "quote",
                 ExprKind::Recv(_) => "recv",
                 ExprKind::Try(_) => "try",
                 ExprKind::Spread(_) => "spread",
@@ -293,6 +302,17 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_kind(handle: i64, out: *mut MinkS
             }
             .to_owned(),
             HostNode::Decls(_) => "decls".to_owned(),
+            HostNode::Multi { expr, stmt, decls } => {
+                if decls.is_some() {
+                    "decls".to_owned()
+                } else if stmt.is_some() {
+                    "stmt".to_owned()
+                } else if expr.is_some() {
+                    "expr".to_owned()
+                } else {
+                    "invalid".to_owned()
+                }
+            }
             HostNode::AttrKv { .. } => "attr_kv".to_owned(),
         }
     });
@@ -328,6 +348,35 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_name(handle: i64, out: *mut MinkS
                 | DeclKind::Macro { name, .. } => interner.resolve(name).to_owned(),
                 _ => String::new(),
             },
+            HostNode::Multi { expr, decls, .. } => {
+                if let Some(eid) = expr {
+                    match ast.expr_kind(*eid) {
+                        ExprKind::Ident(s) => interner.resolve(s).to_owned(),
+                        ExprKind::StructLit { name, .. } => interner.resolve(name).to_owned(),
+                        ExprKind::Field { field, .. } => interner.resolve(field).to_owned(),
+                        ExprKind::MethodCall { method, .. } => interner.resolve(method).to_owned(),
+                        _ => String::new(),
+                    }
+                } else if let Some(dids) = decls
+                    && dids.len() == 1
+                {
+                    match ast.decl_kind(dids[0]) {
+                        DeclKind::Struct { name, .. }
+                        | DeclKind::Enum { name, .. }
+                        | DeclKind::TypeAlias { name, .. }
+                        | DeclKind::Newtype { name, .. }
+                        | DeclKind::Interface { name, .. }
+                        | DeclKind::Func { name, .. }
+                        | DeclKind::ExternFunc { name, .. }
+                        | DeclKind::Const { name, .. }
+                        | DeclKind::Var { name, .. }
+                        | DeclKind::Macro { name, .. } => interner.resolve(name).to_owned(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                }
+            }
             HostNode::AttrKv { key, .. } => interner.resolve(*key).to_owned(),
             HostNode::Stmt(_) | HostNode::Decls(_) => String::new(),
         }
@@ -352,6 +401,20 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_text(handle: i64, out: *mut MinkS
                 .map(|&d| ast.format_decl_source(d, interner))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            HostNode::Multi { expr, stmt, decls } => {
+                if let Some(eid) = expr {
+                    ast.format_expr_source(*eid, interner)
+                } else if let Some(sid) = stmt {
+                    ast.format_stmt_source(*sid, interner)
+                } else if let Some(dids) = decls {
+                    dids.iter()
+                        .map(|&d| ast.format_decl_source(d, interner))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                }
+            }
             HostNode::AttrKv { value, .. } => ast.format_expr_source(*value, interner),
         }
     });
@@ -909,29 +972,397 @@ pub(crate) unsafe extern "C" fn mink_macro_ast_str_value(handle: i64, out: *mut 
     unsafe { write_mink_string(&val_s, out) };
 }
 
+fn splice_handle_to_marker(st: &mut MacroHostState, handle: i64) -> String {
+    let splice_node = match st.get_node(handle).cloned() {
+        Some(HostNode::Expr(eid)) => SpliceNode::Expr(clone_expr(st.ast_mut(), eid)),
+        Some(HostNode::Stmt(sid)) => SpliceNode::Stmt(clone_stmt(st.ast_mut(), sid)),
+        Some(HostNode::Decl(did)) => SpliceNode::Decl(clone_decl(st.ast_mut(), did)),
+        Some(HostNode::Decls(dids)) => {
+            let cloned = dids
+                .into_iter()
+                .map(|d| clone_decl(st.ast_mut(), d))
+                .collect();
+            SpliceNode::Decls(cloned)
+        }
+        Some(HostNode::Multi { expr, stmt, decls }) => SpliceNode::Multi {
+            expr: expr.map(|e| clone_expr(st.ast_mut(), e)),
+            stmt: stmt.map(|s| clone_stmt(st.ast_mut(), s)),
+            decls: decls.map(|ds| {
+                ds.into_iter()
+                    .map(|d| clone_decl(st.ast_mut(), d))
+                    .collect()
+            }),
+        },
+        Some(HostNode::AttrKv { .. }) | None => return String::new(),
+    };
+    let idx = st.splices.len();
+    let placeholder = format!("__mink_ast_splice_{idx}__");
+    let sym = st.interner_mut().intern(&placeholder);
+    st.splices.insert(sym, splice_node);
+    placeholder
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn mink_macro_ast_splice(handle: i64, out: *mut MinkString) {
-    let marker = with_state(|st| {
-        let splice_node = match st.get_node(handle).cloned() {
-            Some(HostNode::Expr(eid)) => SpliceNode::Expr(clone_expr(st.ast_mut(), eid)),
-            Some(HostNode::Stmt(sid)) => SpliceNode::Stmt(clone_stmt(st.ast_mut(), sid)),
-            Some(HostNode::Decl(did)) => SpliceNode::Decl(clone_decl(st.ast_mut(), did)),
-            Some(HostNode::Decls(dids)) => {
-                let cloned = dids
-                    .into_iter()
-                    .map(|d| clone_decl(st.ast_mut(), d))
-                    .collect();
-                SpliceNode::Decls(cloned)
-            }
-            Some(HostNode::AttrKv { .. }) | None => return String::new(),
-        };
-        let idx = st.splices.len();
-        let placeholder = format!("__mink_ast_splice_{idx}__");
-        let sym = st.interner_mut().intern(&placeholder);
-        st.splices.insert(sym, splice_node);
-        placeholder
-    });
+    let marker = with_state(|st| splice_handle_to_marker(st, handle));
     unsafe { write_mink_string(&marker, out) };
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn mink_macro_quote_splice_slice(
+    slice_ptr: *const MinkSlice,
+    out: *mut MinkString,
+) {
+    // Copy handles out of GC-managed slice memory BEFORE allocating the output MinkString.
+    let handles: Vec<i64> = if slice_ptr.is_null() {
+        Vec::new()
+    } else {
+        let s = unsafe { *slice_ptr };
+        if s.ptr.is_null() || s.len <= 0 {
+            Vec::new()
+        } else {
+            let len = s.len as usize;
+            let raw = unsafe { std::slice::from_raw_parts(s.ptr as *const i64, len) };
+            raw.to_vec()
+        }
+    };
+    let joined = with_state(|st| {
+        let mut markers = Vec::with_capacity(handles.len());
+        for h in handles {
+            let m = splice_handle_to_marker(st, h);
+            if !m.is_empty() {
+                markers.push(m);
+            }
+        }
+        markers.join("\n")
+    });
+    unsafe { write_mink_string(&joined, out) };
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn mink_macro_quote_fmt_float(val: f64, out: *mut MinkString) {
+    if !val.is_finite() {
+        with_state(|st| {
+            st.errors.push(
+                "cannot unquote non-finite float value (NaN or Inf) inside `quote` block"
+                    .to_owned(),
+            );
+        });
+        unsafe { write_mink_string("0.0", out) };
+        return;
+    }
+    let mut s = val.to_string();
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.push_str(".0");
+    }
+    unsafe { write_mink_string(&s, out) };
+}
+
+fn unwrap_single_stmt(ast: &Ast, sid: StmtId) -> StmtId {
+    if let StmtKind::Block(range) = ast.stmt_kind(sid)
+        && range.len == 1
+    {
+        ast.stmt_slice(range)[0]
+    } else {
+        sid
+    }
+}
+
+fn splice_to_host_node(ast: &mut Ast, splice: SpliceNode) -> HostNode {
+    match splice {
+        SpliceNode::Expr(eid) => HostNode::Expr(clone_expr(ast, eid)),
+        SpliceNode::Stmt(sid) => HostNode::Stmt(clone_stmt(ast, sid)),
+        SpliceNode::Decl(did) => HostNode::Decl(clone_decl(ast, did)),
+        SpliceNode::Decls(dids) => {
+            HostNode::Decls(dids.into_iter().map(|d| clone_decl(ast, d)).collect())
+        }
+        SpliceNode::Multi { expr, stmt, decls } => HostNode::Multi {
+            expr: expr.map(|e| clone_expr(ast, e)),
+            stmt: stmt.map(|s| clone_stmt(ast, s)),
+            decls: decls.map(|ds| ds.into_iter().map(|d| clone_decl(ast, d)).collect()),
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn mink_macro_quote_parse(src: *const MinkString) -> i64 {
+    let text = unsafe { read_mink_string(src) };
+    with_state(|st| {
+        let file_id = st.sources_mut().add_file("<macro expansion>", &text);
+        let ctx = st.expansion_ctx;
+        let call_span = st.call_site_span;
+        let splices = st.splices.clone();
+        let (ast, interner) = st.ast_and_interner_mut();
+        ast.record_expansion_file(file_id, call_span.file);
+
+        let mut lex_diags = DiagnosticBag::new();
+        let tokens = mink_lexer::lex(file_id, &text, interner, &mut lex_diags);
+        let raw_kinds = tokens.kind();
+        let mut start = 0usize;
+        let mut end = raw_kinds.len();
+        while end > start && matches!(raw_kinds[end - 1], TokenKind::Eof | TokenKind::Semi) {
+            end -= 1;
+        }
+        while start < end && raw_kinds[start] == TokenKind::Semi {
+            start += 1;
+        }
+        let toks = &raw_kinds[start..end];
+
+        // 1. Empty `quote {}`: valid as both empty declarations and empty statement block.
+        if toks.is_empty() {
+            let empty_stmt = ast.push_stmt(
+                StmtKind::Block(IdxRange::EMPTY),
+                Span::new(file_id, 0, 0),
+                ctx,
+            );
+            return st.alloc_node(HostNode::Multi {
+                expr: None,
+                stmt: Some(empty_stmt),
+                decls: Some(Vec::new()),
+            });
+        }
+
+        // 2. Single-splice passthrough (`quote { $x }`): preserve exact underlying AST node.
+        if toks.len() == 1
+            && let TokenKind::Ident(sym) = toks[0]
+            && let Some(splice) = splices.get(&sym).cloned()
+        {
+            let host_node = splice_to_host_node(ast, splice);
+            return st.alloc_node(host_node);
+        }
+
+        let first = toks[0];
+        let second = toks.get(1).copied();
+
+        let is_unambiguous_decl = matches!(
+            first,
+            TokenKind::Hash
+                | TokenKind::Type
+                | TokenKind::Impl
+                | TokenKind::Extern
+                | TokenKind::Macro
+        ) || (first == TokenKind::Fn
+            && matches!(second, Some(TokenKind::Ident(_))))
+            || matches!(
+                first,
+                TokenKind::Ident(sym)
+                    if matches!(
+                        splices.get(&sym),
+                        Some(SpliceNode::Decl(_) | SpliceNode::Decls(_))
+                    )
+            );
+
+        if is_unambiguous_decl {
+            let mut local_diags = DiagnosticBag::new();
+            let decls = mink_parser::parse_decls_fragment(
+                file_id,
+                &text,
+                ctx,
+                &splices,
+                ast,
+                interner,
+                &mut local_diags,
+            );
+            for d in local_diags.iter() {
+                st.diagnostics_mut().push(
+                    d.clone()
+                        .with_secondary_label(call_span, "in this macro expansion"),
+                );
+            }
+            return st.alloc_node(HostNode::Decls(decls));
+        }
+
+        let is_macro_call_start = (matches!(first, TokenKind::Ident(_))
+            && second == Some(TokenKind::Bang)
+            && toks.get(2) == Some(&TokenKind::LParen))
+            || (matches!(first, TokenKind::Ident(_))
+                && second == Some(TokenKind::Dot)
+                && matches!(toks.get(2), Some(TokenKind::Ident(_)))
+                && toks.get(3) == Some(&TokenKind::Bang)
+                && toks.get(4) == Some(&TokenKind::LParen));
+
+        let is_dual_starter = matches!(first, TokenKind::Const | TokenKind::Var)
+            || is_macro_call_start
+            || matches!(
+                first,
+                TokenKind::Ident(sym)
+                    if matches!(
+                        splices.get(&sym),
+                        Some(SpliceNode::Multi { decls: Some(_), .. })
+                    )
+            );
+
+        if is_dual_starter {
+            let mut decl_diags = DiagnosticBag::new();
+            let parsed_decls = mink_parser::parse_decls_fragment(
+                file_id,
+                &text,
+                ctx,
+                &splices,
+                ast,
+                interner,
+                &mut decl_diags,
+            );
+            let decls_ok = if !decl_diags.has_errors() {
+                Some(parsed_decls)
+            } else {
+                None
+            };
+
+            let mut stmt_diags = DiagnosticBag::new();
+            let parsed_stmt = mink_parser::parse_stmts_fragment(
+                file_id,
+                &text,
+                ctx,
+                &splices,
+                ast,
+                interner,
+                &mut stmt_diags,
+            );
+            let stmt_ok = if !stmt_diags.has_errors() {
+                Some(unwrap_single_stmt(ast, parsed_stmt))
+            } else {
+                None
+            };
+
+            let expr_ok = if is_macro_call_start
+                || matches!(
+                    first,
+                    TokenKind::Ident(sym)
+                        if matches!(
+                            splices.get(&sym),
+                            Some(SpliceNode::Multi { expr: Some(_), .. })
+                        )
+                ) {
+                let mut expr_diags = DiagnosticBag::new();
+                let parsed_expr = mink_parser::parse_expr_fragment(
+                    file_id,
+                    &text,
+                    ctx,
+                    &splices,
+                    ast,
+                    interner,
+                    &mut expr_diags,
+                );
+                if !expr_diags.has_errors() {
+                    Some(parsed_expr)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let count = usize::from(decls_ok.is_some())
+                + usize::from(stmt_ok.is_some())
+                + usize::from(expr_ok.is_some());
+            if count > 1 {
+                return st.alloc_node(HostNode::Multi {
+                    expr: expr_ok,
+                    stmt: stmt_ok,
+                    decls: decls_ok,
+                });
+            }
+            if let Some(d) = decls_ok {
+                return st.alloc_node(HostNode::Decls(d));
+            }
+            if let Some(s) = stmt_ok {
+                return st.alloc_node(HostNode::Stmt(s));
+            }
+            if let Some(e) = expr_ok {
+                return st.alloc_node(HostNode::Expr(e));
+            }
+
+            let chosen = if matches!(first, TokenKind::Const | TokenKind::Var) {
+                &decl_diags
+            } else {
+                &stmt_diags
+            };
+            for d in chosen.iter() {
+                st.diagnostics_mut().push(
+                    d.clone()
+                        .with_secondary_label(call_span, "in this macro expansion"),
+                );
+            }
+            return st.alloc_node(HostNode::Decls(Vec::new()));
+        }
+
+        let is_unambiguous_stmt = matches!(
+            first,
+            TokenKind::Return
+                | TokenKind::If
+                | TokenKind::For
+                | TokenKind::Match
+                | TokenKind::Select
+                | TokenKind::Go
+                | TokenKind::Defer
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::LBrace
+        ) || matches!(
+            first,
+            TokenKind::Ident(sym) if matches!(splices.get(&sym), Some(SpliceNode::Stmt(_)))
+        );
+
+        if is_unambiguous_stmt {
+            let mut local_diags = DiagnosticBag::new();
+            let sid = mink_parser::parse_stmts_fragment(
+                file_id,
+                &text,
+                ctx,
+                &splices,
+                ast,
+                interner,
+                &mut local_diags,
+            );
+            let node_sid = unwrap_single_stmt(ast, sid);
+            for d in local_diags.iter() {
+                st.diagnostics_mut().push(
+                    d.clone()
+                        .with_secondary_label(call_span, "in this macro expansion"),
+                );
+            }
+            return st.alloc_node(HostNode::Stmt(node_sid));
+        }
+
+        // Default: try expression first, then fall back to statements.
+        let mut expr_diags = DiagnosticBag::new();
+        let eid = mink_parser::parse_expr_fragment(
+            file_id,
+            &text,
+            ctx,
+            &splices,
+            ast,
+            interner,
+            &mut expr_diags,
+        );
+        if !expr_diags.has_errors() {
+            return st.alloc_node(HostNode::Expr(eid));
+        }
+
+        let mut stmt_diags = DiagnosticBag::new();
+        let sid = mink_parser::parse_stmts_fragment(
+            file_id,
+            &text,
+            ctx,
+            &splices,
+            ast,
+            interner,
+            &mut stmt_diags,
+        );
+        if !stmt_diags.has_errors() {
+            let node_sid = unwrap_single_stmt(ast, sid);
+            return st.alloc_node(HostNode::Stmt(node_sid));
+        }
+
+        for d in expr_diags.iter() {
+            st.diagnostics_mut().push(
+                d.clone()
+                    .with_secondary_label(call_span, "in this macro expansion"),
+            );
+        }
+        st.alloc_node(HostNode::Expr(eid))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1208,6 +1639,18 @@ pub fn host_jit_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "mink_macro_int_to_string",
             mink_macro_int_to_string as *const u8,
+        ),
+        (
+            "mink_macro_quote_parse",
+            mink_macro_quote_parse as *const u8,
+        ),
+        (
+            "mink_macro_quote_splice_slice",
+            mink_macro_quote_splice_slice as *const u8,
+        ),
+        (
+            "mink_macro_quote_fmt_float",
+            mink_macro_quote_fmt_float as *const u8,
         ),
     ]
 }

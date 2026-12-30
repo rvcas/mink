@@ -267,6 +267,7 @@ pub(crate) struct FnChecker<'a, 'b> {
     type_var_spans: Vec<Span>,
     loop_stack: Vec<LoopEntry>,
     touched_exprs: Vec<ExprId>,
+    quote_exprs: Vec<ExprId>,
     rune_lit_exprs: Vec<(ExprId, u32)>,
     pub(crate) rune_lit_pats: Vec<(PatternId, u32, TyId)>,
     pub(crate) int_lit_pats: Vec<DeferredIntLitPat>,
@@ -314,6 +315,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             type_var_spans: Vec::new(),
             loop_stack: Vec::new(),
             touched_exprs: Vec::new(),
+            quote_exprs: Vec::new(),
             rune_lit_exprs: Vec::new(),
             rune_lit_pats: Vec::new(),
             int_lit_pats: Vec::new(),
@@ -771,6 +773,56 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     }
                 }
             }
+        }
+
+        for qid in std::mem::take(&mut self.quote_exprs) {
+            let mink_ast::ExprKind::Quote { parts, .. } = self.pkg.ast.expr_kind(qid) else {
+                continue;
+            };
+            let part_ids = self.pkg.ast.quote_part_slice(parts);
+            let mut convs = Vec::new();
+            for &pid in part_ids {
+                let mink_ast::QuotePartKind::Unquote(uexpr) = self.pkg.ast.quote_part_kind(pid)
+                else {
+                    continue;
+                };
+                let final_ty = self.pkg.expr_types[uexpr.index()];
+                let peeled = self.peel_ty(final_ty);
+                let peeled_kind = self.pkg.types.kind(peeled).clone();
+                let conv = match peeled_kind {
+                    TyKind::Ast => crate::QuoteSpliceConv::Ast,
+                    TyKind::Slice(elem) if self.peel_ty(elem) == TyId::AST => {
+                        crate::QuoteSpliceConv::AstSlice
+                    }
+                    TyKind::String => crate::QuoteSpliceConv::String,
+                    TyKind::Bool => crate::QuoteSpliceConv::Bool,
+                    TyKind::Int | TyKind::I8 | TyKind::I16 | TyKind::I32 | TyKind::I64 => {
+                        crate::QuoteSpliceConv::SignedInt
+                    }
+                    TyKind::Uint | TyKind::U8 | TyKind::U16 | TyKind::U32 | TyKind::U64 => {
+                        crate::QuoteSpliceConv::UnsignedInt
+                    }
+                    TyKind::F32 | TyKind::F64 => crate::QuoteSpliceConv::Float,
+                    TyKind::Error => crate::QuoteSpliceConv::String,
+                    _ => {
+                        let uspan = self.pkg.ast.expr_span(uexpr);
+                        let ts = self.pkg.ty_name(final_ty);
+                        self.pkg.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot unquote value of type `{ts}` inside `quote` block"
+                            ))
+                            .with_code("E0278")
+                            .with_label(
+                                uspan,
+                                "unquote supports `Ast`, `[]Ast`, `string`, `bool`, integer, and float values",
+                            ),
+                        );
+                        crate::QuoteSpliceConv::String
+                    }
+                };
+                convs.push(conv);
+            }
+            self.pkg.expr_quote_splices[qid.index()] = Some(convs);
         }
 
         for (eid, cp) in std::mem::take(&mut self.rune_lit_exprs) {
@@ -4513,6 +4565,38 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         .with_label(name_span, "macro was not expanded"),
                 );
                 TyId::ERROR
+            }
+            ExprKind::Quote { kind, parts } => {
+                let span = self.pkg.ast.expr_span(id);
+                let unquotes: Vec<ExprId> = self
+                    .pkg
+                    .ast
+                    .quote_part_slice(parts)
+                    .iter()
+                    .filter_map(|&pid| match self.pkg.ast.quote_part_kind(pid) {
+                        mink_ast::QuotePartKind::Unquote(e) => Some(e),
+                        mink_ast::QuotePartKind::Literal(_) => None,
+                    })
+                    .collect();
+                if !self.pkg.macro_mode {
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`{}` expression can only be used inside a `macro`",
+                            kind.as_str()
+                        ))
+                        .with_code("E0276")
+                        .with_label(span, "not available at runtime"),
+                    );
+                    for uexpr in unquotes {
+                        let _ = self.check_expr(uexpr, None);
+                    }
+                    return TyId::ERROR;
+                }
+                for uexpr in unquotes {
+                    let _ = self.check_expr(uexpr, None);
+                }
+                self.quote_exprs.push(id);
+                TyId::AST
             }
             ExprKind::Recv(inner) => {
                 let ch_ty = self.check_expr(inner, None);
@@ -10618,7 +10702,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                             }
                             return TyId::ERROR;
                         }
-                        let param_tys = intrinsic.param_tys();
+                        let param_tys = intrinsic.param_tys(&mut self.pkg.types);
                         if arg_ids.len() != param_tys.len() {
                             self.pkg.diagnostics.push(
                                 Diagnostic::error(format!(

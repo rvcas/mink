@@ -42,6 +42,7 @@ define_id!(SelectArmId);
 define_id!(TypeId);
 define_id!(StmtId);
 define_id!(ExprId);
+define_id!(QuotePartId);
 
 /// Compact `(start, len)` slice into one of the AST's contiguous child pools.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -683,6 +684,47 @@ pub struct StmtNode {
     pub context: SyntaxContext,
 }
 
+/// Target grammar production for a compile-time quasi-quote expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteKind {
+    /// `quote_expr { ... }` -> `MacroIntrinsic::AstParseExpr`
+    Expr,
+    /// `quote_stmt { ... }` -> `MacroIntrinsic::AstParseStmt`
+    Stmt,
+    /// `quote_decls { ... }` -> `MacroIntrinsic::AstParseDecls`
+    Decls,
+    /// `quote { ... }` -> `MacroIntrinsic::QuoteParse` (`HostNode::Multi`)
+    Auto,
+}
+
+impl QuoteKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expr => "quote_expr",
+            Self::Stmt => "quote_stmt",
+            Self::Decls => "quote_decls",
+            Self::Auto => "quote",
+        }
+    }
+}
+
+/// A single segment inside a quasi-quote block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotePartKind {
+    /// Verbatim Mink source slice (with `$$` already unescaped to `$`).
+    Literal(Symbol),
+    /// Typed unquote interpolation: `$ident` (`ExprKind::Ident`) or `$(expr)`.
+    Unquote(ExprId),
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct QuotePartNode {
+    pub kind: QuotePartKind,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprKind {
     IntLit(u64),
@@ -786,6 +828,10 @@ pub enum ExprKind {
         name_span: Span,
         args: IdxRange<ExprId>,
     },
+    Quote {
+        kind: QuoteKind,
+        parts: IdxRange<QuotePartId>,
+    },
     Recv(ExprId),
     Try(ExprId),
     Spread(ExprId),
@@ -831,6 +877,7 @@ pub struct Ast {
     pub types: Soa<TypeNode>,
     pub stmts: Soa<StmtNode>,
     pub exprs: Soa<ExprNode>,
+    pub quote_parts: Soa<QuotePartNode>,
 
     pub top_level: Vec<DeclId>,
     pub attr_lists: Vec<AttrId>,
@@ -852,6 +899,7 @@ pub struct Ast {
     pub type_lists: Vec<TypeId>,
     pub stmt_lists: Vec<StmtId>,
     pub expr_lists: Vec<ExprId>,
+    pub quote_part_lists: Vec<QuotePartId>,
 }
 
 impl Clone for Ast {
@@ -1048,6 +1096,14 @@ impl Clone for Ast {
                 context: self.exprs.context()[i],
             });
         }
+        let mut quote_parts = Soa::<QuotePartNode>::with_capacity(self.quote_parts.len());
+        for i in 0..self.quote_parts.len() {
+            quote_parts.push(QuotePartNode {
+                kind: self.quote_parts.kind()[i],
+                span: self.quote_parts.span()[i],
+                context: self.quote_parts.context()[i],
+            });
+        }
         Self {
             package_name: self.package_name,
             package_span: self.package_span,
@@ -1073,6 +1129,7 @@ impl Clone for Ast {
             types,
             stmts,
             exprs,
+            quote_parts,
             top_level: self.top_level.clone(),
             attr_lists: self.attr_lists.clone(),
             attr_arg_lists: self.attr_arg_lists.clone(),
@@ -1093,6 +1150,7 @@ impl Clone for Ast {
             type_lists: self.type_lists.clone(),
             stmt_lists: self.stmt_lists.clone(),
             expr_lists: self.expr_lists.clone(),
+            quote_part_lists: self.quote_part_lists.clone(),
         }
     }
 }
@@ -1100,6 +1158,47 @@ impl Clone for Ast {
 impl Ast {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn push_quote_part(
+        &mut self,
+        kind: QuotePartKind,
+        span: Span,
+        context: SyntaxContext,
+    ) -> QuotePartId {
+        let id = QuotePartId(self.quote_parts.len() as u32);
+        self.quote_parts.push(QuotePartNode {
+            kind,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_quote_part_list(&mut self, items: &[QuotePartId]) -> IdxRange<QuotePartId> {
+        let start = self.quote_part_lists.len() as u32;
+        self.quote_part_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    #[inline]
+    pub fn quote_part_slice(&self, range: IdxRange<QuotePartId>) -> &[QuotePartId] {
+        &self.quote_part_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn quote_part_kind(&self, id: QuotePartId) -> QuotePartKind {
+        self.quote_parts.kind()[id.index()]
+    }
+
+    #[inline]
+    pub fn quote_part_span(&self, id: QuotePartId) -> Span {
+        self.quote_parts.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn quote_part_context(&self, id: QuotePartId) -> SyntaxContext {
+        self.quote_parts.context()[id.index()]
     }
 
     /// Records that a synthetic `FileId` created during macro or derive expansion
@@ -2256,6 +2355,46 @@ impl Ast {
                     .map(|&a| self.format_expr_source_inner(a, interner, false))
                     .collect();
                 format!("{qname}!({})", parts.join(", "))
+            }
+            ExprKind::Quote { kind, parts } => {
+                let mut out = format!("{} {{", kind.as_str());
+                let pids = self.quote_part_slice(parts);
+                for (idx, &pid) in pids.iter().enumerate() {
+                    match self.quote_part_kind(pid) {
+                        QuotePartKind::Literal(sym) => {
+                            escape_quote_literal_dollars(interner.resolve(sym), &mut out);
+                        }
+                        QuotePartKind::Unquote(expr) => {
+                            let next_starts_ident = pids.get(idx + 1).is_some_and(|&next_pid| {
+                                matches!(
+                                    self.quote_part_kind(next_pid),
+                                    QuotePartKind::Literal(nsym)
+                                        if interner
+                                            .resolve(nsym)
+                                            .as_bytes()
+                                            .first()
+                                            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                                )
+                            });
+                            if let ExprKind::Ident(sym) = self.expr_kind(expr)
+                                && !next_starts_ident
+                            {
+                                out.push('$');
+                                out.push_str(interner.resolve(sym));
+                            } else {
+                                out.push_str("$(");
+                                out.push_str(&self.format_expr_source_inner(expr, interner, false));
+                                out.push(')');
+                            }
+                        }
+                    }
+                }
+                out.push('}');
+                if disallow_struct_lit {
+                    format!("({out})")
+                } else {
+                    out
+                }
             }
             ExprKind::Recv(inner) => format!(
                 "(<-{})",
@@ -3946,6 +4085,21 @@ impl Ast {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
             }
+            ExprKind::Quote { kind, parts } => {
+                let _ = writeln!(out, "{pad}Quote({})", kind.as_str());
+                let part_pad = "  ".repeat(indent + 1);
+                for &pid in self.quote_part_slice(parts) {
+                    match self.quote_part_kind(pid) {
+                        QuotePartKind::Literal(sym) => {
+                            let _ = writeln!(out, "{part_pad}Literal({:?})", interner.resolve(sym));
+                        }
+                        QuotePartKind::Unquote(expr) => {
+                            let _ = writeln!(out, "{part_pad}Unquote");
+                            self.fmt_expr(expr, interner, indent + 2, out);
+                        }
+                    }
+                }
+            }
             ExprKind::Recv(inner) => {
                 let _ = writeln!(out, "{pad}Recv(<-)");
                 self.fmt_expr(inner, interner, indent + 1, out);
@@ -3960,6 +4114,92 @@ impl Ast {
             }
             ExprKind::Error => {
                 let _ = writeln!(out, "{pad}ExprError");
+            }
+        }
+    }
+}
+
+fn escape_quote_literal_dollars(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < bytes.len() {
+                        let esc = s[i..].chars().next().unwrap();
+                        out.push(esc);
+                        i += esc.len_utf8();
+                    } else if ch == '"' {
+                        break;
+                    }
+                }
+            }
+            b'`' => {
+                out.push('`');
+                i += 1;
+                while i < bytes.len() {
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '`' {
+                        break;
+                    }
+                }
+            }
+            b'\'' => {
+                out.push('\'');
+                i += 1;
+                while i < bytes.len() {
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < bytes.len() {
+                        let esc = s[i..].chars().next().unwrap();
+                        out.push(esc);
+                        i += esc.len_utf8();
+                    } else if ch == '\'' {
+                        break;
+                    }
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() {
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                out.push_str("/*");
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        out.push_str("*/");
+                        i += 2;
+                        break;
+                    }
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            b'$' => {
+                out.push_str("$$");
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
             }
         }
     }

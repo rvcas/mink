@@ -1,0 +1,32 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+type Pair struct {
+    A int
+    B int
+}
+
+macro Bad(x Ast) Ast {
+    p := Pair{A: 1, B: 2}
+    _ = x
+    return quote_expr { $p }
+}
+
+fn Main() int {
+    return Bad!(1)
+}
+
+=== diagnostics ===
+E0278
+
+  × cannot unquote value of type `Pair` inside `quote` block
+    ╭─[test.mink:11:26]
+ 10 │     _ = x
+ 11 │     return quote_expr { $p }
+    ·                          ┬
+    ·                          ╰── unquote supports `Ast`, `[]Ast`, `string`, `bool`, integer, and float values
+ 12 │ }
+    ╰────

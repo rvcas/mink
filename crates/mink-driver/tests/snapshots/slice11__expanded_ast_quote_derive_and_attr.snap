@@ -1,0 +1,61 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+#[derive_macro]
+macro TypeName(item Ast) Ast {
+    name := ast_name(item)
+    lit := "\"" + name + "\""
+    return quote_decls {
+        impl $name {
+            fn TypeName(self) string {
+                return $lit
+            }
+        }
+    }
+}
+
+#[attr_macro]
+macro AddOneResult(item Ast) Ast {
+    name := ast_name(item)
+    body := ast_fn_body(item)
+    return quote_decls {
+        fn $(name)_inner() int $body
+        fn $name() int {
+            return $(name)_inner() + 1
+        }
+    }
+}
+
+#[derive(TypeName)]
+type Widget struct {
+    Id int
+}
+
+#[AddOneResult]
+fn Base() int {
+    return 41
+}
+
+=== expanded_ast ===
+Package main
+  Struct Widget
+    Id int
+  Impl Widget
+    Func TypeName(self) -> string
+      Block
+        Return
+          Str("Widget")
+  Func Base_inner() -> int
+    Block
+      Return
+        Int(41)
+  Func Base() -> int
+    Block
+      Return
+        Binary(+)
+          Call
+            Ident(Base_inner)
+          Int(1)

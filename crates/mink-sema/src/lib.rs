@@ -622,6 +622,19 @@ pub struct VariadicCallInfo {
 
 /// Dense Data-Oriented side-tables produced by semantic analysis and indexed
 /// directly by AST IDs (`DeclId`, `StmtId`, `ExprId`, `PatternId`).
+/// How an unquote expression (`$x` or `$(expr)`) inside a `quote*` block is
+/// converted into source text or a hygienic AST splice placeholder during MIR lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteSpliceConv {
+    Ast,
+    AstSlice,
+    String,
+    Bool,
+    SignedInt,
+    UnsignedInt,
+    Float,
+}
+
 #[derive(Debug)]
 pub struct TypedPackage {
     pub types: TypeArena,
@@ -660,6 +673,7 @@ pub struct TypedPackage {
     pub expr_closures: Vec<Option<FuncId>>,
     pub expr_fmt_calls: Vec<Option<FmtCallInfo>>,
     pub expr_variadic_calls: Vec<Option<VariadicCallInfo>>,
+    pub expr_quote_splices: Vec<Option<Vec<QuoteSpliceConv>>>,
     pub pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub stmt_locals: Vec<Option<LocalId>>,
     pub stmt_multi_locals: Vec<Option<Vec<Option<MultiDeclBinding>>>>,
@@ -673,15 +687,28 @@ pub struct TypedPackage {
 
 impl TypedPackage {
     /// Returns the per-file import map (`alias -> target PkgId`) for `file`,
-    /// resolving synthetic macro/derive expansion files back to their call-site origin.
+    /// preferring synthetic per-file imports on `file` itself before falling
+    /// back to its call-site origin.
     pub fn imports_for_file(&self, ast: &Ast, file: FileId) -> Option<&HashMap<Symbol, PkgId>> {
-        let origin = ast.resolve_origin_file(file);
-        self.file_imports.get(&origin)
+        self.file_imports.get(&file).or_else(|| {
+            let origin = ast.resolve_origin_file(file);
+            self.file_imports.get(&origin)
+        })
     }
 
-    /// Resolves an import alias visible inside `file` to its target [`PkgId`].
+    /// Resolves an import alias visible inside `file` to its target [`PkgId`],
+    /// checking synthetic imports on `file` first and falling back to its origin file.
     pub fn lookup_import(&self, ast: &Ast, file: FileId, alias: Symbol) -> Option<PkgId> {
-        self.imports_for_file(ast, file)?.get(&alias).copied()
+        if let Some(pkg) = self
+            .file_imports
+            .get(&file)
+            .and_then(|m| m.get(&alias))
+            .copied()
+        {
+            return Some(pkg);
+        }
+        let origin = ast.resolve_origin_file(file);
+        self.file_imports.get(&origin)?.get(&alias).copied()
     }
 }
 
@@ -799,6 +826,7 @@ fn check_package_impl(
         expr_closures: checker.expr_closures,
         expr_fmt_calls: checker.expr_fmt_calls,
         expr_variadic_calls: checker.expr_variadic_calls,
+        expr_quote_splices: checker.expr_quote_splices,
         pattern_resolutions: checker.pattern_resolutions,
         stmt_locals: checker.stmt_locals,
         stmt_multi_locals: checker.stmt_multi_locals,
@@ -1027,6 +1055,7 @@ pub(crate) struct PackageChecker<'a> {
     pub(crate) expr_closures: Vec<Option<FuncId>>,
     pub(crate) expr_fmt_calls: Vec<Option<FmtCallInfo>>,
     pub(crate) expr_variadic_calls: Vec<Option<VariadicCallInfo>>,
+    pub(crate) expr_quote_splices: Vec<Option<Vec<QuoteSpliceConv>>>,
     pub(crate) pattern_resolutions: Vec<Option<ResolvedPattern>>,
     pub(crate) stmt_locals: Vec<Option<LocalId>>,
     pub(crate) stmt_multi_locals: Vec<Option<Vec<Option<MultiDeclBinding>>>>,
@@ -1700,6 +1729,14 @@ impl<'a> PackageChecker<'a> {
     }
 
     pub(crate) fn lookup_import(&self, file: FileId, alias: Symbol) -> Option<PkgId> {
+        if let Some(pkg) = self
+            .file_imports
+            .get(&file)
+            .and_then(|m| m.get(&alias))
+            .copied()
+        {
+            return Some(pkg);
+        }
         let origin = self.ast.resolve_origin_file(file);
         self.file_imports.get(&origin)?.get(&alias).copied()
     }
@@ -1875,6 +1912,7 @@ impl<'a> PackageChecker<'a> {
             expr_closures: vec![None; ast.exprs.len()],
             expr_fmt_calls: vec![None; ast.exprs.len()],
             expr_variadic_calls: vec![None; ast.exprs.len()],
+            expr_quote_splices: vec![None; ast.exprs.len()],
             pattern_resolutions: vec![None; ast.patterns.len()],
             stmt_locals: vec![None; ast.stmts.len()],
             stmt_multi_locals: vec![None; ast.stmts.len()],
@@ -9904,6 +9942,21 @@ impl<'a> PackageChecker<'a> {
             | ExprKind::Closure { .. }
             | ExprKind::MacroCall { .. }
             | ExprKind::Error => {}
+            ExprKind::Quote { parts, .. } => {
+                for &pid in self.ast.quote_part_slice(parts) {
+                    if let mink_ast::QuotePartKind::Unquote(expr) = self.ast.quote_part_kind(pid) {
+                        self.walk_global_dep_expr(
+                            expr,
+                            targs,
+                            local_idx,
+                            deps,
+                            visited_funcs,
+                            func_queue,
+                            max_visited,
+                        );
+                    }
+                }
+            }
             ExprKind::GenericInst { base, .. }
             | ExprKind::Field { base, .. }
             | ExprKind::TupleIndex { base, .. } => {

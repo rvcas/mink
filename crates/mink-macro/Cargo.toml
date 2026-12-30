@@ -8,6 +8,7 @@ license.workspace = true
 mink-ast.workspace = true
 mink-codegen.workspace = true
 mink-diagnostics.workspace = true
+mink-lexer.workspace = true
 mink-mir.workspace = true
 mink-mono.workspace = true
 mink-parser.workspace = true

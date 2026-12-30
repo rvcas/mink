@@ -6651,7 +6651,8 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Call { .. }
             | ExprKind::MethodCall { .. }
             | ExprKind::Recv(_)
-            | ExprKind::MacroCall { .. } => true,
+            | ExprKind::MacroCall { .. }
+            | ExprKind::Quote { .. } => true,
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
@@ -7977,8 +7978,271 @@ impl<'a> FnBuilder<'a> {
                 Operand::Place(Place::local(dst))
             }
             ExprKind::Spread(inner) => self.lower_expr_raw(inner),
+            ExprKind::Quote { kind, parts } => self.lower_quote_expr(id, kind, parts),
             ExprKind::SelfType | ExprKind::MacroCall { .. } | ExprKind::Error => {
                 Operand::ConstInt(0, TyId::ERROR)
+            }
+        }
+    }
+
+    fn lower_quote_expr(
+        &mut self,
+        id: ExprId,
+        kind: mink_ast::QuoteKind,
+        parts: mink_ast::IdxRange<mink_ast::QuotePartId>,
+    ) -> Operand {
+        use mink_ast::{QuoteKind, QuotePartKind};
+        use mink_sema::QuoteSpliceConv;
+
+        let part_ids = self.ast.quote_part_slice(parts);
+        let convs = self.typed.expr_quote_splices[id.index()]
+            .as_deref()
+            .unwrap_or(&[]);
+
+        let mut unquote_exprs: Vec<(usize, ExprId, QuoteSpliceConv)> = Vec::new();
+        let mut conv_idx = 0usize;
+        for (pi, &pid) in part_ids.iter().enumerate() {
+            if let QuotePartKind::Unquote(uexpr) = self.ast.quote_part_kind(pid) {
+                let conv = convs
+                    .get(conv_idx)
+                    .copied()
+                    .unwrap_or(QuoteSpliceConv::String);
+                unquote_exprs.push((pi, uexpr, conv));
+                conv_idx += 1;
+            }
+        }
+
+        // Precompute whether any later unquote may mutate aliased state.
+        let mut later_mut = vec![false; part_ids.len()];
+        let mut seen_mut = false;
+        for &(pi, uexpr, _) in unquote_exprs.iter().rev() {
+            later_mut[pi] = seen_mut;
+            if self.expr_may_mutate(uexpr) {
+                seen_mut = true;
+            }
+        }
+
+        let mut pieces: Vec<Operand> = Vec::new();
+        let mut last_literal_ends_with_lt = false;
+        let mut uq_pos = 0usize;
+
+        for (pi, &pid) in part_ids.iter().enumerate() {
+            match self.ast.quote_part_kind(pid) {
+                QuotePartKind::Literal(sym) => {
+                    let s = self.interner.resolve(sym);
+                    last_literal_ends_with_lt = s.as_bytes().last() == Some(&b'<');
+                    let tmp = self.new_temp(TyId::STRING);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(tmp),
+                        rvalue: Rvalue::StrLit(s.to_string()),
+                    });
+                    pieces.push(Operand::Place(Place::local(tmp)));
+                }
+                QuotePartKind::Unquote(uexpr) => {
+                    let conv = unquote_exprs
+                        .get(uq_pos)
+                        .map(|t| t.2)
+                        .unwrap_or(QuoteSpliceConv::String);
+                    uq_pos += 1;
+
+                    // Prevent `a<$n` with `n = -5` from gluing into channel send `a<-5`.
+                    if last_literal_ends_with_lt
+                        && matches!(conv, QuoteSpliceConv::SignedInt | QuoteSpliceConv::Float)
+                    {
+                        let sp_tmp = self.new_temp(TyId::STRING);
+                        self.push_stmt(MirStmt::Assign {
+                            dst: Place::local(sp_tmp),
+                            rvalue: Rvalue::StrLit(" ".to_string()),
+                        });
+                        pieces.push(Operand::Place(Place::local(sp_tmp)));
+                    }
+                    last_literal_ends_with_lt = false;
+
+                    let mut piece = self.lower_quote_splice_to_string(uexpr, conv);
+                    if later_mut[pi] {
+                        piece = self.snapshot_if_aliased_place(piece, TyId::STRING);
+                    }
+                    pieces.push(piece);
+                }
+            }
+        }
+
+        let final_str = if pieces.is_empty() {
+            let empty = self.new_temp(TyId::STRING);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(empty),
+                rvalue: Rvalue::StrLit(String::new()),
+            });
+            Operand::Place(Place::local(empty))
+        } else {
+            let mut acc = pieces[0].clone();
+            for piece in pieces.into_iter().skip(1) {
+                let next_acc = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(next_acc),
+                    rvalue: Rvalue::StrConcat {
+                        lhs: acc,
+                        rhs: piece,
+                    },
+                });
+                acc = Operand::Place(Place::local(next_acc));
+            }
+            acc
+        };
+
+        let parse_kind = match kind {
+            QuoteKind::Expr => MacroIntrinsic::AstParseExpr,
+            QuoteKind::Stmt => MacroIntrinsic::AstParseStmt,
+            QuoteKind::Decls => MacroIntrinsic::AstParseDecls,
+            QuoteKind::Auto => MacroIntrinsic::QuoteParse,
+        };
+        let dst = self.new_temp(TyId::AST);
+        self.push_stmt(MirStmt::Assign {
+            dst: Place::local(dst),
+            rvalue: Rvalue::MacroIntrinsic {
+                kind: parse_kind,
+                args: vec![final_str],
+            },
+        });
+        Operand::Place(Place::local(dst))
+    }
+
+    fn lower_quote_splice_to_string(
+        &mut self,
+        expr: ExprId,
+        conv: mink_sema::QuoteSpliceConv,
+    ) -> Operand {
+        use mink_sema::QuoteSpliceConv;
+
+        match conv {
+            QuoteSpliceConv::String => self.lower_expr(expr),
+            QuoteSpliceConv::Ast => {
+                let val = self.lower_expr(expr);
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::MacroIntrinsic {
+                        kind: MacroIntrinsic::AstSplice,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            QuoteSpliceConv::AstSlice => {
+                let val = self.lower_expr(expr);
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::MacroIntrinsic {
+                        kind: MacroIntrinsic::QuoteSpliceSlice,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            QuoteSpliceConv::Bool => {
+                let cond = self.lower_expr(expr);
+                let dst = self.new_temp(TyId::STRING);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                });
+                self.current = then_bb;
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StrLit("true".to_string()),
+                });
+                self.terminate(Terminator::Goto(join_bb));
+                self.current = else_bb;
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StrLit("false".to_string()),
+                });
+                self.terminate(Terminator::Goto(join_bb));
+                self.current = join_bb;
+                Operand::Place(Place::local(dst))
+            }
+            QuoteSpliceConv::SignedInt => {
+                let src_ty = self.expr_ty(expr);
+                let src_p = self.types.peel_newtype(src_ty);
+                let mut val = self.lower_expr(expr);
+                if src_p != TyId::INT && src_p != TyId::I64 {
+                    let widened = self.new_temp(TyId::INT);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::INT,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtInt,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            QuoteSpliceConv::UnsignedInt => {
+                let src_ty = self.expr_ty(expr);
+                let src_p = self.types.peel_newtype(src_ty);
+                let mut val = self.lower_expr(expr);
+                if src_p != TyId::UINT && src_p != TyId::U64 {
+                    let widened = self.new_temp(TyId::UINT);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::UINT,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::StdIntrinsic {
+                        kind: StdIntrinsic::FmtUint,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
+            }
+            QuoteSpliceConv::Float => {
+                let src_ty = self.expr_ty(expr);
+                let src_p = self.types.peel_newtype(src_ty);
+                let mut val = self.lower_expr(expr);
+                if src_p == TyId::F32 {
+                    let widened = self.new_temp(TyId::F64);
+                    self.push_stmt(MirStmt::Assign {
+                        dst: Place::local(widened),
+                        rvalue: Rvalue::Cast {
+                            operand: val,
+                            src_ty,
+                            dst_ty: TyId::F64,
+                        },
+                    });
+                    val = Operand::Place(Place::local(widened));
+                }
+                let dst = self.new_temp(TyId::STRING);
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(dst),
+                    rvalue: Rvalue::MacroIntrinsic {
+                        kind: MacroIntrinsic::QuoteFmtFloat,
+                        args: vec![val],
+                    },
+                });
+                Operand::Place(Place::local(dst))
             }
         }
     }

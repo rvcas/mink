@@ -951,14 +951,44 @@ fn load_std_packages_with_lookup(
     lookup: impl Fn(&str) -> Option<&'static [(&'static str, &'static str)]>,
 ) {
     let mut loaded: HashSet<String> = ast.packages.iter().map(|p| p.import_path.clone()).collect();
+    let mut pending: Vec<String> = Vec::new();
+
+    // Auto-load standard packages that provide well-known unqualified derives
+    // (e.g. `#[derive(Debug)]` -> `"std/fmt"`).
+    for p in &ast.packages {
+        for &did in &p.decls {
+            for &aid in ast.attr_slice(ast.decl_attrs(did)) {
+                if ast.attrs.pkg()[aid.index()].is_none()
+                    && interner.resolve(ast.attrs.name()[aid.index()]) == "derive"
+                    && let mink_ast::AttrKind::List(arg_range) = ast.attrs.kind()[aid.index()]
+                {
+                    for &arg_id in ast.attr_arg_slice(arg_range) {
+                        if let Some((None, dname_sym, _)) = ast.attr_arg_as_path(arg_id)
+                            && interner.resolve(dname_sym) == "Debug"
+                        {
+                            pending.push("std/fmt".to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut cursor = 0usize;
-    while cursor < ast.packages.len() {
-        let import_ids = ast.packages[cursor].imports.clone();
-        cursor += 1;
-        for imp_id in import_ids {
-            let imp_path = interner
-                .resolve(ast.imports.path()[imp_id.index()])
-                .to_owned();
+    loop {
+        while cursor < ast.packages.len() {
+            let import_ids = ast.packages[cursor].imports.clone();
+            cursor += 1;
+            for imp_id in import_ids {
+                let imp_path = interner
+                    .resolve(ast.imports.path()[imp_id.index()])
+                    .to_owned();
+                pending.push(imp_path);
+            }
+        }
+
+        let mut loaded_any = false;
+        for imp_path in std::mem::take(&mut pending) {
             if loaded.contains(&imp_path) {
                 continue;
             }
@@ -969,6 +999,7 @@ fn load_std_packages_with_lookup(
                 continue;
             }
             loaded.insert(imp_path.clone());
+            loaded_any = true;
             let pkg_id = PkgId(ast.packages.len() as u32);
             ast.packages.push(PackageUnit {
                 id: pkg_id,
@@ -989,6 +1020,10 @@ fn load_std_packages_with_lookup(
                     diagnostics,
                 );
             }
+        }
+
+        if !loaded_any {
+            break;
         }
     }
 }

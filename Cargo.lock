@@ -810,6 +810,7 @@ dependencies = [
  "mink-ast",
  "mink-codegen",
  "mink-diagnostics",
+ "mink-lexer",
  "mink-mir",
  "mink-mono",
  "mink-parser",

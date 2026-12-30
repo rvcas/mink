@@ -1,0 +1,27 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+macro BadFloat() Ast {
+    z := 0.0
+    nan := z / z
+    return quote_expr { $nan }
+}
+
+fn Main() f64 {
+    return BadFloat!()
+}
+
+=== diagnostics ===
+E0274
+
+  × cannot unquote non-finite float value (NaN or Inf) inside `quote` block
+    ╭─[test.mink:10:12]
+  9 │ fn Main() f64 {
+ 10 │     return BadFloat!()
+    ·            ─────┬─────
+    ·                 ╰── error emitted by macro expansion
+ 11 │ }
+    ╰────

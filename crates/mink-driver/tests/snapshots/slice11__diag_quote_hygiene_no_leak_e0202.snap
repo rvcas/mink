@@ -1,0 +1,29 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+macro IntroHidden() Ast {
+    return quote_stmt {
+        hidden_secret := 99
+        _ = hidden_secret
+    }
+}
+
+fn Main() int {
+    IntroHidden!()
+    return hidden_secret
+}
+
+=== diagnostics ===
+E0205
+
+  × cannot find `hidden_secret` in this scope
+    ╭─[test.mink:12:12]
+ 11 │     IntroHidden!()
+ 12 │     return hidden_secret
+    ·            ──────┬──────
+    ·                  ╰── not found in this scope
+ 13 │ }
+    ╰────

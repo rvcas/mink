@@ -880,6 +880,13 @@ impl<'a> Collector<'a> {
             | ExprKind::SelfType
             | ExprKind::MacroCall { .. }
             | ExprKind::Error => {}
+            ExprKind::Quote { parts, .. } => {
+                for &pid in self.ast.quote_part_slice(parts) {
+                    if let mink_ast::QuotePartKind::Unquote(expr) = self.ast.quote_part_kind(pid) {
+                        self.walk_expr(mono_id, type_args, expr);
+                    }
+                }
+            }
             ExprKind::Ident(_) => {
                 if let Some(Resolution::Func(fid)) = self.typed.expr_resolutions[id.index()] {
                     if self.typed.functions[fid.index()].is_extern() {

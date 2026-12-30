@@ -617,6 +617,17 @@ impl SpanCollector<'_> {
                 self.sp(name_span);
                 self.list(&a.expr_lists, args, SpanNode::Expr);
             }
+            ExprKind::Quote { parts, .. } => {
+                for &pid in idx_slice(&a.quote_part_lists, parts) {
+                    let i = pid.index();
+                    self.sp_at(a.quote_parts.span(), i);
+                    if let Some(mink_ast::QuotePartKind::Unquote(expr)) =
+                        a.quote_parts.kind().get(i).copied()
+                    {
+                        self.stack.push(SpanNode::Expr(expr));
+                    }
+                }
+            }
         }
     }
 

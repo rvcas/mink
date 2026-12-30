@@ -1,0 +1,23 @@
+---
+source: crates/mink-driver/tests/slice11.rs
+---
+=== source ===
+package main
+
+fn Main() int {
+    q := quote_expr { 1 + 2 }
+    _ = q
+    return 0
+}
+
+=== diagnostics ===
+E0276
+
+  × `quote_expr` expression can only be used inside a `macro`
+   ╭─[test.mink:4:10]
+ 3 │ fn Main() int {
+ 4 │     q := quote_expr { 1 + 2 }
+   ·          ──────────┬─────────
+   ·                    ╰── not available at runtime
+ 5 │     _ = q
+   ╰────
