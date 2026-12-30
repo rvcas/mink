@@ -790,6 +790,119 @@ pub fn check_root_files_with_extra_sources_and_status(
     finish_pipeline(out, started, status, opt_level)
 }
 
+/// Runs the frontend pipeline (parse → `std/*` + `mink.toml` imports → macro expansion →
+/// semantic analysis) for a directory with optional in-memory file overlays (`path -> text`),
+/// stopping immediately after typechecking (skipping mono/MIR/codegen for fast IDE latency).
+pub fn analyze_frontend_with_overlays(
+    root_dir: &Path,
+    disk_files: &[PathBuf],
+    overlays: &[(PathBuf, String)],
+) -> CompileOutput {
+    let mut sources = SourceMap::new();
+    let mut interner = Interner::new();
+    let mut diagnostics = DiagnosticBag::new();
+    let mut ast = Ast::new();
+
+    let active_project = match mink_manifest::Project::discover_and_load(root_dir) {
+        Some(Ok(proj)) => Some(proj),
+        Some(Err((proj_sources, proj_diags))) => {
+            return CompileOutput {
+                sources: proj_sources,
+                interner,
+                ast,
+                typed: None,
+                mir: None,
+                unoptimized_mir: None,
+                mir_opt_level: OptLevel::O0,
+                diagnostics: proj_diags,
+            };
+        }
+        None => None,
+    };
+
+    ast.packages.push(PackageUnit {
+        id: PkgId::ROOT,
+        name: None,
+        name_span: Span::DUMMY,
+        import_path: String::new(),
+        imports: Vec::new(),
+        decls: Vec::new(),
+    });
+
+    let overlay_map: std::collections::HashMap<&Path, &str> = overlays
+        .iter()
+        .map(|(p, s)| (p.as_path(), s.as_str()))
+        .collect();
+    let mut parsed_paths: HashSet<PathBuf> = HashSet::new();
+
+    for file_path in disk_files {
+        parsed_paths.insert(file_path.clone());
+        if let Some(&src) = overlay_map.get(file_path.as_path()) {
+            let file_id = sources.add_file(file_path.display().to_string(), src);
+            mink_parser::parse_file_into_package(
+                file_id,
+                src,
+                PkgId::ROOT,
+                &mut ast,
+                &mut interner,
+                &mut diagnostics,
+            );
+        } else {
+            parse_disk_file(
+                file_path,
+                PkgId::ROOT,
+                &mut sources,
+                &mut ast,
+                &mut interner,
+                &mut diagnostics,
+            );
+        }
+    }
+
+    for (path, src) in overlays {
+        if parsed_paths.insert(path.clone()) {
+            let file_id = sources.add_file(path.display().to_string(), src);
+            mink_parser::parse_file_into_package(
+                file_id,
+                src,
+                PkgId::ROOT,
+                &mut ast,
+                &mut interner,
+                &mut diagnostics,
+            );
+        }
+    }
+
+    load_transitive_disk_imports(
+        root_dir,
+        active_project,
+        &mut sources,
+        &mut ast,
+        &mut interner,
+        &mut diagnostics,
+    );
+    sync_root_metadata(&mut ast);
+
+    load_std_packages(&mut ast, &mut sources, &mut interner, &mut diagnostics);
+    detect_import_cycles(&ast, &interner, &mut diagnostics);
+
+    if !diagnostics.has_errors() {
+        let _ = mink_macro::expand_macros(&mut ast, &mut sources, &mut interner, &mut diagnostics);
+    }
+
+    let typed = mink_sema::check_package(&ast, &mut interner, &mut diagnostics);
+    CompileOutput {
+        sources,
+        interner,
+        ast,
+        typed: Some(typed),
+        mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
+        diagnostics,
+    }
+}
+
 fn load_transitive_disk_imports(
     root_dir: &Path,
     root_project: Option<mink_manifest::Project>,

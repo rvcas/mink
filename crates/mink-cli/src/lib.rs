@@ -118,6 +118,8 @@ pub enum Command {
     Fmt(cmd::fmt::Args),
     /// Initialize a new Mink project (`mink.toml` + starter files).
     Init(cmd::init::Args),
+    /// Start the Mink Language Server (LSP) over stdio.
+    Lsp(cmd::lsp::Args),
 }
 
 /// Shared execution context passed to every CLI subcommand.
@@ -208,6 +210,7 @@ impl Cli {
             Command::Test(args) => args.exec(ctx),
             Command::Fmt(args) => args.exec(ctx),
             Command::Init(args) => args.exec(ctx),
+            Command::Lsp(args) => args.exec(ctx),
         }
     }
 }

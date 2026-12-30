@@ -13,6 +13,7 @@ mink-driver.workspace = true
 mink-codegen.workspace = true
 mink-diagnostics.workspace = true
 mink-fmt.workspace = true
+mink-lsp.workspace = true
 mink-manifest.workspace = true
 mink-span.workspace = true
 mink-status.workspace = true

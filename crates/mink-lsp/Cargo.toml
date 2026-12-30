@@ -1,0 +1,18 @@
+[package]
+name = "mink-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lsp-server = { workspace = true }
+lsp-types = { workspace = true }
+mink-ast = { workspace = true }
+mink-diagnostics = { workspace = true }
+mink-driver = { workspace = true }
+mink-fmt = { workspace = true }
+mink-sema = { workspace = true }
+mink-span = { workspace = true }
+mink-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
