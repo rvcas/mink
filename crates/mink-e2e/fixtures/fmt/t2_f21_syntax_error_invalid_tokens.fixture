@@ -1,0 +1,14 @@
+id: t2_f21_syntax_error_invalid_tokens
+feature: F21
+tier: 2
+expect: err
+phase_a_check: no_ice
+description: Reports a lexer/parser DiagnosticBag error on an unterminated string literal
+expect_diag_contains: unterminated
+--- file: input.mink ---
+package main
+
+fn Broken(a int, ) int {
+    s := "unterminated string literal
+    return a
+}

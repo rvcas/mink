@@ -1,0 +1,31 @@
+id: t3_f23_cross_package_goto_and_hover
+feature: F23
+features: F23, F43
+tier: 3
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+description: Resolves cross-package go-to-definition, hover type, and exported symbol completions
+expect_goto: main.mink | 5:17 => mathx/mathx.mink:6:3
+expect_hover: main.mink | 5:17 => fn
+expect_completion: main.mink | 5:17 => Double
+--- file: mathx/mathx.mink ---
+package mathx
+
+fn hidden(x int) int {
+    return x * 2
+}
+
+fn Double(x int) int {
+    return hidden(x)
+}
+--- file: main.mink ---
+package main
+
+import "mathx"
+
+fn Run() int {
+    return mathx.Double(21)
+}

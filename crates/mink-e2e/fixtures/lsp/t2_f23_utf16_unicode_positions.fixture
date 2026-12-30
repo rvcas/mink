@@ -1,0 +1,19 @@
+id: t2_f23_utf16_unicode_positions
+feature: F23
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+description: Maps UTF-16 code-unit columns accurately across non-BMP emoji and accented characters
+expect_hover: main.mink | 4:29 => int
+expect_goto: main.mink | 4:29 => main.mink:3:4
+--- file: main.mink ---
+package main
+
+fn Run() int {
+    base := 10
+    count := len("😀café") + base
+    return count
+}

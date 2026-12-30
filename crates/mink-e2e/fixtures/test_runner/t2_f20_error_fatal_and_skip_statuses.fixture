@@ -1,0 +1,40 @@
+id: t2_f20_error_fatal_and_skip_statuses
+feature: F20
+tier: 2
+expect: ok
+phase_a_check: parse_ok
+mode: both
+description: Distinguishes Passed, non-aborting Error, aborting Fatal, and Skipped statuses
+expect_passed: 1
+expect_failed: 2
+expect_skipped: 1
+expect_case: TestOk=passed
+expect_case: TestErrorContinues=failed:nonfatal
+expect_case: TestFatalStops=failed:hard-stop
+expect_case: TestSkipped=skipped:not-applicable
+expect_log: TestErrorContinues=after-error
+--- file: status_test.mink ---
+package statuspkg
+
+import "std/testing"
+
+fn TestOk(t *testing.T) {
+    t.Assert(true, "passes cleanly")
+}
+
+fn TestErrorContinues(t *testing.T) {
+    t.Error("nonfatal")
+    if t.Failed() {
+        t.Log("after-error")
+    }
+}
+
+fn TestFatalStops(t *testing.T) {
+    t.Fatal("hard-stop")
+    t.Log("must-not-reach")
+}
+
+fn TestSkipped(t *testing.T) {
+    t.Skip("not-applicable")
+    t.Error("must-not-reach-after-skip")
+}

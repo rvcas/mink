@@ -1,0 +1,19 @@
+id: t2_f20_compile_error_in_test_file
+feature: F20
+tier: 2
+expect: err
+phase_a_check: parse_ok
+mode: both
+description: Reports type-checking errors inside *_test.mink files through DiagnosticBag
+expect_diag_contains: type
+--- file: broken_test.mink ---
+package brokenpkg
+
+import "std/testing"
+
+fn TestTypeMismatch(t *testing.T) {
+    var v int = "oops"
+    if v == 0 {
+        t.Fail()
+    }
+}

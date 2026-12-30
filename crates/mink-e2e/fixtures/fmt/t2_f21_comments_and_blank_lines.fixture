@@ -1,0 +1,41 @@
+id: t2_f21_comments_and_blank_lines
+feature: F21
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+description: Preserves doc, inline, and block comments while collapsing runs of multiple blank lines to one
+verify_exec: Run=9
+--- file: input.mink ---
+package main
+
+
+
+// Doc comment describing Compute.
+fn  Compute(x int)int{
+    /* block comment inside function */
+    base:=x+4 // inline trailing comment
+
+
+
+    return base
+}
+
+
+
+fn Run()int{
+    return Compute(5)
+}
+--- file: expected.mink ---
+package main
+
+// Doc comment describing Compute.
+fn Compute(x int) int {
+    /* block comment inside function */
+    base := x + 4 // inline trailing comment
+
+    return base
+}
+
+fn Run() int {
+    return Compute(5)
+}

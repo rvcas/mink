@@ -352,6 +352,10 @@ fn MakeHandlerFunc(f fn(ResponseWriter, Request)) HandlerFunc {
     return HandlerFunc{f: f}
 }
 
+fn NewHandlerFunc(f fn(ResponseWriter, Request)) HandlerFunc {
+    return HandlerFunc{f: f}
+}
+
 impl Handler for HandlerFunc {
     fn ServeHTTP(self, w ResponseWriter, r Request) {
         cb := self.f
@@ -727,6 +731,11 @@ impl Server {
             None => { return Ok(0) }
         }
     }
+}
+
+fn Serve(ln net.Listener, handler Handler) Result[int, string] {
+    srv := NewServer(ln.Addr(), handler)
+    return srv.Serve(ln)
 }
 
 fn ListenAndServe(addr string, handler Handler) Result[int, string] {

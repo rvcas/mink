@@ -1,0 +1,42 @@
+id: t2_f39_stale_cache_invalidation
+feature: F39
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+check_kind: cgu_cache
+cache_scenario: invalidate_on_edit
+edit_file: mathx/mathx.mink
+opt_level: O0
+debug_info: true
+expect_cache_files_min: 1
+expect_symbol: Cube
+expect_symbol: main
+description: Invalidates the cached per-package CGU object when a package source file changes
+--- file: mathx/mathx.mink ---
+package mathx
+
+fn Square(x int) int {
+    return x * x
+}
+
+fn Calc(x int) int {
+    return Square(x)
+}
+--- file: mathx/mathx.mink.edited ---
+package mathx
+
+fn Cube(x int) int {
+    return x * x * x
+}
+
+fn Calc(x int) int {
+    return Cube(x)
+}
+--- file: main.mink ---
+package main
+
+import "mathx"
+
+fn main() {
+    mathx.Calc(3)
+}

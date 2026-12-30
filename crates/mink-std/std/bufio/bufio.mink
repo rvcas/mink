@@ -106,6 +106,14 @@ impl Reader {
         }
     }
 
+    fn ReadBytes(*self, delim byte) Result[Option[[]byte], string] {
+        opt := self.ReadString(delim)?
+        match opt {
+            None => { return Ok(None) }
+            Some(s) => { return Ok(Some([]byte(s))) }
+        }
+    }
+
     fn ReadLine(*self) Result[Option[string], string] {
         opt := self.ReadString(10)?
         match opt {
@@ -255,7 +263,15 @@ fn isSpace(b byte) bool {
     return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
 }
 
+const SplitLines = 0
+const SplitWords = 1
+const SplitBytes = 2
+
 impl Scanner {
+    fn Split(*self, mode int) {
+        self.mode = mode
+    }
+
     fn SplitLines(*self) {
         self.mode = 0
     }

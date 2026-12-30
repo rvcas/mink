@@ -1,0 +1,57 @@
+id: t1_f21_interface_and_generics
+feature: F21
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+description: Formats generic structs, interfaces, impl Interface for Type, and bounded generic functions
+verify_exec: Run=42
+--- file: input.mink ---
+package main
+
+type  Box[ T ]  struct{
+	Val T
+}
+
+type  Measurer  interface{
+  fn  Size( *self )  int
+}
+
+impl  Measurer  for  Box[int]{
+	fn Size(*self)int{
+    return  self.Val
+  }
+}
+
+fn  Measure[ T  Measurer ]( x *T ) int {
+	return x.Size()
+}
+
+fn Run()int{
+  b:=Box[int]{Val:42}
+	return Measure(&b)
+}
+--- file: expected.mink ---
+package main
+
+type Box[T] struct {
+    Val T
+}
+
+type Measurer interface {
+    fn Size(*self) int
+}
+
+impl Measurer for Box[int] {
+    fn Size(*self) int {
+        return self.Val
+    }
+}
+
+fn Measure[T Measurer](x *T) int {
+    return x.Size()
+}
+
+fn Run() int {
+    b := Box[int]{Val: 42}
+    return Measure(&b)
+}

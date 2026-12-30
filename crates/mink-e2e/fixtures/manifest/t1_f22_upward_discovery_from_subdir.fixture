@@ -1,0 +1,20 @@
+id: t1_f22_upward_discovery_from_subdir
+feature: F22
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+api: load
+load_target: sub
+description: Discovers the enclosing root mink.toml when Manifest::load is invoked on a nested subdirectory
+expect_pkg_name: upward_app
+expect_pkg_version: 0.2.0
+--- file: mink.toml ---
+[package]
+name = "upward_app"
+version = "0.2.0"
+--- file: sub/helper.mink ---
+package sub
+
+fn Answer() int {
+    return 19
+}

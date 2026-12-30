@@ -1,0 +1,54 @@
+id: t1_f22_transitive_path_deps
+feature: F22
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: app
+description: Resolves a 3-hop transitive local path dependency chain app -> mid -> base and rejects undeclared imports
+expect_pkg_name: app
+expect_pkg_version: 0.1.0
+expect_resolve: app | mid => mid
+expect_resolve: mid | base => base
+expect_resolve_none: app | nonexistent_dep
+verify_driver_run: app | Run=30
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+--- file: app/main.mink ---
+package main
+
+import "mid"
+
+fn Run() int {
+    return mid.Triple(10)
+}
+--- file: mid/mink.toml ---
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+base = { path = "../base" }
+--- file: mid/mid.mink ---
+package mid
+
+import "base"
+
+fn Triple(x int) int {
+    return base.Add(x, base.Add(x, x))
+}
+--- file: base/mink.toml ---
+[package]
+name = "base"
+version = "0.1.0"
+--- file: base/base.mink ---
+package base
+
+fn Add(a int, b int) int {
+    return a + b
+}

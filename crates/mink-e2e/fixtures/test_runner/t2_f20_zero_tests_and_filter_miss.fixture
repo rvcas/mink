@@ -1,0 +1,20 @@
+id: t2_f20_zero_tests_and_filter_miss
+feature: F20
+tier: 2
+expect: ok
+phase_a_check: parse_ok
+mode: both
+filter: NoMatchingTestXYZ
+description: Returns an empty passing report when a filter excludes all discovered tests
+expect_passed: 0
+expect_failed: 0
+expect_skipped: 0
+forbid_case: TestOnly
+--- file: only_test.mink ---
+package onlypkg
+
+import "std/testing"
+
+fn TestOnly(t *testing.T) {
+    t.Assert(true, "filtered out")
+}

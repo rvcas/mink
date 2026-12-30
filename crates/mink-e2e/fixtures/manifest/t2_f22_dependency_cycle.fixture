@@ -1,0 +1,39 @@
+id: t2_f22_dependency_cycle
+feature: F22
+tier: 2
+expect: err
+phase_a_check: parse_ok
+api: load
+load_target: pkg_a
+description: Detects and rejects a circular local path dependency between pkg_a and pkg_b
+expect_err_contains: cycle
+--- file: pkg_a/mink.toml ---
+[package]
+name = "pkg_a"
+version = "0.1.0"
+
+[dependencies]
+pkg_b = { path = "../pkg_b" }
+--- file: pkg_a/a.mink ---
+package pkg_a
+
+import "pkg_b"
+
+fn A() int {
+    return pkg_b.B()
+}
+--- file: pkg_b/mink.toml ---
+[package]
+name = "pkg_b"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { path = "../pkg_a" }
+--- file: pkg_b/b.mink ---
+package pkg_b
+
+import "pkg_a"
+
+fn B() int {
+    return pkg_a.A()
+}

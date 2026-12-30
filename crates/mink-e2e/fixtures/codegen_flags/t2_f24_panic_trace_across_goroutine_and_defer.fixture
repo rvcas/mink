@@ -1,0 +1,43 @@
+id: t2_f24_panic_trace_across_goroutine_and_defer
+feature: F24
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+check_kind: panic_trace
+run_fn: Run
+expect_return: 0
+expect_trace_contains: WorkerLeaf
+expect_trace_contains: goroutine_trace.mink:
+description: Captures a readable file:line panic stack trace for a recovered panic inside a spawned goroutine
+--- file: goroutine_trace.mink ---
+package main
+
+fn WorkerLeaf() int {
+    panic("g-boom")
+}
+
+fn WorkerOuter() int {
+    return WorkerLeaf() + 1
+}
+
+fn Run() int {
+    ch := make(chan string, 1)
+    go fn() {
+        defer fn() {
+            match recover() {
+                Some(m) => { ch <- m }
+                None => { ch <- "none" }
+            }
+        }()
+        WorkerOuter()
+    }()
+    match <-ch {
+        Some(msg) => {
+            if msg != "g-boom" {
+                return 1
+            }
+            return 0
+        }
+        None => { return 2 }
+    }
+}

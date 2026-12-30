@@ -1,0 +1,16 @@
+id: t2_f23_syntax_error_diagnostics
+feature: F23
+tier: 2
+expect: ok
+phase_a_check: no_ice
+transport: both
+target_file: main.mink
+expect_diag_count: >=1
+description: Emits live syntax-error diagnostics without panicking when queried for hover, goto, or completions
+expect_diag: 2 | error | parameter
+--- file: main.mink ---
+package main
+
+fn Broken(a, b int) int {
+    return b
+}

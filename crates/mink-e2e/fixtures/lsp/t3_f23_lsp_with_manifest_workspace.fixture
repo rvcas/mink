@@ -1,0 +1,41 @@
+id: t3_f23_lsp_with_manifest_workspace
+feature: F23
+features: F23, F22
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+transport: both
+target_file: app/main.mink
+expect_diag_count: 0
+description: Resolves cross-crate goto-definition and hover across a mink.toml workspace root
+expect_goto: app/main.mink | 5:15 => lib/lib.mink:2:3
+expect_hover: app/main.mink | 6:11 => int
+--- file: mink.toml ---
+[workspace]
+members = ["lib", "app"]
+--- file: lib/mink.toml ---
+[package]
+name = "lib"
+version = "0.1.0"
+--- file: lib/lib.mink ---
+package lib
+
+fn Triple(x int) int {
+    return x * 3
+}
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib" }
+--- file: app/main.mink ---
+package main
+
+import "lib"
+
+fn Run() int {
+    res := lib.Triple(14)
+    return res
+}

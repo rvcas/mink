@@ -1,0 +1,25 @@
+id: t2_f24_debug_info_false_strips_dwarf
+feature: F24
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: O2
+target: host
+debug_info: false
+expect_format: host
+expect_arch: host
+expect_dwarf: false
+expect_eh_frame: elf_only
+expect_symbol: main
+description: Disables DWARF .debug_* section emission when CodegenOptions.debug_info is false
+--- file: main.mink ---
+package main
+
+fn Helper(v int) int {
+    return v * 3
+}
+
+fn main() {
+    Helper(14)
+}

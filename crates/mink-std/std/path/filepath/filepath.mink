@@ -263,7 +263,29 @@ fn matchAt(pattern string, pi int, name string, ni int) Result[bool, string] {
     return matchAt(pattern, pi + 1, name, ni + 1)
 }
 
+fn validatePattern(pattern string) Result[bool, string] {
+    pn := len(pattern)
+    i := 0
+    for i < pn {
+        pc := pattern[i]
+        if pc == 92 {
+            if i + 1 >= pn {
+                return Err("filepath.Match: trailing backslash in pattern")
+            }
+            i += 2
+        } else if pc == 91 {
+            res := matchClass(pattern, i, 0)?
+            _, nextPi := res
+            i = nextPi
+        } else {
+            i += 1
+        }
+    }
+    return Ok(true)
+}
+
 fn Match(pattern string, name string) Result[bool, string] {
+    _ = validatePattern(pattern)?
     return matchAt(pattern, 0, name, 0)
 }
 

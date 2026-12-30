@@ -1,0 +1,24 @@
+id: t2_f20_panic_isolation
+feature: F20
+tier: 2
+expect: ok
+phase_a_check: parse_ok
+mode: both
+description: Isolates an unrecovered panic inside one test case so sibling tests still pass
+expect_passed: 1
+expect_failed: 1
+expect_skipped: 0
+expect_case: TestPanics=failed:boom-in-test
+expect_case: TestSurvives=passed
+--- file: panic_test.mink ---
+package panicpkg
+
+import "std/testing"
+
+fn TestPanics(t *testing.T) {
+    panic("boom-in-test")
+}
+
+fn TestSurvives(t *testing.T) {
+    t.Assert(7 * 6 == 42, "sibling test survives panic")
+}

@@ -1,0 +1,89 @@
+id: t4_f22_multi_crate_service_workspace
+feature: F22
+features: F22, F43
+tier: 4
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: .
+description: Layered 4-package service workspace (domain, storage, service, cmd/server) with transitive path resolution
+expect_workspace_member: domain
+expect_workspace_member: storage
+expect_workspace_member: service
+expect_workspace_member: cmd/server
+expect_resolve: storage | domain => domain
+expect_resolve: service | domain => domain
+expect_resolve: service | storage => storage
+expect_resolve: cmd/server | service => service
+expect_resolve_none: cmd/server | undeclared_pkg
+verify_driver_run: cmd/server | Run=200
+--- file: mink.toml ---
+[workspace]
+members = ["domain", "storage", "service", "cmd/server"]
+--- file: domain/mink.toml ---
+[package]
+name = "domain"
+version = "0.1.0"
+--- file: domain/domain.mink ---
+package domain
+
+type Account struct {
+    Id int
+    Balance int
+}
+
+fn NewAccount(id int, bal int) Account {
+    return Account{Id: id, Balance: bal}
+}
+--- file: storage/mink.toml ---
+[package]
+name = "storage"
+version = "0.1.0"
+
+[dependencies]
+domain = { path = "../domain" }
+--- file: storage/storage.mink ---
+package storage
+
+import "domain"
+
+fn LoadAccount(id int) domain.Account {
+    return domain.NewAccount(id, 150)
+}
+--- file: service/mink.toml ---
+[package]
+name = "service"
+version = "0.1.0"
+
+[dependencies]
+domain = { path = "../domain" }
+storage = { path = "../storage" }
+--- file: service/service.mink ---
+package service
+
+import (
+    "domain"
+    "storage"
+)
+
+fn Credit(id int, amount int) domain.Account {
+    acct := storage.LoadAccount(id)
+    acct.Balance += amount
+    return acct
+}
+--- file: cmd/server/mink.toml ---
+[package]
+name = "server"
+version = "0.1.0"
+
+[dependencies]
+service = { path = "../../service" }
+--- file: cmd/server/main.mink ---
+package main
+
+import "service"
+
+fn Run() int {
+    acct := service.Credit(1, 50)
+    return acct.Balance
+}

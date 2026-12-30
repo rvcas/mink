@@ -1,0 +1,24 @@
+id: t2_f23_oob_and_empty_positions
+feature: F23
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+expect_oob: true
+description: Handles out-of-bounds, blank-line, and comment-line hover and goto queries cleanly without panicking
+expect_hover_none: main.mink | 9999:0
+expect_hover_none: main.mink | 0:9999
+expect_hover_none: main.mink | 1:0
+expect_hover_none: main.mink | 2:4
+expect_goto_none: main.mink | 9999:0
+expect_goto_none: main.mink | 0:9999
+expect_goto_none: main.mink | 1:0
+--- file: main.mink ---
+package main
+
+// comment line
+fn Run() int {
+    return 1
+}

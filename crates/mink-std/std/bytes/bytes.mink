@@ -40,6 +40,16 @@ impl Buffer {
         self.pos = 0
     }
 
+    fn Grow(*self, n int) {
+        if n < 0 {
+            panic("bytes.Buffer.Grow: negative count")
+        }
+        if self.pos > 0 {
+            self.data = Clone(self.Bytes())
+            self.pos = 0
+        }
+    }
+
     fn WriteBytes(*self, p []byte) Result[int, string] {
         for _, b := range p {
             self.data = append(self.data, b)
@@ -280,11 +290,52 @@ fn Repeat(b []byte, count int) []byte {
     return out
 }
 
-fn ReplaceAll(b []byte, old []byte, replacement []byte) []byte {
-    if len(old) == 0 {
+fn Replace(b []byte, old []byte, replacement []byte, n int) []byte {
+    if n == 0 {
         return Clone(b)
     }
-    return Join(Split(b, old), replacement)
+    blen := len(b)
+    olen := len(old)
+    if olen == 0 {
+        out := []byte{}
+        rem := n
+        for i := 0; i <= blen; i += 1 {
+            if rem != 0 {
+                for _, rb := range replacement {
+                    out = append(out, rb)
+                }
+                if rem > 0 {
+                    rem -= 1
+                }
+            }
+            if i < blen {
+                out = append(out, b[i])
+            }
+        }
+        return out
+    }
+    out := []byte{}
+    rem := n
+    i := 0
+    for i < blen {
+        if rem != 0 && i + olen <= blen && Equal(b[i:i + olen], old) {
+            for _, rb := range replacement {
+                out = append(out, rb)
+            }
+            i += olen
+            if rem > 0 {
+                rem -= 1
+            }
+        } else {
+            out = append(out, b[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn ReplaceAll(b []byte, old []byte, replacement []byte) []byte {
+    return Replace(b, old, replacement, -1)
 }
 
 fn ToUpper(b []byte) []byte {

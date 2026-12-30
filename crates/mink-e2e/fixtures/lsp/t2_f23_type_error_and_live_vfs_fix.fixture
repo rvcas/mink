@@ -1,0 +1,24 @@
+id: t2_f23_type_error_and_live_vfs_fix
+feature: F23
+tier: 2
+expect: ok
+phase_a_check: no_ice
+transport: both
+target_file: main.mink
+expect_diag_count: >=1
+vfs_edit: main.mink
+expect_after_edit_diag_count: 0
+description: Reports a type mismatch diagnostic and clears it immediately after a live VFS overlay edit
+expect_diag: 3 | error | type
+--- file: main.mink ---
+package main
+
+fn Run() int {
+    return "wrong"
+}
+--- file: main.mink.edited ---
+package main
+
+fn Run() int {
+    return 42
+}

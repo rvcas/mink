@@ -1,0 +1,42 @@
+id: t1_f20_whitebox_and_blackbox_pkg
+feature: F20
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+mode: both
+entry: mathx
+description: Executes white-box same-package tests and black-box _test package tests together
+expect_passed: 2
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestWhiteboxSecret=passed
+expect_case: TestBlackboxDouble=passed
+--- file: mathx/mathx.mink ---
+package mathx
+
+fn secretScale(x int) int {
+    return x * 2
+}
+
+fn Double(x int) int {
+    return secretScale(x)
+}
+--- file: mathx/mathx_test.mink ---
+package mathx
+
+import "std/testing"
+
+fn TestWhiteboxSecret(t *testing.T) {
+    t.Assert(secretScale(11) == 22, "whitebox test accesses unexported secretScale")
+}
+--- file: mathx/mathx_ext_test.mink ---
+package mathx_test
+
+import (
+    "mathx"
+    "std/testing"
+)
+
+fn TestBlackboxDouble(t *testing.T) {
+    t.Assert(mathx.Double(21) == 42, "blackbox test calls exported mathx.Double")
+}

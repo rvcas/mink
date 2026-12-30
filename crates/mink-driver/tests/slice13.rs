@@ -163,7 +163,7 @@ fn exec_std_net_udp_datagrams_and_timeout() {
         import "std/net"
 
         fn Check() Result[int, string] {
-            srv := net.ListenUDP("127.0.0.1:0")?
+            srv := net.ListenUDP("udp", "127.0.0.1:0")?
             defer fn() { _ = srv.Close() }()
             srvAddr := srv.LocalAddr()
 
@@ -510,7 +510,7 @@ fn exec_std_json_derive_serialize_deserialize_and_http_roundtrip() {
                 State:  Status.Moved(10, 20),
             }
 
-            wire := json.Marshal(u)
+            wire := json.Marshal(u)?
             // Bio is None with omitempty -> omitted from JSON object
             parsed := json.Parse(wire)?
             match parsed.Get("Bio") {
@@ -552,7 +552,8 @@ fn exec_std_json_derive_serialize_deserialize_and_http_roundtrip() {
 
             // Unit & single-payload enum variants + generic Envelope[T]
             e1 := Envelope[Status]{Ok: true, Data: Status.Active}
-            e1Out := json.Unmarshal[Envelope[Status]](json.Marshal(e1))?
+            e1Wire := json.Marshal(e1)?
+            e1Out := json.Unmarshal[Envelope[Status]](e1Wire)?
             if !e1Out.Ok { return Ok(12) }
             match e1Out.Data {
                 Status.Active => {}
@@ -560,7 +561,8 @@ fn exec_std_json_derive_serialize_deserialize_and_http_roundtrip() {
             }
 
             e2 := Envelope[Status]{Ok: false, Data: Status.Pending("review")}
-            e2Out := json.Unmarshal[Envelope[Status]](json.Marshal(e2))?
+            e2Wire := json.Marshal(e2)?
+            e2Out := json.Unmarshal[Envelope[Status]](e2Wire)?
             match e2Out.Data {
                 Status.Pending(reason) => {
                     if reason != "review" { return Ok(14) }
@@ -579,7 +581,10 @@ fn exec_std_json_derive_serialize_deserialize_and_http_roundtrip() {
                         h := w.Header()
                         h.Set("Content-Type", "application/json")
                         w.WriteHeader(http.StatusOK)
-                        _ = w.WriteString(json.Marshal(env))
+                        match json.Marshal(env) {
+                            Ok(encoded) => { _ = w.WriteString(encoded) }
+                            Err(e) => { http.Error(w, e, http.StatusInternalServerError) }
+                        }
                     }
                     Err(e) => {
                         http.Error(w, e, http.StatusBadRequest)
@@ -667,7 +672,11 @@ fn exec_std_json_unqualified_derive_without_import_and_aot() {
 
         fn Main() int {
             p := Ping{Msg: "ok"}
-            s := json.Marshal(p)
+            s := ""
+            match json.Marshal(p) {
+                Ok(v) => { s = v }
+                Err(_) => { return 1 }
+            }
             _ = net.JoinHostPort("127.0.0.1", "8080")
             _ = http.StatusText(http.StatusOK)
             return len(s)

@@ -1,0 +1,12 @@
+id: t2_f22_missing_package_name
+feature: F22
+tier: 2
+expect: err
+phase_a_check: none
+api: both
+load_target: .
+description: Rejects a [package] manifest missing the required name field
+expect_err_contains: name
+--- file: mink.toml ---
+[package]
+version = "0.1.0"

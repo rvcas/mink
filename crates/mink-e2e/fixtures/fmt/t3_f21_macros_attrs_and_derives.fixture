@@ -1,0 +1,45 @@
+id: t3_f21_macros_attrs_and_derives
+feature: F21
+features: F21, F40, F41, F42
+tier: 3
+expect: ok
+phase_a_check: no_ice
+description: Formats derive attributes, field helper attributes, custom attribute macros, and quote_expr blocks
+--- file: input.mink ---
+package main
+
+#[derive(Debug)]
+type  User  struct{
+	#[json(rename="id")]
+  Code int
+	Name string
+}
+
+#[attr_macro]
+macro  Identity( item Ast )  Ast {
+	return quote_expr { $item }
+}
+
+#[Identity]
+fn Answer()int{
+  return 42
+}
+--- file: expected.mink ---
+package main
+
+#[derive(Debug)]
+type User struct {
+    #[json(rename = "id")]
+    Code int
+    Name string
+}
+
+#[attr_macro]
+macro Identity(item Ast) Ast {
+    return quote_expr { $item }
+}
+
+#[Identity]
+fn Answer() int {
+    return 42
+}

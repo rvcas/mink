@@ -394,7 +394,7 @@ fn exec_runtime_gc_pacing_updates_threshold_and_reclaims() {
                 }
                 for i := 0; i < iters; i += 1 {
                     tmp := "garbage-payload-0123456789abcdef-" + "more-bytes-0123456789abcdef"
-                    _ := tmp + tmp
+                    _ = tmp + tmp
                 }
                 valid := 0
                 for i := 0; i < len(kept); i += 1 {
@@ -459,7 +459,7 @@ fn aot_links_optimized_standalone_elf_executable() {
                 wg.Add(1)
                 go fn() {
                     defer wg.Done()
-                    _ := <-time.After(1)
+                    _ = <-time.After(1)
                 }()
                 wg.Wait()
                 fmt.Println("hardened:", v)

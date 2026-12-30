@@ -1,0 +1,45 @@
+id: t1_f20_basic_discovery_and_pass
+feature: F20
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+mode: both
+description: Discovers exported fn Test*(t *testing.T) functions while ignoring helpers and unexported testLower
+expect_passed: 2
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestAdd=passed
+expect_case: TestMul=passed
+forbid_case: helperSum
+forbid_case: testLower
+--- file: calc.mink ---
+package calc
+
+fn helperSum(a int, b int) int {
+    return a + b
+}
+
+fn Add(a int, b int) int {
+    return helperSum(a, b)
+}
+
+fn Mul(a int, b int) int {
+    return a * b
+}
+--- file: calc_test.mink ---
+package calc
+
+import "std/testing"
+
+fn testLower(t *testing.T) {
+    t.Error("unexported test must never be discovered")
+}
+
+fn TestAdd(t *testing.T) {
+    t.Assert(Add(2, 3) == 5, "Add(2, 3) must equal 5")
+    t.Assert(Add(-4, 4) == 0, "Add(-4, 4) must equal 0")
+}
+
+fn TestMul(t *testing.T) {
+    t.Assert(Mul(6, 7) == 42, "Mul(6, 7) must equal 42")
+}

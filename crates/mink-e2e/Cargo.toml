@@ -1,0 +1,20 @@
+[package]
+name = "mink-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mink-driver.workspace = true
+mink-codegen.workspace = true
+mink-rt.workspace = true
+mink-span.workspace = true
+mink-diagnostics.workspace = true
+mink-status.workspace = true
+mink-test-support.workspace = true
+object.workspace = true
+gimli.workspace = true
+tempfile.workspace = true
+target-lexicon = { version = "0.13.6", features = ["std"] }
+indoc.workspace = true

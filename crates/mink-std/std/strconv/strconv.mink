@@ -181,8 +181,53 @@ fn ParseFloat(s string, bitSize int) Result[f64, string] {
     return Err("strconv.ParseFloat: invalid syntax")
 }
 
-fn FormatFloat(f f64) string {
-    return __mink_fmt_float(f)
+fn FormatFloat(f f64, prec int) string {
+    if prec < 0 {
+        return __mink_fmt_float(f)
+    }
+    if f != f {
+        return "NaN"
+    }
+    bits := __mink_math_float64bits(f)
+    neg := (bits & u64(9223372036854775808)) != u64(0)
+    absVal := f
+    if neg {
+        absVal = -f
+    }
+    if absVal > 1.7976931348623157e308 {
+        if neg {
+            return "-Inf"
+        }
+        return "+Inf"
+    }
+    p := prec
+    if p > 15 {
+        p = 15
+    }
+    scale := 1.0
+    for i := 0; i < p; i += 1 {
+        scale = scale * 10.0
+    }
+    scaled := absVal * scale + 0.5
+    var rounded u64 = u64(scaled)
+    var pow u64 = u64(1)
+    for i := 0; i < p; i += 1 {
+        pow = pow * u64(10)
+    }
+    intPart := rounded / pow
+    fracPart := rounded % pow
+    prefix := ""
+    if neg {
+        prefix = "-"
+    }
+    if p == 0 {
+        return prefix + FormatUint(intPart, 10)
+    }
+    fracStr := FormatUint(fracPart, 10)
+    for len(fracStr) < p {
+        fracStr = "0" + fracStr
+    }
+    return prefix + FormatUint(intPart, 10) + "." + fracStr
 }
 
 fn ParseBool(s string) Result[bool, string] {
@@ -269,6 +314,8 @@ fn Unquote(s string) Result[string, string] {
                 return Err("strconv.Unquote: unknown escape sequence")
             }
             i += 2
+        } else if b == 34 || b == 10 {
+            return Err("strconv.Unquote: invalid syntax")
         } else {
             out = append(out, b)
             i += 1

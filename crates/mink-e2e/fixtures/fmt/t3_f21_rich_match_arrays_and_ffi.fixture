@@ -1,0 +1,47 @@
+id: t3_f21_rich_match_arrays_and_ffi
+feature: F21
+features: F21, F1, F3, F4, F5, F9, F38
+tier: 3
+expect: ok
+phase_a_check: no_ice
+description: Formats fixed-size arrays, extern C FFI declarations, and guarded OR/range match arms
+--- file: input.mink ---
+package main
+
+#[link(name="m")]
+extern "C" fn  sqrt( x f64 ) f64
+
+fn Classify(n int)int{
+  arr:=[3]int{1,2,3}
+	match n{
+    1 | 2=>{
+      return arr[0]
+    }
+		3..=10 if n%2==0=>{
+      return arr[1]
+    }
+    _=>{
+      return arr[2]
+    }
+  }
+}
+--- file: expected.mink ---
+package main
+
+#[link(name = "m")]
+extern "C" fn sqrt(x f64) f64
+
+fn Classify(n int) int {
+    arr := [3]int{1, 2, 3}
+    match n {
+        1 | 2 => {
+            return arr[0]
+        }
+        3..=10 if n % 2 == 0 => {
+            return arr[1]
+        }
+        _ => {
+            return arr[2]
+        }
+    }
+}

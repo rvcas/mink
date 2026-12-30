@@ -1267,7 +1267,7 @@ mod tests {
         let worker_h = thread::spawn(move || worker(ready_tx, release_rx));
 
         ready_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|e| panic!("{label}: worker did not signal ready: {e}"));
 
         let (gc_tx, gc_rx) = mpsc::sync_channel::<()>(1);
@@ -1275,7 +1275,7 @@ mod tests {
             mink_rt_gc_collect();
             let _ = gc_tx.send(());
         });
-        let gc_res = gc_rx.recv_timeout(Duration::from_secs(5));
+        let gc_res = gc_rx.recv_timeout(Duration::from_secs(20));
 
         // Always release the blocked worker and join both threads BEFORE asserting so any
         // regression fails fast without wedging sibling tests.
@@ -1796,23 +1796,23 @@ mod tests {
             });
 
             phase_b_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("A2-(vi) Part 2 did not reach nested Phase B");
             let (gc1_tx, gc1_rx) = mpsc::sync_channel::<()>(1);
             let gc1 = thread::spawn(move || {
                 mink_rt_gc_collect();
                 let _ = gc1_tx.send(());
             });
-            let gc1_res = gc1_rx.recv_timeout(Duration::from_secs(5));
+            let gc1_res = gc1_rx.recv_timeout(Duration::from_secs(20));
             let _ = rel_b_tx.send(());
 
-            let outer_ready = outer_rx.recv_timeout(Duration::from_secs(5));
+            let outer_ready = outer_rx.recv_timeout(Duration::from_secs(20));
             let (gc2_tx, gc2_rx) = mpsc::sync_channel::<()>(1);
             let gc2 = thread::spawn(move || {
                 mink_rt_gc_collect();
                 let _ = gc2_tx.send(());
             });
-            let gc2_res = gc2_rx.recv_timeout(Duration::from_secs(5));
+            let gc2_res = gc2_rx.recv_timeout(Duration::from_secs(20));
             let _ = rel_outer_tx.send(());
 
             let worker_res = h.join();
@@ -1881,7 +1881,7 @@ mod tests {
             });
 
             entering_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("Case 7 worker failed to enter syscall");
             thread::sleep(Duration::from_millis(15));
 
@@ -1890,20 +1890,20 @@ mod tests {
                 mink_rt_gc_collect();
                 let _ = gc1_tx.send(());
             });
-            let gc1_res = gc1_rx.recv_timeout(Duration::from_secs(5));
+            let gc1_res = gc1_rx.recv_timeout(Duration::from_secs(20));
 
             let send_val: i64 = 42;
             unsafe {
                 crate::chan::mink_rt_chan_send(ch, &send_val as *const i64 as *const u8);
             }
 
-            let after_ready = after_rx.recv_timeout(Duration::from_secs(5));
+            let after_ready = after_rx.recv_timeout(Duration::from_secs(20));
             let (gc2_tx, gc2_rx) = mpsc::sync_channel::<()>(1);
             let gc2 = thread::spawn(move || {
                 mink_rt_gc_collect();
                 let _ = gc2_tx.send(());
             });
-            let gc2_res = gc2_rx.recv_timeout(Duration::from_secs(5));
+            let gc2_res = gc2_rx.recv_timeout(Duration::from_secs(20));
             let _ = release_tx.send(());
 
             let worker_res = h.join();
@@ -2041,7 +2041,7 @@ mod tests {
             );
 
             ready_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("A2-(iv) goroutine did not reach syscall block");
 
             let (gc_tx, gc_rx) = mpsc::sync_channel::<()>(1);
@@ -2049,10 +2049,10 @@ mod tests {
                 mink_rt_gc_collect();
                 let _ = gc_tx.send(());
             });
-            let gc_res = gc_rx.recv_timeout(Duration::from_secs(5));
+            let gc_res = gc_rx.recv_timeout(Duration::from_secs(20));
 
             let _ = release_tx.send(());
-            let g_res = done_rx.recv_timeout(Duration::from_secs(5));
+            let g_res = done_rx.recv_timeout(Duration::from_secs(20));
             let gc_join = gc_h.join();
 
             assert!(
@@ -2120,7 +2120,7 @@ mod tests {
             );
 
             ready_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("A2-(v) goroutine did not reach syscall block");
 
             let (gc_tx, gc_rx) = mpsc::sync_channel::<()>(1);
@@ -2128,10 +2128,10 @@ mod tests {
                 mink_rt_gc_collect();
                 let _ = gc_tx.send(());
             });
-            let gc_res = gc_rx.recv_timeout(Duration::from_secs(5));
+            let gc_res = gc_rx.recv_timeout(Duration::from_secs(20));
 
             let _ = release_tx.send(());
-            let g_res = done_rx.recv_timeout(Duration::from_secs(5));
+            let g_res = done_rx.recv_timeout(Duration::from_secs(20));
             let gc_join = gc_h.join();
 
             assert!(

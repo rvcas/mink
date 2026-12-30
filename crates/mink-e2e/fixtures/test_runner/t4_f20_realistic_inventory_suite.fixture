@@ -1,0 +1,169 @@
+id: t4_f20_realistic_inventory_suite
+feature: F20
+features: F20, F35, F43
+tier: 4
+expect: ok
+phase_a_check: parse_ok
+mode: path
+parallel: true
+jobs: 2
+description: Realistic 3-package inventory workspace testing structs, enums, interfaces, white/black-box tests, subtests, and skips
+expect_passed: 5
+expect_failed: 0
+expect_skipped: 1
+expect_case: TestModelTotal=passed
+expect_case: TestModelPublicApi=passed
+expect_case: TestPricingDiscounts=passed
+expect_case: TestPricingWipTax=skipped:pending-tax-spec
+expect_case: TestAppCheckout=passed
+expect_case: TestAppSubtests=passed
+expect_log: TestAppCheckout=checkout-complete
+--- file: model/model.mink ---
+package model
+
+type Tier enum {
+    Standard
+    Pro
+}
+
+type LineItem struct {
+    Qty int
+    Cents int
+}
+
+impl LineItem {
+    fn Subtotal(self) int {
+        return self.Qty * self.Cents
+    }
+}
+
+fn rawLineSum(items []LineItem) int {
+    total := 0
+    for _, it := range items {
+        total += it.Subtotal()
+    }
+    return total
+}
+
+fn CartTotal(items []LineItem) int {
+    return rawLineSum(items)
+}
+--- file: model/model_test.mink ---
+package model
+
+import "std/testing"
+
+fn TestModelTotal(t *testing.T) {
+    t.Parallel()
+    items := []LineItem{
+        LineItem{Qty: 2, Cents: 500},
+        LineItem{Qty: 3, Cents: 200},
+    }
+    t.Assert(rawLineSum(items) == 1600, "whitebox rawLineSum")
+}
+--- file: model/model_ext_test.mink ---
+package model_test
+
+import (
+    "model"
+    "std/testing"
+)
+
+fn TestModelPublicApi(t *testing.T) {
+    items := []model.LineItem{
+        model.LineItem{Qty: 4, Cents: 250},
+    }
+    t.Assert(model.CartTotal(items) == 1000, "blackbox CartTotal")
+}
+--- file: pricing/pricing.mink ---
+package pricing
+
+import "model"
+
+type Discounter interface {
+    fn Apply(self, cents int) int
+}
+
+type FlatDiscount struct {
+    Off int
+}
+
+impl Discounter for FlatDiscount {
+    fn Apply(self, cents int) int {
+        if cents <= self.Off {
+            return 0
+        }
+        return cents - self.Off
+    }
+}
+
+fn ApplyTier(cents int, tier model.Tier) int {
+    match tier {
+        model.Tier.Standard => { return cents }
+        model.Tier.Pro => { return cents - cents / 10 }
+    }
+}
+
+fn FinalPrice(cents int, d Discounter, tier model.Tier) int {
+    afterTier := ApplyTier(cents, tier)
+    return d.Apply(afterTier)
+}
+--- file: pricing/pricing_test.mink ---
+package pricing
+
+import (
+    "model"
+    "std/testing"
+)
+
+fn TestPricingDiscounts(t *testing.T) {
+    t.Parallel()
+    d := FlatDiscount{Off: 100}
+    got := FinalPrice(2000, d, model.Tier.Pro)
+    t.Assert(got == 1700, "Pro 10% then 100 cents off")
+}
+
+fn TestPricingWipTax(t *testing.T) {
+    t.Skip("pending-tax-spec")
+}
+--- file: app/app.mink ---
+package app
+
+import (
+    "model"
+    "pricing"
+)
+
+fn Checkout(items []model.LineItem, off int, tier model.Tier) int {
+    sub := model.CartTotal(items)
+    d := pricing.FlatDiscount{Off: off}
+    return pricing.FinalPrice(sub, d, tier)
+}
+--- file: app/app_test.mink ---
+package app
+
+import (
+    "model"
+    "std/testing"
+)
+
+fn TestAppCheckout(t *testing.T) {
+    items := []model.LineItem{
+        model.LineItem{Qty: 2, Cents: 1000},
+    }
+    total := Checkout(items, 50, model.Tier.Pro)
+    t.Log("checkout-complete")
+    t.Assert(total == 1750, "checkout total")
+}
+
+fn TestAppSubtests(t *testing.T) {
+    items := []model.LineItem{
+        model.LineItem{Qty: 1, Cents: 1000},
+    }
+    t.Run("standard", fn(sub *testing.T) {
+        sub.Assert(Checkout(items, 200, model.Tier.Standard) == 800, "standard")
+    })
+    t.Run("pro", fn(sub *testing.T) {
+        sub.Assert(Checkout(items, 200, model.Tier.Pro) == 700, "pro")
+    })
+}

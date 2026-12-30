@@ -1,0 +1,46 @@
+id: t3_f39_cross_target_with_opt_os_and_dwarf
+feature: F39
+features: F39, F36, F24
+tier: 3
+expect: ok
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: Os
+target: aarch64-unknown-linux-gnu
+debug_info: true
+expect_format: elf
+expect_arch: aarch64
+expect_dwarf: true
+expect_eh_frame: true
+expect_symbol: main
+description: Cross-compiles multi-package generics and interfaces to ARM64 Linux ELF with -Os and DWARF debug info
+--- file: codec/codec.mink ---
+package codec
+
+type Measurer interface {
+    fn Size(*self) int
+}
+
+type Frame[T] struct {
+    Val T
+    Len int
+}
+
+impl Measurer for Frame[int] {
+    fn Size(*self) int {
+        return self.Len
+    }
+}
+
+fn Measure[T Measurer](x *T) int {
+    return x.Size()
+}
+--- file: main.mink ---
+package main
+
+import "codec"
+
+fn main() {
+    f := codec.Frame[int]{Val: 7, Len: 64}
+    codec.Measure(&f)
+}

@@ -1,0 +1,54 @@
+id: t1_f21_struct_and_methods
+feature: F21
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+description: Formats unformatted struct declaration, impl methods, and expressions to canonical 4-space Go style
+verify_exec: Run=30
+--- file: input.mink ---
+package   main
+
+type  Point  struct{
+	X   int
+  Y int
+}
+
+impl   Point {
+	fn  Scale( *self , factor int ){
+	self.X=self.X*factor
+		self.Y = self.Y * factor
+	}
+  fn Sum(self)int{
+    return   self.X+self.Y
+  }
+}
+
+fn  Run( )  int {
+	p:=Point{X:2,Y:3}
+  p.Scale(6)
+	return  p.Sum()
+}
+--- file: expected.mink ---
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+impl Point {
+    fn Scale(*self, factor int) {
+        self.X = self.X * factor
+        self.Y = self.Y * factor
+    }
+
+    fn Sum(self) int {
+        return self.X + self.Y
+    }
+}
+
+fn Run() int {
+    p := Point{X: 2, Y: 3}
+    p.Scale(6)
+    return p.Sum()
+}

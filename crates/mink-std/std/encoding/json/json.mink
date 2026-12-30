@@ -462,7 +462,7 @@ fn formatNumber(x f64) string {
             return strconv.Itoa(iv)
         }
     }
-    return strconv.FormatFloat(x)
+    return strconv.FormatFloat(x, -1)
 }
 
 fn repeatIndent(indent string, depth int) string {
@@ -585,12 +585,12 @@ fn Decode[T Deserialize](v Value) Result[T, string] {
     return T.FromJSON(v)
 }
 
-fn Marshal[T Serialize](v T) string {
-    return Stringify(v.ToJSON())
+fn Marshal[T Serialize](v T) Result[string, string] {
+    return Ok(Stringify(v.ToJSON()))
 }
 
-fn MarshalIndent[T Serialize](v T, indent string) string {
-    return StringifyIndent(v.ToJSON(), indent)
+fn MarshalIndent[T Serialize](v T, indent string) Result[string, string] {
+    return Ok(StringifyIndent(v.ToJSON(), indent))
 }
 
 fn Unmarshal[T Deserialize](data string) Result[T, string] {
@@ -883,6 +883,42 @@ fn DecodeMap[T Deserialize](v Value) Result[map[string]T, string] {
     }
 }
 
+impl[T Serialize] Serialize for Option[T] {
+    fn ToJSON(self) Value {
+        return EncodeOption(self)
+    }
+}
+
+impl[T Deserialize] Deserialize for Option[T] {
+    fn FromJSON(v Value) Result[Option[T], string] {
+        return DecodeOption[T](v)
+    }
+}
+
+impl[T Serialize] Serialize for []T {
+    fn ToJSON(self) Value {
+        return EncodeSlice(self)
+    }
+}
+
+impl[T Deserialize] Deserialize for []T {
+    fn FromJSON(v Value) Result[[]T, string] {
+        return DecodeSlice[T](v)
+    }
+}
+
+impl[T Serialize] Serialize for map[string]T {
+    fn ToJSON(self) Value {
+        return EncodeMap(self)
+    }
+}
+
+impl[T Deserialize] Deserialize for map[string]T {
+    fn FromJSON(v Value) Result[map[string]T, string] {
+        return DecodeMap[T](v)
+    }
+}
+
 // ============================================================================
 // JIT Derive Macros: #[derive(Serialize)] & #[derive(Deserialize)]
 // ============================================================================
@@ -1097,6 +1133,7 @@ macro Deserialize(item Ast) Ast {
             fname := ast_field_name(item, i)
             fty := ast_field_type(item, i)
             jkey := fname
+            skip_field := false
             acount := ast_field_attr_count(item, i)
             for a := 0; a < acount; a = a + 1 {
                 if ast_field_attr_name(item, i, a) == "json" {
@@ -1106,6 +1143,8 @@ macro Deserialize(item Ast) Ast {
                         av := ast_field_attr_arg(item, i, a, k)
                         if ak == "rename" {
                             jkey = av
+                        } else if ak == "" && av == "skip" {
+                            skip_field = true
                         }
                     }
                 }
@@ -1114,7 +1153,23 @@ macro Deserialize(item Ast) Ast {
             is_opt := len(fty) > 8 && fty[0:7] == "Option[" && fty[len(fty) - 1] == 93
             is_slice := len(fty) > 2 && fty[0:2] == "[]"
             is_map := len(fty) > 11 && fty[0:11] == "map[string]"
-            if is_opt {
+            if skip_field {
+                if is_opt {
+                    body = body + "var " + bvar + " " + fty + " = None\n"
+                } else if is_slice {
+                    body = body + bvar + " := make(" + fty + ", 0)\n"
+                } else if is_map {
+                    body = body + bvar + " := make(" + fty + ")\n"
+                } else if fty == "string" {
+                    body = body + bvar + " := \"\"\n"
+                } else if fty == "bool" {
+                    body = body + bvar + " := false\n"
+                } else if fty == "f32" || fty == "f64" {
+                    body = body + bvar + " := " + fty + "(0.0)\n"
+                } else {
+                    body = body + bvar + " := " + fty + "(0)\n"
+                }
+            } else if is_opt {
                 inner := fty[7:len(fty) - 1]
                 body = body + "var " + bvar + " " + fty + " = None\n"
                 body = body + "match _obj[\"" + jkey + "\"] {\n"

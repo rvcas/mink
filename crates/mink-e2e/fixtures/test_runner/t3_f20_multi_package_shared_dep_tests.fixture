@@ -1,0 +1,60 @@
+id: t3_f20_multi_package_shared_dep_tests
+feature: F20
+features: F20, F35, F43
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+mode: path
+description: Discovers and executes tests across multiple packages sharing an internal dependency
+expect_passed: 3
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestCoreClamp=passed
+expect_case: TestSvcScore=passed
+expect_case: TestSvcBonus=passed
+--- file: core/core.mink ---
+package core
+
+fn Clamp(v int, lo int, hi int) int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+--- file: core/core_test.mink ---
+package core
+
+import "std/testing"
+
+fn TestCoreClamp(t *testing.T) {
+    t.Assert(Clamp(-5, 0, 10) == 0, "clamp low")
+    t.Assert(Clamp(5, 0, 10) == 5, "clamp mid")
+    t.Assert(Clamp(99, 0, 10) == 10, "clamp high")
+}
+--- file: svc/svc.mink ---
+package svc
+
+import "core"
+
+fn Score(raw int) int {
+    return core.Clamp(raw, 0, 100)
+}
+
+fn BonusScore(raw int, bonus int) int {
+    return core.Clamp(raw + bonus, 0, 100)
+}
+--- file: svc/svc_test.mink ---
+package svc
+
+import "std/testing"
+
+fn TestSvcScore(t *testing.T) {
+    t.Assert(Score(120) == 100, "score capped at 100")
+}
+
+fn TestSvcBonus(t *testing.T) {
+    t.Assert(BonusScore(70, 15) == 85, "bonus applied within range")
+}

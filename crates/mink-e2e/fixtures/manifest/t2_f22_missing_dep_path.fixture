@@ -1,0 +1,16 @@
+id: t2_f22_missing_dep_path
+feature: F22
+tier: 2
+expect: err
+phase_a_check: none
+api: load
+load_target: app
+description: Reports a ManifestError when a local path dependency target directory does not exist
+expect_err_contains: ghost
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ghost = { path = "../ghost_missing" }

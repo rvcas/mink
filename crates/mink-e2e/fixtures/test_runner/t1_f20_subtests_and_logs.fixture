@@ -1,0 +1,29 @@
+id: t1_f20_subtests_and_logs
+feature: F20
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+mode: both
+description: Runs nested t.Run subtests and captures t.Log messages in TestCaseResult.logs
+expect_passed: 1
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestSubtests=passed
+expect_log: TestSubtests=parent-log
+--- file: sub_test.mink ---
+package sub
+
+import "std/testing"
+
+fn TestSubtests(t *testing.T) {
+    t.Assert(t.Name() == "TestSubtests", "parent name mismatch")
+    t.Log("parent-log")
+    t.Run("sub_a", fn(sub *testing.T) {
+        sub.Assert(sub.Name() == "TestSubtests/sub_a", "sub_a name mismatch")
+        sub.Assert(10 + 5 == 15, "sub_a arithmetic")
+    })
+    t.Run("sub_b", fn(sub *testing.T) {
+        sub.Assert(sub.Name() == "TestSubtests/sub_b", "sub_b name mismatch")
+        sub.Assert(3 * 4 == 12, "sub_b arithmetic")
+    })
+}

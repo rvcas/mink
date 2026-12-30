@@ -339,7 +339,7 @@ fn exec_gc_concurrent_stress_with_goroutines_and_write_barrier() {
                 }
                 got = got + 1
             }
-            _ := <-stop
+            _ = <-stop
             return total
         }
     "#
@@ -620,14 +620,14 @@ fn exec_select_blocking_default_send_recv_and_closed() {
                             Some(_) => { aWins = aWins + 1 }
                             None => { return -8 }
                         }
-                        _ := <-b
+                        _ = <-b
                     }
                     v := <-b => {
                         match v {
                             Some(_) => { bWins = bWins + 1 }
                             None => { return -9 }
                         }
-                        _ := <-a
+                        _ = <-a
                     }
                 }
                 iter = iter + 1

@@ -1,0 +1,30 @@
+id: t1_f23_hover_types
+feature: F23
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+description: Resolves hover type signatures for locals, functions, structs, and struct fields
+expect_hover: main.mink | 14:11 => int
+expect_hover: main.mink | 13:13 => fn
+expect_hover: main.mink | 13:17 => Point
+expect_hover: main.mink | 13:20 => int
+--- file: main.mink ---
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+fn Add(a int, b int) int {
+    return a + b
+}
+
+fn Run() int {
+    pt := Point{X: 3, Y: 4}
+    total := Add(pt.X, pt.Y)
+    return total
+}

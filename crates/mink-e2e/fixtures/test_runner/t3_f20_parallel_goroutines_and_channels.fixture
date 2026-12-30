@@ -1,0 +1,82 @@
+id: t3_f20_parallel_goroutines_and_channels
+feature: F20
+features: F20, F35, F37
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+mode: both
+parallel: true
+jobs: 4
+description: Runs parallel tests that internally spawn goroutines communicating over channels and WaitGroup
+expect_passed: 3
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestChanPipeline=passed
+expect_case: TestWaitGroupFanout=passed
+expect_case: TestBufferedCollect=passed
+--- file: conc_test.mink ---
+package concpkg
+
+import (
+    "std/sync"
+    "std/testing"
+)
+
+fn TestChanPipeline(t *testing.T) {
+    t.Parallel()
+    ch := make(chan int, 4)
+    go fn() {
+        for i := 1; i <= 4; i += 1 {
+            ch <- i * 10
+        }
+    }()
+    sum := 0
+    for i := 0; i < 4; i += 1 {
+        match <-ch {
+            Some(v) => { sum += v }
+            None => { t.Error("unexpected channel close") }
+        }
+    }
+    t.Assert(sum == 100, "pipeline sum must equal 100")
+}
+
+fn TestWaitGroupFanout(t *testing.T) {
+    t.Parallel()
+    wg := sync.NewWaitGroup()
+    res := make(chan int, 4)
+    for i := 1; i <= 4; i += 1 {
+        val := i
+        wg.Add(1)
+        go fn() {
+            defer wg.Done()
+            res <- val * val
+        }()
+    }
+    wg.Wait()
+    total := 0
+    for i := 0; i < 4; i += 1 {
+        match <-res {
+            Some(v) => { total += v }
+            None => { t.Error("missing worker result") }
+        }
+    }
+    t.Assert(total == 30, "sum of squares 1..4 must equal 30")
+}
+
+fn TestBufferedCollect(t *testing.T) {
+    t.Parallel()
+    out := make(chan int, 2)
+    go fn() { out <- 19 }()
+    go fn() { out <- 23 }()
+    a := 0
+    b := 0
+    match <-out {
+        Some(v) => { a = v }
+        None => { t.Error("missing a") }
+    }
+    match <-out {
+        Some(v) => { b = v }
+        None => { t.Error("missing b") }
+    }
+    t.Assert(a + b == 42, "collected values must sum to 42")
+}

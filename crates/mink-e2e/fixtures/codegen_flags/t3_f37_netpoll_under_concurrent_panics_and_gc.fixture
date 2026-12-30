@@ -1,0 +1,120 @@
+id: t3_f37_netpoll_under_concurrent_panics_and_gc
+feature: F37
+features: F37, F24, F25
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+check_kind: netpoll_stats
+run_fn: Run
+expect_return: 0
+expect_min_polls: 1
+description: Exercises netpoller loopback TCP echo concurrently with GC cycles and recovered goroutine panics
+--- file: main.mink ---
+package main
+
+import "std/net"
+
+fn ReadExact(c net.Conn, expected int) Result[string, string] {
+    buf := ""
+    for len(buf) < expected {
+        rem := expected - len(buf)
+        match c.Read(rem) {
+            Ok(chunk) => {
+                if len(chunk) == 0 {
+                    return Err("eof")
+                }
+                buf = buf + chunk
+            }
+            Err(e) => { return Err(e) }
+        }
+    }
+    return Ok(buf)
+}
+
+fn Run() int {
+    addrCh := make(chan string, 1)
+    srvDone := make(chan int, 1)
+    panicDone := make(chan int, 1)
+
+    go fn() {
+        defer fn() {
+            match recover() {
+                Some(m) => {
+                    if m == "netpoll-panic" {
+                        panicDone <- 0
+                    } else {
+                        panicDone <- 1
+                    }
+                }
+                None => { panicDone <- 2 }
+            }
+        }()
+        gc()
+        panic("netpoll-panic")
+    }()
+
+    go fn() {
+        match net.Listen("tcp", "127.0.0.1:0") {
+            Ok(ln) => {
+                defer fn() { ln.Close() }()
+                addrCh <- ln.LocalAddr()
+                match ln.Accept() {
+                    Ok(c) => {
+                        defer fn() { c.Close() }()
+                        gc()
+                        match ReadExact(c, 4) {
+                            Ok(msg) => {
+                                c.Write("ok:" + msg)
+                                srvDone <- 0
+                            }
+                            Err(_) => { srvDone <- 1 }
+                        }
+                    }
+                    Err(_) => { srvDone <- 2 }
+                }
+            }
+            Err(_) => {
+                addrCh <- ""
+                srvDone <- 3
+            }
+        }
+    }()
+
+    addr := ""
+    match <-addrCh {
+        Some(a) => { addr = a }
+        None => { return 1 }
+    }
+    if len(addr) == 0 { return 2 }
+
+    match net.Dial("tcp", addr) {
+        Ok(c) => {
+            defer fn() { c.Close() }()
+            match c.Write("sync") {
+                Ok(_) => {}
+                Err(_) => { return 3 }
+            }
+            match ReadExact(c, 7) {
+                Ok(reply) => {
+                    if reply != "ok:sync" { return 4 }
+                }
+                Err(_) => { return 5 }
+            }
+        }
+        Err(_) => { return 6 }
+    }
+
+    match <-srvDone {
+        Some(code) => {
+            if code != 0 { return 7 }
+        }
+        None => { return 8 }
+    }
+    match <-panicDone {
+        Some(code) => {
+            if code != 0 { return 9 }
+        }
+        None => { return 10 }
+    }
+    return 0
+}

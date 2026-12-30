@@ -1,0 +1,48 @@
+id: t1_f24_last_panic_trace_nested
+feature: F24
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+check_kind: panic_trace
+run_fn: Run
+expect_return: 0
+expect_trace_contains: InnerBoom
+expect_trace_contains: Middle
+expect_trace_contains: trace_demo.mink:
+description: Captures a readable file:line call stack trace in last_panic_trace for nested recovered panics
+--- file: trace_demo.mink ---
+package main
+
+fn InnerBoom() int {
+    panic("trace-check")
+}
+
+fn Middle() int {
+    return InnerBoom() + 1
+}
+
+fn Outer() int {
+    return Middle() + 1
+}
+
+fn RunSafely() string {
+    captured := ""
+    fn() {
+        defer fn() {
+            match recover() {
+                Some(m) => { captured = m }
+                None => {}
+            }
+        }()
+        Outer()
+    }()
+    return captured
+}
+
+fn Run() int {
+    msg := RunSafely()
+    if msg != "trace-check" {
+        return 1
+    }
+    return 0
+}

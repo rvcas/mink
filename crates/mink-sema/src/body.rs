@@ -2327,7 +2327,20 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 }
 
                 let stmt_ctx = self.pkg.ast.stmt_context(id);
-                if let Some(&prev_id) = self.scopes.last().and_then(|s| s.get(&(name, stmt_ctx))) {
+                if name == self.pkg.underscore_sym {
+                    let stmt_span = self.pkg.ast.stmt_span(id);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error("no new variables on left side of `:=`")
+                            .with_code("E0204")
+                            .with_label(
+                                stmt_span,
+                                "at least one non-`_` variable must be newly declared in this block",
+                            )
+                            .with_help("use `_ = ...` instead of `_ := ...`"),
+                    );
+                } else if let Some(&prev_id) =
+                    self.scopes.last().and_then(|s| s.get(&(name, stmt_ctx)))
+                {
                     let prev_span = self.locals[prev_id.index()].span;
                     let s = self.pkg.interner.resolve(name);
                     self.pkg.diagnostics.push(
@@ -2353,7 +2366,9 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 }
 
                 let lid = self.define_local(name, init_ty, name_span);
-                if let Some(scope) = self.scopes.last_mut() {
+                if name != self.pkg.underscore_sym
+                    && let Some(scope) = self.scopes.last_mut()
+                {
                     scope.insert((name, stmt_ctx), lid);
                 }
                 self.pkg.stmt_locals[id.index()] = Some(lid);

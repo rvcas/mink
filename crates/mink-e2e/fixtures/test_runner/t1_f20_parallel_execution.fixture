@@ -1,0 +1,48 @@
+id: t1_f20_parallel_execution
+feature: F20
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+mode: both
+parallel: true
+jobs: 2
+description: Executes multiple t.Parallel() tests concurrently with bounded job concurrency
+expect_passed: 4
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestPar1=passed
+expect_case: TestPar2=passed
+expect_case: TestPar3=passed
+expect_case: TestPar4=passed
+--- file: par_test.mink ---
+package parpkg
+
+import "std/testing"
+
+fn sumTo(n int) int {
+    acc := 0
+    for i := 1; i <= n; i += 1 {
+        acc += i
+    }
+    return acc
+}
+
+fn TestPar1(t *testing.T) {
+    t.Parallel()
+    t.Assert(sumTo(10) == 55, "sumTo(10)")
+}
+
+fn TestPar2(t *testing.T) {
+    t.Parallel()
+    t.Assert(sumTo(20) == 210, "sumTo(20)")
+}
+
+fn TestPar3(t *testing.T) {
+    t.Parallel()
+    t.Assert(sumTo(30) == 465, "sumTo(30)")
+}
+
+fn TestPar4(t *testing.T) {
+    t.Parallel()
+    t.Assert(sumTo(40) == 820, "sumTo(40)")
+}

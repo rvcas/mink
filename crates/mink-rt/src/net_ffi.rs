@@ -42,15 +42,20 @@ fn udps() -> &'static RwLock<HashMap<i64, MinkUdpSocket>> {
     UDP_SOCKETS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn decode_deadline(delta_ms: i64) -> Option<Instant> {
-    if delta_ms < 0 {
+fn decode_deadline(val: i64) -> Option<Instant> {
+    if val <= 0 {
         None
-    } else if delta_ms == 0 {
-        // Immediate expiration: subtract 1ms if representable, else Instant::now().
-        let now = Instant::now();
-        Some(now.checked_sub(Duration::from_millis(1)).unwrap_or(now))
+    } else if val >= 1_000_000_000_000 {
+        let now_ms = crate::std_rt::mink_rt_time_now();
+        let diff = val - now_ms;
+        if diff <= 0 {
+            let now = Instant::now();
+            Some(now.checked_sub(Duration::from_millis(1)).unwrap_or(now))
+        } else {
+            Some(Instant::now() + Duration::from_millis(diff as u64))
+        }
     } else {
-        Some(Instant::now() + Duration::from_millis(delta_ms as u64))
+        Some(Instant::now() + Duration::from_millis(val as u64))
     }
 }
 

@@ -1,0 +1,67 @@
+id: t4_f23_realistic_package_lsp_session
+feature: F23
+features: F23, F22, F43
+tier: 4
+expect: ok
+phase_a_check: parse_ok
+transport: both
+target_file: main.mink
+expect_diag_count: 0
+vfs_edit: main.mink
+expect_after_edit_diag_count: >=1
+rpc_sequence: initialize,didOpen,definition,completion,didChange,didChange,shutdown,exit
+description: Full multi-package JSON-RPC LSP workflow with cross-file goto-def, method completion, live error didChange, and recovery fix
+expect_goto: main.mink | 8:15 => model/types.mink:2:5
+expect_goto: main.mink | 10:22 => engine/calc.mink:4:3
+expect_completion: main.mink | 9:11 => Count,Total,Sum
+--- file: mink.toml ---
+[package]
+name = "analytics"
+version = "0.1.0"
+--- file: model/types.mink ---
+package model
+
+type Metric struct {
+    Count int
+    Total int
+}
+
+impl Metric {
+    fn Sum(self) int {
+        return self.Count + self.Total
+    }
+}
+--- file: engine/calc.mink ---
+package engine
+
+import "model"
+
+fn Evaluate(m model.Metric) int {
+    return m.Sum() * 2
+}
+--- file: main.mink ---
+package main
+
+import (
+    "engine"
+    "model"
+)
+
+fn Run() int {
+    m := model.Metric{Count: 4, Total: 6}
+    a := m.Sum()
+    return a + engine.Evaluate(m)
+}
+--- file: main.mink.edited ---
+package main
+
+import (
+    "engine"
+    "model"
+)
+
+fn Run() int {
+    m := model.Metric{Count: 4, Total: 6}
+    a := m.Sum()
+    return "broken-return" + a + engine.Evaluate(m)
+}

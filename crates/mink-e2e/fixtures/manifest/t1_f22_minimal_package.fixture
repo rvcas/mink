@@ -1,0 +1,21 @@
+id: t1_f22_minimal_package
+feature: F22
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+api: both
+load_target: .
+description: Parses and loads a minimal single-package mink.toml manifest and runs its entry package
+expect_pkg_name: hello
+expect_pkg_version: 0.1.0
+verify_driver_run: . | Run=42
+--- file: mink.toml ---
+[package]
+name = "hello"
+version = "0.1.0"
+--- file: main.mink ---
+package main
+
+fn Run() int {
+    return 42
+}

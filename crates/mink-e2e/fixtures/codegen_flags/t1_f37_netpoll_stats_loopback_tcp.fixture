@@ -1,0 +1,91 @@
+id: t1_f37_netpoll_stats_loopback_tcp
+feature: F37
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+check_kind: netpoll_stats
+run_fn: Run
+expect_return: 0
+expect_min_polls: 1
+description: Exercises the non-blocking epoll/kqueue netpoller via loopback TCP echo and observes netpoll_stats activity
+--- file: main.mink ---
+package main
+
+import "std/net"
+
+fn ReadExact(c net.Conn, expected int) Result[string, string] {
+    buf := ""
+    for len(buf) < expected {
+        rem := expected - len(buf)
+        match c.Read(rem) {
+            Ok(chunk) => {
+                if len(chunk) == 0 {
+                    return Err("eof")
+                }
+                buf = buf + chunk
+            }
+            Err(e) => { return Err(e) }
+        }
+    }
+    return Ok(buf)
+}
+
+fn Run() int {
+    addrCh := make(chan string, 1)
+    done := make(chan int, 1)
+
+    go fn() {
+        match net.Listen("tcp", "127.0.0.1:0") {
+            Ok(ln) => {
+                defer fn() { ln.Close() }()
+                addrCh <- ln.LocalAddr()
+                match ln.Accept() {
+                    Ok(c) => {
+                        defer fn() { c.Close() }()
+                        match ReadExact(c, 4) {
+                            Ok(msg) => {
+                                c.Write("ok:" + msg)
+                                done <- 0
+                            }
+                            Err(_) => { done <- 1 }
+                        }
+                    }
+                    Err(_) => { done <- 2 }
+                }
+            }
+            Err(_) => {
+                addrCh <- ""
+                done <- 3
+            }
+        }
+    }()
+
+    addr := ""
+    match <-addrCh {
+        Some(a) => { addr = a }
+        None => { return 1 }
+    }
+    if len(addr) == 0 { return 2 }
+
+    match net.Dial("tcp", addr) {
+        Ok(c) => {
+            defer fn() { c.Close() }()
+            match c.Write("ping") {
+                Ok(_) => {}
+                Err(_) => { return 3 }
+            }
+            match ReadExact(c, 7) {
+                Ok(reply) => {
+                    if reply != "ok:ping" { return 4 }
+                }
+                Err(_) => { return 5 }
+            }
+        }
+        Err(_) => { return 6 }
+    }
+
+    match <-done {
+        Some(code) => { return code }
+        None => { return 7 }
+    }
+}

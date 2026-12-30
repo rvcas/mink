@@ -1,0 +1,30 @@
+id: t1_f20_filter_subset
+feature: F20
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+mode: both
+filter: Alpha
+description: Filters test execution by substring so only matching TestAlpha* cases run
+expect_passed: 2
+expect_failed: 0
+expect_skipped: 0
+expect_case: TestAlpha=passed
+expect_case: TestAlphaTwo=passed
+forbid_case: TestBeta
+--- file: filter_test.mink ---
+package filterpkg
+
+import "std/testing"
+
+fn TestAlpha(t *testing.T) {
+    t.Assert(1 + 1 == 2, "alpha check")
+}
+
+fn TestBeta(t *testing.T) {
+    t.Error("TestBeta must be excluded by filter Alpha")
+}
+
+fn TestAlphaTwo(t *testing.T) {
+    t.Assert(2 + 2 == 4, "alpha two check")
+}

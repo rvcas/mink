@@ -1,0 +1,34 @@
+id: t1_f23_completions_scope_and_fields
+feature: F23
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+description: Offers member completions (fields and methods) after dot access and scope completions in function bodies
+expect_completion: main.mink | 19:12 => X,Y,Norm
+expect_completion: main.mink | 20:11 => Helper,Point
+--- file: main.mink ---
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+impl Point {
+    fn Norm(self) int {
+        return self.X + self.Y
+    }
+}
+
+fn Helper(v int) int {
+    return v + 1
+}
+
+fn Run() int {
+    pt := Point{X: 3, Y: 4}
+    a := pt.X
+    return Helper(a) + pt.Norm()
+}

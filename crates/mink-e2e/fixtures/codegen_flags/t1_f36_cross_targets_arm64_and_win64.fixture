@@ -1,0 +1,28 @@
+id: t1_f36_cross_targets_arm64_and_win64
+feature: F36
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: O2
+target: aarch64-unknown-linux-gnu
+debug_info: true
+expect_format: elf
+expect_arch: aarch64
+expect_dwarf: true
+expect_eh_frame: true
+also_target: aarch64-apple-darwin|macho|aarch64|false
+also_target: x86_64-pc-windows-msvc|coff|x86_64|false
+expect_symbol: Compute
+expect_symbol: main
+description: Cross-compiles AOT objects for Linux ARM64 ELF, macOS ARM64 Mach-O, and Windows x64 COFF
+--- file: main.mink ---
+package main
+
+fn Compute(a int, b int) int {
+    return a * b + 7
+}
+
+fn main() {
+    Compute(6, 7)
+}

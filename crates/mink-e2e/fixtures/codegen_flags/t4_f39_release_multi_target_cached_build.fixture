@@ -1,0 +1,60 @@
+id: t4_f39_release_multi_target_cached_build
+feature: F39
+features: F39, F36, F24, F43
+tier: 4
+expect: ok
+phase_a_check: compile_ok
+check_kind: cgu_cache
+cache_scenario: invalidate_on_opt_change
+edit_file: codec/codec.mink
+opt_level: O2
+debug_info: true
+expect_cache_files_min: 1
+expect_symbol: Encode
+expect_symbol: main
+expect_edited_symbol: EncodeV2
+expect_edited_symbol: Encode
+expect_edited_symbol: main
+also_target: aarch64-unknown-linux-gnu|elf|aarch64|true
+also_target: aarch64-apple-darwin|macho|aarch64|false
+description: Multi-package release build verifying CGU cache invalidation across optimization levels, package edits, DWARF, and ARM64 cross-targets
+--- file: codec/codec.mink ---
+package codec
+
+fn Encode(v int) int {
+    acc := 1
+    for i := 1; i <= v; i += 1 {
+        acc += i * 4 - 1
+    }
+    return acc
+}
+--- file: codec/codec.mink.edited ---
+package codec
+
+fn EncodeV2(v int) int {
+    acc := 3
+    for i := 1; i <= v; i += 1 {
+        acc += i * 8 + 1
+    }
+    return acc
+}
+
+fn Encode(v int) int {
+    return EncodeV2(v)
+}
+--- file: engine/engine.mink ---
+package engine
+
+import "codec"
+
+fn Pipeline(x int) int {
+    return codec.Encode(x) + 10
+}
+--- file: main.mink ---
+package main
+
+import "engine"
+
+fn main() {
+    engine.Pipeline(5)
+}

@@ -1,0 +1,48 @@
+id: t3_f22_workspace_with_tests
+feature: F22
+features: F22, F20, F35
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: .
+description: Loads a two-member workspace where app depends on lib and includes *_test.mink tests
+expect_workspace_member: lib
+expect_workspace_member: app
+expect_resolve: app | lib => lib
+--- file: mink.toml ---
+[workspace]
+members = ["lib", "app"]
+--- file: lib/mink.toml ---
+[package]
+name = "lib"
+version = "0.1.0"
+--- file: lib/lib.mink ---
+package lib
+
+fn Square(x int) int {
+    return x * x
+}
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib" }
+--- file: app/app.mink ---
+package app
+
+import "lib"
+
+fn Area(side int) int {
+    return lib.Square(side)
+}
+--- file: app/app_test.mink ---
+package app
+
+import "std/testing"
+
+fn TestArea(t *testing.T) {
+    t.Assert(Area(6) == 36, "Area(6) must equal 36")
+}

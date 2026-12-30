@@ -1,0 +1,22 @@
+id: t2_f22_unknown_workspace_member
+feature: F22
+tier: 2
+expect: err
+phase_a_check: parse_ok
+api: load
+load_target: .
+description: Rejects a workspace manifest listing a member path that does not exist on disk
+expect_err_contains: missing
+--- file: mink.toml ---
+[workspace]
+members = ["packages/real", "packages/missing"]
+--- file: packages/real/mink.toml ---
+[package]
+name = "real"
+version = "0.1.0"
+--- file: packages/real/real.mink ---
+package real
+
+fn One() int {
+    return 1
+}

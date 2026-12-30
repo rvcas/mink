@@ -3,9 +3,7 @@ package net
 import "std/io"
 
 type Conn interface {
-    io.Reader
-    io.Writer
-    io.Closer
+    io.ReadWriteCloser
     fn LocalAddr(*self) string
     fn RemoteAddr(*self) string
     fn SetDeadline(*self, deltaMs int) Result[int, string]
@@ -17,6 +15,9 @@ type Listener interface {
     fn Accept(*self) Result[Conn, string]
     fn Close(*self) Result[int, string]
     fn Addr(*self) string
+    fn LocalAddr(*self) string {
+        return self.Addr()
+    }
 }
 
 type TCPConn struct {
@@ -249,7 +250,10 @@ fn DialTimeout(network string, addr string, timeoutMs int) Result[Conn, string] 
     return Err(err)
 }
 
-fn ListenUDP(addr string) Result[UDPConn, string] {
+fn ListenUDP(network string, addr string) Result[UDPConn, string] {
+    if network != "udp" && network != "udp4" && network != "udp6" {
+        return Err("net.ListenUDP: unsupported network: " + network)
+    }
     err := ""
     id := __mink_net_udp_bind(addr, &err)
     if id > 0 {
@@ -259,10 +263,7 @@ fn ListenUDP(addr string) Result[UDPConn, string] {
 }
 
 fn ListenPacket(network string, addr string) Result[UDPConn, string] {
-    if network != "udp" && network != "udp4" && network != "udp6" {
-        return Err("net.ListenPacket: unsupported network: " + network)
-    }
-    return ListenUDP(addr)
+    return ListenUDP(network, addr)
 }
 
 fn LookupHost(host string) Result[[]string, string] {

@@ -1,0 +1,44 @@
+id: t1_f21_already_canonical_idempotent
+feature: F21
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+expect_already_formatted: true
+description: Recognizes already-canonical 4-space Mink code as formatted and leaves it unchanged
+verify_exec: Run=7
+--- file: input.mink ---
+package main
+
+type Pair struct {
+    Min int
+    Max int
+}
+
+impl Pair {
+    fn Span(self) int {
+        return self.Max - self.Min
+    }
+}
+
+fn Run() int {
+    p := Pair{Min: 3, Max: 10}
+    return p.Span()
+}
+--- file: expected.mink ---
+package main
+
+type Pair struct {
+    Min int
+    Max int
+}
+
+impl Pair {
+    fn Span(self) int {
+        return self.Max - self.Min
+    }
+}
+
+fn Run() int {
+    p := Pair{Min: 3, Max: 10}
+    return p.Span()
+}

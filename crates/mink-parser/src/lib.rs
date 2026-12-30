@@ -4325,8 +4325,20 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(sym) => {
                 let start = self.bump_span();
-                if self.lookup_splice(sym).is_some() {
-                    self.parse_splice_error_type(start, start, true)
+                if let Some(splice) = self.lookup_splice(sym) {
+                    if let Some(eid) = splice.as_expr()
+                        && let ExprKind::Ident(orig_sym) = self.ast.expr_kind(eid)
+                    {
+                        let orig_ctx = self.ast.expr_context(eid);
+                        if self.at(TokenKind::LBracket) {
+                            self.parse_ident_generic_type_with_ctx(orig_sym, start, orig_ctx)
+                        } else {
+                            self.ast
+                                .push_type(TypeKind::Named(orig_sym), start, orig_ctx)
+                        }
+                    } else {
+                        self.parse_splice_error_type(start, start, true)
+                    }
                 } else if self.at(TokenKind::LBracket) {
                     self.parse_ident_generic_type(sym, start)
                 } else {
@@ -4379,9 +4391,22 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 TokenKind::Ident(assoc_name) => {
                     let nspan = self.bump_span();
-                    if self.lookup_splice(assoc_name).is_some() {
+                    let resolved_assoc = if let Some(splice) = self.lookup_splice(assoc_name) {
+                        if let Some(eid) = splice.as_expr()
+                            && let ExprKind::Ident(orig_sym) = self.ast.expr_kind(eid)
+                        {
+                            Some((orig_sym, self.ast.expr_context(eid)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((assoc_name, self.default_ctx))
+                    };
+                    let Some((assoc_name, assoc_ctx)) = resolved_assoc else {
                         ty = self.parse_splice_error_type(base_span, nspan, true);
-                    } else if matches!(self.ast.type_kind(ty), TypeKind::Error) {
+                        continue;
+                    };
+                    if matches!(self.ast.type_kind(ty), TypeKind::Error) {
                         ty = self.parse_splice_error_type(base_span, nspan, false);
                     } else if self.at(TokenKind::LBracket)
                         && let TypeKind::Named(pkg_sym) = self.ast.type_kind(ty)
@@ -4400,7 +4425,7 @@ impl<'a> Parser<'a> {
                                 args,
                             },
                             base_span.merge(end),
-                            self.default_ctx,
+                            assoc_ctx,
                         );
                     } else {
                         ty = self.ast.push_type(
@@ -4410,7 +4435,7 @@ impl<'a> Parser<'a> {
                                 name_span: nspan,
                             },
                             base_span.merge(nspan),
-                            self.default_ctx,
+                            assoc_ctx,
                         );
                     }
                 }
@@ -4445,6 +4470,16 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_ident_generic_type(&mut self, sym: Symbol, start: Span) -> TypeId {
+        self.parse_ident_generic_type_with_ctx(sym, start, self.default_ctx)
+    }
+
+    #[inline(never)]
+    fn parse_ident_generic_type_with_ctx(
+        &mut self,
+        sym: Symbol,
+        start: Span,
+        ctx: SyntaxContext,
+    ) -> TypeId {
         let lbracket_span = self.bump_span();
         let mut args = Vec::new();
         while !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
@@ -4474,7 +4509,7 @@ impl<'a> Parser<'a> {
                 args: range,
             },
             start.merge(end),
-            self.default_ctx,
+            ctx,
         )
     }
 
@@ -15841,7 +15876,9 @@ fn Sample() int { return 42 }
             (
                 "a_neg_dbl_ptr_p_e1",
                 "((*__mink_ast_splice_p__, __mink_ast_splice_e1__))(x)",
-                &["E0272", "E0272"][..],
+                // `__mink_ast_splice_p__` is an identifier splice (valid in type position);
+                // only the non-identifier `__mink_ast_splice_e1__` emits E0272.
+                &["E0272"][..],
             ),
             (
                 "a_neg_ptr_a_e0",

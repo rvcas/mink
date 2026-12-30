@@ -1,0 +1,40 @@
+id: t1_f22_workspace_members
+feature: F22
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: .
+description: Loads a multi-package workspace manifest and resolves inter-member path dependencies
+expect_workspace_member: crates/core
+expect_workspace_member: crates/cli
+expect_resolve: crates/cli | core => crates/core
+verify_driver_run: crates/cli | Run=100
+--- file: mink.toml ---
+[workspace]
+members = ["crates/core", "crates/cli"]
+--- file: crates/core/mink.toml ---
+[package]
+name = "core"
+version = "0.1.0"
+--- file: crates/core/core.mink ---
+package core
+
+fn Scale(x int) int {
+    return x * 10
+}
+--- file: crates/cli/mink.toml ---
+[package]
+name = "cli"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+--- file: crates/cli/main.mink ---
+package main
+
+import "core"
+
+fn Run() int {
+    return core.Scale(10)
+}

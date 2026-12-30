@@ -1,0 +1,55 @@
+id: t1_f21_enum_and_match_arms
+feature: F21
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+description: Formats enum declarations and match statement arms into canonical multi-line 4-space blocks
+verify_exec: Run=50
+--- file: input.mink ---
+package main
+
+type  Shape  enum{
+  Dot
+	Box( int , int )
+}
+
+fn Area( s Shape )int{
+  match  s{
+	Shape.Dot=>{
+    return 2
+  }
+  Shape.Box(w,h)=>{
+	return w*h
+  }
+  }
+}
+
+fn Run()int{
+	a:=Area(Shape.Dot)
+  b:=Area(Shape.Box(6,8))
+  return a+b
+}
+--- file: expected.mink ---
+package main
+
+type Shape enum {
+    Dot
+    Box(int, int)
+}
+
+fn Area(s Shape) int {
+    match s {
+        Shape.Dot => {
+            return 2
+        }
+        Shape.Box(w, h) => {
+            return w * h
+        }
+    }
+}
+
+fn Run() int {
+    a := Area(Shape.Dot)
+    b := Area(Shape.Box(6, 8))
+    return a + b
+}

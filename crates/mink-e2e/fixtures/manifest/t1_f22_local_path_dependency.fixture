@@ -1,0 +1,37 @@
+id: t1_f22_local_path_dependency
+feature: F22
+tier: 1
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: app
+description: Resolves a local path dependency declared in app/mink.toml pointing to ../mathlib
+expect_pkg_name: app
+expect_pkg_version: 0.1.0
+expect_resolve: app | mathlib => mathlib
+verify_driver_run: app | Run=42
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mathlib = { path = "../mathlib" }
+--- file: app/main.mink ---
+package main
+
+import "mathlib"
+
+fn Run() int {
+    return mathlib.Double(21)
+}
+--- file: mathlib/mink.toml ---
+[package]
+name = "mathlib"
+version = "0.1.0"
+--- file: mathlib/mathlib.mink ---
+package mathlib
+
+fn Double(x int) int {
+    return x * 2
+}

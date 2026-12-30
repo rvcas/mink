@@ -39,6 +39,71 @@ fn Sprintf(format string, args []string) string {
     return __mink_fmt_sprintf(format, args)
 }
 
+impl Debug for bool {
+    fn Debug(self) string { return FormatBool(self) }
+}
+impl Debug for int {
+    fn Debug(self) string { return FormatInt(self) }
+}
+impl Debug for i8 {
+    fn Debug(self) string { return FormatInt(int(self)) }
+}
+impl Debug for i16 {
+    fn Debug(self) string { return FormatInt(int(self)) }
+}
+impl Debug for i32 {
+    fn Debug(self) string { return FormatInt(int(self)) }
+}
+impl Debug for i64 {
+    fn Debug(self) string { return FormatInt(int(self)) }
+}
+impl Debug for uint {
+    fn Debug(self) string { return FormatUint(self) }
+}
+impl Debug for u8 {
+    fn Debug(self) string { return FormatUint(uint(self)) }
+}
+impl Debug for u16 {
+    fn Debug(self) string { return FormatUint(uint(self)) }
+}
+impl Debug for u32 {
+    fn Debug(self) string { return FormatUint(uint(self)) }
+}
+impl Debug for u64 {
+    fn Debug(self) string { return FormatUint(uint(self)) }
+}
+impl Debug for f32 {
+    fn Debug(self) string { return FormatFloat(f64(self)) }
+}
+impl Debug for f64 {
+    fn Debug(self) string { return FormatFloat(self) }
+}
+impl Debug for string {
+    fn Debug(self) string { return "\"" + self + "\"" }
+}
+
+impl[T Debug] Debug for Option[T] {
+    fn Debug(self) string {
+        match self {
+            Some(v) => { return "Some(" + v.Debug() + ")" }
+            None => { return "None" }
+        }
+    }
+}
+
+impl[T Debug] Debug for []T {
+    fn Debug(self) string {
+        out := "["
+        for i, v := range self {
+            if i > 0 {
+                out = out + ", "
+            }
+            out = out + v.Debug()
+        }
+        return out + "]"
+    }
+}
+
 #[derive_macro]
 macro Debug(item Ast) Ast {
     kind := ast_kind(item)

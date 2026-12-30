@@ -345,10 +345,10 @@ fn exec_f37_blocking_os_fifo_read_in_goroutines_with_concurrent_gc() {
             }}
 
             for i := 0; i < n; i += 1 {{
-                _ := <-started
+                _ = <-started
             }}
             // Allow all readers to enter the blocking kernel syscall.
-            _ := <-time.After(25)
+            _ = <-time.After(25)
 
             // While all `max_workers` readers are blocked in OS syscalls:
             // 1. Synchronous GC must NOT stall!
@@ -361,7 +361,7 @@ fn exec_f37_blocking_os_fifo_read_in_goroutines_with_concurrent_gc() {
                 p := fifos[i]
                 go fn() {{
                     defer wg.Done()
-                    _ := os.WriteFile(p, "unblock-mink")
+                    _ = os.WriteFile(p, "unblock-mink")
                 }}()
             }}
 
@@ -410,7 +410,7 @@ fn exec_f37_empty_select_goroutine_does_not_stall_scheduler_or_gc() {
                     go ParkForever(ready)
                 }
                 for i := 0; i < 12; i += 1 {
-                    _ := <-ready
+                    _ = <-ready
                 }
 
                 // Force GC while all 12 empty-select goroutines remain permanently parked.
@@ -580,7 +580,7 @@ fn exec_f37_timer_after_long_sleep_over_256ms() {
                     return -1
                 }
 
-                _ := <-longCh
+                _ = <-longCh
                 elapsed := time.Now() - start
                 if elapsed < 250 {
                     return -2
@@ -604,7 +604,7 @@ fn exec_f36_panic_recover_across_goroutines_and_aot_link() {
         fn InnerPanic(id int, ping chan int) {
             // Yield across goroutines/Ms between defer registration and panic to verify
             // PanicState + MinkPanicFrame register preservation across M migration.
-            _ := <-ping
+            _ = <-ping
             panic(fmt.Sprintf("boom-%d", id))
         }
 
@@ -993,7 +993,7 @@ fn exec_f37_call_backedge_loop_emits_gc_safepoint_no_stw_deadlock() {
                 }
 
                 for i := 0; i < 4; i += 1 {
-                    _ := <-started
+                    _ = <-started
                 }
 
                 // Trigger 5 STW GC cycles while all 4 Call-backedge workers are actively spinning.
@@ -1085,10 +1085,10 @@ fn exec_f37_64kib_probestack_nested_goroutine_defer_panic_recover_and_deep_recur
             fn Level2Panic(id int, gate1 chan int, gate2 chan int, innerTrace chan int) {
                 defer fn() {
                     // Inner defer yields across channels/Ms while panicking, does NOT recover.
-                    _ := <-gate2
+                    _ = <-gate2
                     innerTrace <- id
                 }()
-                _ := <-gate1
+                _ = <-gate1
                 panic(fmt.Sprintf("nested-%d", id))
             }
 
@@ -1244,7 +1244,7 @@ fn exec_f37_main_thread_outer_mutator_scope_prevents_unrooted_return_and_global_
             fn AllocAndTriggerPacedGc(seed int) *Payload {
                 p := Payload{A: seed, B: seed + 1, C: seed + 2, D: seed + 3}
                 ptr := &p
-                _ := make([]int, 8192)
+                _ = make([]int, 8192)
                 return ptr
             }
 
@@ -1530,7 +1530,7 @@ fn exec_f37_main_thread_outer_mutator_scope_prevents_unrooted_return_and_global_
 
             fn StopAndVerify() int {
                 gStop <- 1
-                _ := <-gDone
+                _ = <-gDone
                 gc()
                 gc()
                 bad := 0

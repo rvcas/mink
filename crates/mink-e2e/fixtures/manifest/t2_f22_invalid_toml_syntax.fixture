@@ -1,0 +1,13 @@
+id: t2_f22_invalid_toml_syntax
+feature: F22
+tier: 2
+expect: err
+phase_a_check: none
+api: both
+load_target: .
+description: Rejects syntactically malformed TOML in mink.toml with a clear ManifestError
+expect_err_contains: toml
+--- file: mink.toml ---
+[package
+name = "broken"
+version = "0.1.0"

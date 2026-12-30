@@ -1,0 +1,29 @@
+id: t1_f23_serve_io_jsonrpc_session
+feature: F23
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+transport: serve_io
+target_file: main.mink
+expect_diag_count: 0
+rpc_sequence: initialize,didOpen,hover,definition,completion,shutdown,exit
+description: Drives a complete in-process JSON-RPC session over Content-Length framed streams via serve_io
+expect_hover: main.mink | 13:11 => int
+expect_goto: main.mink | 12:11 => main.mink:6:3
+expect_completion: main.mink | 12:20 => Val
+--- file: main.mink ---
+package main
+
+type Box struct {
+    Val int
+}
+
+fn Double(n int) int {
+    return n * 2
+}
+
+fn Run() int {
+    b := Box{Val: 21}
+    res := Double(b.Val)
+    return res
+}

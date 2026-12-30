@@ -1,0 +1,26 @@
+id: t2_f36_macho_no_eh_frame_regression
+feature: F36
+tier: 2
+expect: ok
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: O2
+target: aarch64-apple-darwin
+debug_info: true
+expect_format: macho
+expect_arch: aarch64
+expect_dwarf: true
+expect_eh_frame: false
+also_target: x86_64-apple-darwin|macho|x86_64|false
+expect_symbol: main
+description: Verifies Mach-O objects disable unwind_info (.eh_frame) on both ARM64 and x86_64 Darwin targets
+--- file: main.mink ---
+package main
+
+fn Sum(a int, b int) int {
+    return a + b
+}
+
+fn main() {
+    Sum(10, 20)
+}

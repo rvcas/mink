@@ -1,0 +1,28 @@
+id: t1_f23_clean_diagnostics
+feature: F23
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+transport: both
+target_file: main.mink
+expect_diag_count: 0
+description: Reports zero LSP diagnostics for a valid Mink module using structs, methods, and std/strings
+--- file: main.mink ---
+package main
+
+import "std/strings"
+
+type Greeter struct {
+    Name string
+}
+
+impl Greeter {
+    fn Hello(self) string {
+        return "hi " + strings.ToUpper(self.Name)
+    }
+}
+
+fn Run() int {
+    g := Greeter{Name: "mink"}
+    return len(g.Hello())
+}

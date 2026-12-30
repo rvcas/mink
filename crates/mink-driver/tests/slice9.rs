@@ -33,7 +33,7 @@ fn diag_std_intrinsic_and_fmt_stringer_errors() {
                 __mink_fmt_print("forbidden")
                 p := Plain{x: 1}
                 fmt.Println(p)
-                _ := fmt.Sprintf("%v", p)
+                _ = fmt.Sprintf("%v", p)
             }
         "#
     );

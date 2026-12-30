@@ -1,0 +1,53 @@
+id: t3_f22_dep_subpackage_and_file_manifest_load
+feature: F22
+features: F22, F43
+tier: 3
+expect: ok
+phase_a_check: parse_ok
+api: load
+load_target: app/mink.toml
+description: Loads manifest by direct file path and resolves dependency root and subpackage across per-file imports
+expect_pkg_name: app
+expect_pkg_version: 0.1.0
+expect_resolve: app | util => util
+expect_resolve: app | util/sub => util/sub
+verify_driver_run: app | Run=55
+--- file: app/mink.toml ---
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+util = { path = "../util" }
+--- file: app/main.mink ---
+package main
+
+import "util"
+
+fn Run() int {
+    return util.Base() + Extra()
+}
+--- file: app/extra.mink ---
+package main
+
+import "util/sub"
+
+fn Extra() int {
+    return sub.Bonus()
+}
+--- file: util/mink.toml ---
+[package]
+name = "util"
+version = "0.1.0"
+--- file: util/util.mink ---
+package util
+
+fn Base() int {
+    return 40
+}
+--- file: util/sub/sub.mink ---
+package sub
+
+fn Bonus() int {
+    return 15
+}

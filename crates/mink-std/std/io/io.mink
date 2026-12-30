@@ -30,9 +30,9 @@ type WriteCloser interface {
 }
 
 type ReadWriteCloser interface {
-    Reader
-    Writer
-    Closer
+    ReadWriter
+    ReadCloser
+    WriteCloser
 }
 
 type ByteReader interface {

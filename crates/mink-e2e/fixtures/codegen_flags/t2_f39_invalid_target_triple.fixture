@@ -1,0 +1,21 @@
+id: t2_f39_invalid_target_triple
+feature: F39
+tier: 2
+expect: err
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: O0
+target: sparc-unknown-linux-gnu
+debug_info: true
+expect_err_contains: target
+description: Rejects an unsupported cross-compilation target triple cleanly via CodegenOptions without panicking
+--- file: main.mink ---
+package main
+
+fn Add(a int, b int) int {
+    return a + b
+}
+
+fn main() {
+    Add(1, 1)
+}

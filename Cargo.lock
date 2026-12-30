@@ -856,6 +856,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mink-e2e"
+version = "0.1.0"
+dependencies = [
+ "gimli 0.33.0",
+ "indoc",
+ "mink-codegen",
+ "mink-diagnostics",
+ "mink-driver",
+ "mink-rt",
+ "mink-span",
+ "mink-status",
+ "mink-test-support",
+ "object",
+ "target-lexicon",
+ "tempfile",
+]
+
+[[package]]
 name = "mink-fmt"
 version = "0.1.0"
 dependencies = [

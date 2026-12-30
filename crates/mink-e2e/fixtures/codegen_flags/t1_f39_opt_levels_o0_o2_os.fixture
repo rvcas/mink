@@ -1,0 +1,31 @@
+id: t1_f39_opt_levels_o0_o2_os
+feature: F39
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+check_kind: aot_options
+opt_level: O2
+also_compare_opt_levels: O0,O2,Os
+target: host
+debug_info: true
+expect_format: host
+expect_arch: host
+expect_dwarf: true
+expect_eh_frame: elf_only
+expect_symbol: Compute
+expect_symbol: main
+description: Compiles an AOT object across Cranelift optimization levels O0, O2, and Os with DWARF enabled
+--- file: main.mink ---
+package main
+
+fn Compute(n int) int {
+    acc := 0
+    for i := 1; i <= n; i += 1 {
+        acc += i * 3 - 1
+    }
+    return acc
+}
+
+fn main() {
+    Compute(25)
+}

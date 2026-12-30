@@ -128,15 +128,15 @@ fn WithCancel(parent Context) (Context, fn()) {
 }
 
 fn WithDeadline(parent Context, deadlineMs int) (Context, fn()) {
-    effective := deadlineMs
     match parent.Deadline() {
         Some(pd) => {
-            if pd < effective {
-                effective = pd
+            if pd <= deadlineMs {
+                return WithCancel(parent)
             }
         }
         None => {}
     }
+    effective := deadlineMs
     raw := cancelState{
         mu:       sync.NewMutex(),
         parent:   parent,

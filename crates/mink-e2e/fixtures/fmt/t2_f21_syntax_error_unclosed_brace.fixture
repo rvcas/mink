@@ -1,0 +1,12 @@
+id: t2_f21_syntax_error_unclosed_brace
+feature: F21
+tier: 2
+expect: err
+phase_a_check: no_ice
+description: Reports a DiagnosticBag error rather than panicking on an unclosed function brace
+expect_diag_contains: unclosed
+--- file: input.mink ---
+package main
+
+fn Broken() int {
+    return 1

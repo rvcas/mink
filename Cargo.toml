@@ -22,6 +22,7 @@ members = [
     "crates/mink-lsp",
     "crates/mink-test-support",
     "crates/mink-cli",
+    "crates/mink-e2e",
 ]
 
 [workspace.package]
@@ -56,6 +57,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 soa-rs = "1.0.1"
 insta = "1.49.0"
 indoc = "2.0.9"
+tempfile = "3.27.0"
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
 serde = { version = "1.0.230", features = ["derive"] }

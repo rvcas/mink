@@ -1,0 +1,27 @@
+id: t1_f39_cgu_cache_hit
+feature: F39
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+check_kind: cgu_cache
+cache_scenario: hit_on_identical
+opt_level: O0
+debug_info: true
+expect_cache_files_min: 1
+expect_symbol: Square
+expect_symbol: main
+description: Populates and hits the per-package content-hashed CGU object cache on identical rebuilds
+--- file: mathx/mathx.mink ---
+package mathx
+
+fn Square(x int) int {
+    return x * x
+}
+--- file: main.mink ---
+package main
+
+import "mathx"
+
+fn main() {
+    mathx.Square(9)
+}

@@ -1,0 +1,67 @@
+id: t1_f21_imports_and_control_flow
+feature: F21
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+description: Formats grouped imports, if/else, for loops, range iteration, and binary operator spacing
+verify_exec: Run=15
+--- file: input.mink ---
+package main
+
+import(
+	"std/strings"
+)
+
+fn Run()int{
+  xs:=[]int{1,2,3}
+	sum:=0
+  for _,v:=range xs{
+		sum+=v
+  }
+	for i:=0;i<2;i+=1{
+    if i==0{
+      sum+=0
+    }else{
+      sum+=0
+    }
+  }
+  a:=1
+  b:=2
+  c:=4
+	if strings.HasPrefix("mink-fmt","mink"){
+		sum+=a+b*c
+	}else{
+    sum=0
+  }
+	return sum
+}
+--- file: expected.mink ---
+package main
+
+import (
+    "std/strings"
+)
+
+fn Run() int {
+    xs := []int{1, 2, 3}
+    sum := 0
+    for _, v := range xs {
+        sum += v
+    }
+    for i := 0; i < 2; i += 1 {
+        if i == 0 {
+            sum += 0
+        } else {
+            sum += 0
+        }
+    }
+    a := 1
+    b := 2
+    c := 4
+    if strings.HasPrefix("mink-fmt", "mink") {
+        sum += a + b * c
+    } else {
+        sum = 0
+    }
+    return sum
+}

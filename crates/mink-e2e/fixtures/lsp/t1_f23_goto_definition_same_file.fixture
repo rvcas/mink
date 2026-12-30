@@ -1,0 +1,28 @@
+id: t1_f23_goto_definition_same_file
+feature: F23
+tier: 1
+expect: ok
+phase_a_check: compile_ok
+transport: host
+target_file: main.mink
+expect_diag_count: 0
+description: Navigates go-to-definition for function calls, struct types, and local variables within a file
+expect_goto: main.mink | 12:18 => main.mink:6:3
+expect_goto: main.mink | 12:9 => main.mink:2:5
+expect_goto: main.mink | 12:25 => main.mink:11:4
+--- file: main.mink ---
+package main
+
+type Point struct {
+    X int
+}
+
+fn Helper(v int) int {
+    return v * 2
+}
+
+fn Run() int {
+    val := 10
+    p := Point{X: Helper(val)}
+    return p.X
+}
