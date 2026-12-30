@@ -98,7 +98,7 @@ fn default_cache_dir(output_path: &Path) -> PathBuf {
     output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+        .unwrap_or(Path::new("."))
         .join(".mink-cache")
 }
 

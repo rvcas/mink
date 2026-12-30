@@ -584,7 +584,7 @@ pub fn check_path_with_opt_and_status(
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
+            .unwrap_or(Path::new("."))
             .to_path_buf();
         (dir, vec![path.to_path_buf()])
     };

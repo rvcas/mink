@@ -1033,7 +1033,7 @@ impl Solver<'_> {
                 return Ok(false);
             }
             let t = sv.stage2_keep(cx, ks)?;
-            Ok(t.is_some_and(|t| stop.map_or_else(|| cx.3.1.len() > prev, |v| !t.contains(&v))))
+            Ok(t.is_some_and(|t| stop.map_or(cx.3.1.len() > prev, |v| !t.contains(&v))))
         };
         if !dir_h.is_empty() && try_ks(self, cx, &b_core)? {
             return Ok(true);
