@@ -46,6 +46,15 @@ pub fn lookup_std_package(import_path: &str) -> Option<&'static [(&'static str, 
             "std/testing/testing.mink",
             include_str!("../std/testing/testing.mink"),
         )]),
+        "std/net" => Some(&[("std/net/net.mink", include_str!("../std/net/net.mink"))]),
+        "std/net/http" => Some(&[(
+            "std/net/http/http.mink",
+            include_str!("../std/net/http/http.mink"),
+        )]),
+        "std/encoding/json" => Some(&[(
+            "std/encoding/json/json.mink",
+            include_str!("../std/encoding/json/json.mink"),
+        )]),
         _ => None,
     }
 }
@@ -68,6 +77,9 @@ pub const fn std_package_paths() -> &'static [&'static str] {
         "std/path/filepath",
         "std/context",
         "std/testing",
+        "std/net",
+        "std/net/http",
+        "std/encoding/json",
     ]
 }
 

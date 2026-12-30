@@ -3209,6 +3209,35 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 });
                 (i_lid, v_lid)
             }
+            TyKind::Map(key_ty, val_ty) => {
+                if let (Some((isym, ispan, ictx)), Some((vsym, vspan, vctx))) =
+                    (index_info, value_info)
+                    && (isym, ictx) == (vsym, vctx)
+                {
+                    let s = self.pkg.interner.resolve(vsym);
+                    self.pkg.diagnostics.push(
+                        Diagnostic::error(format!("`{s}` is already declared in this block"))
+                            .with_code("E0204")
+                            .with_label(vspan, "redeclared here")
+                            .with_secondary_label(ispan, "first declared here"),
+                    );
+                }
+                let k_lid = index_info.map(|(sym, sp, ctx)| {
+                    let lid = self.define_local(sym, key_ty, sp);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert((sym, ctx), lid);
+                    }
+                    lid
+                });
+                let v_lid = value_info.map(|(sym, sp, ctx)| {
+                    let lid = self.define_local(sym, val_ty, sp);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert((sym, ctx), lid);
+                    }
+                    lid
+                });
+                (k_lid, v_lid)
+            }
             TyKind::Error => {
                 let i_lid = index_info.map(|(sym, sp, ctx)| {
                     let lid = self.define_local(sym, TyId::ERROR, sp);

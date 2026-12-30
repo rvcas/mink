@@ -1,0 +1,839 @@
+package http
+
+import "std/bufio"
+import "std/io"
+import "std/net"
+import "std/strconv"
+import "std/strings"
+import "std/sync"
+
+const StatusOK = 200
+const StatusCreated = 201
+const StatusAccepted = 202
+const StatusNoContent = 204
+const StatusMovedPermanently = 301
+const StatusFound = 302
+const StatusNotModified = 304
+const StatusBadRequest = 400
+const StatusUnauthorized = 401
+const StatusForbidden = 403
+const StatusNotFound = 404
+const StatusMethodNotAllowed = 405
+const StatusConflict = 409
+const StatusInternalServerError = 500
+const StatusNotImplemented = 501
+const StatusBadGateway = 502
+const StatusServiceUnavailable = 503
+
+fn StatusText(code int) string {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 202 { return "Accepted" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 501 { return "Not Implemented" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    return ""
+}
+
+fn CanonicalHeaderKey(key string) string {
+    raw := []byte(key)
+    out := make([]byte, 0)
+    upper := true
+    for i := 0; i < len(raw); i += 1 {
+        b := raw[i]
+        if upper && b >= 97 && b <= 122 {
+            b -= 32
+        } else if !upper && b >= 65 && b <= 90 {
+            b += 32
+        }
+        out = append(out, b)
+        upper = b == 45
+    }
+    return string(out)
+}
+
+type Header struct {
+    entries map[string][]string
+}
+
+fn NewHeader() Header {
+    return Header{entries: make(map[string][]string)}
+}
+
+impl Header {
+    fn Set(*self, key string, val string) {
+        ck := CanonicalHeaderKey(key)
+        vals := make([]string, 0)
+        vals = append(vals, val)
+        self.entries[ck] = vals
+    }
+
+    fn Add(*self, key string, val string) {
+        ck := CanonicalHeaderKey(key)
+        match self.entries[ck] {
+            Some(existing) => {
+                self.entries[ck] = append(existing, val)
+            }
+            None => {
+                vals := make([]string, 0)
+                vals = append(vals, val)
+                self.entries[ck] = vals
+            }
+        }
+    }
+
+    fn Get(self, key string) string {
+        ck := CanonicalHeaderKey(key)
+        match self.entries[ck] {
+            Some(vals) => {
+                if len(vals) > 0 {
+                    return vals[0]
+                }
+                return ""
+            }
+            None => { return "" }
+        }
+    }
+
+    fn Values(self, key string) []string {
+        ck := CanonicalHeaderKey(key)
+        match self.entries[ck] {
+            Some(vals) => { return vals }
+            None => { return make([]string, 0) }
+        }
+    }
+
+    fn Del(*self, key string) {
+        ck := CanonicalHeaderKey(key)
+        delete(self.entries, ck)
+    }
+}
+
+type URL struct {
+    Scheme   string
+    Host     string
+    Path     string
+    RawQuery string
+}
+
+fn hexDigitVal(b byte) int {
+    if b >= 48 && b <= 57 { return int(b) - 48 }
+    if b >= 97 && b <= 102 { return int(b) - 97 + 10 }
+    if b >= 65 && b <= 70 { return int(b) - 65 + 10 }
+    return -1
+}
+
+fn QueryUnescape(s string) Result[string, string] {
+    raw := []byte(s)
+    out := make([]byte, 0)
+    i := 0
+    for i < len(raw) {
+        b := raw[i]
+        if b == 43 {
+            out = append(out, byte(32))
+            i += 1
+        } else if b == 37 {
+            if i + 2 >= len(raw) {
+                return Err("http.QueryUnescape: invalid escape")
+            }
+            hi := hexDigitVal(raw[i + 1])
+            lo := hexDigitVal(raw[i + 2])
+            if hi < 0 || lo < 0 {
+                return Err("http.QueryUnescape: invalid hex escape")
+            }
+            out = append(out, byte(hi * 16 + lo))
+            i += 3
+        } else {
+            out = append(out, b)
+            i += 1
+        }
+    }
+    return Ok(string(out))
+}
+
+fn ParseURL(raw string) Result[URL, string] {
+    scheme := ""
+    rest := raw
+    schemeIdx := strings.Index(rest, "://")
+    if schemeIdx >= 0 {
+        scheme = strings.ToLower(rest[0:schemeIdx])
+        rest = rest[schemeIdx + 3:]
+    }
+    query := ""
+    qIdx := strings.Index(rest, "?")
+    if qIdx >= 0 {
+        query = rest[qIdx + 1:]
+        rest = rest[0:qIdx]
+    }
+    // Strip fragment if present
+    hashIdx := strings.Index(rest, "#")
+    if hashIdx >= 0 {
+        rest = rest[0:hashIdx]
+    }
+    hashQ := strings.Index(query, "#")
+    if hashQ >= 0 {
+        query = query[0:hashQ]
+    }
+    host := ""
+    path := ""
+    if len(scheme) > 0 {
+        slashIdx := strings.Index(rest, "/")
+        if slashIdx >= 0 {
+            host = rest[0:slashIdx]
+            path = rest[slashIdx:]
+        } else {
+            host = rest
+            path = "/"
+        }
+    } else {
+        path = rest
+        if len(path) == 0 {
+            path = "/"
+        }
+    }
+    return Ok(URL{
+        Scheme:   scheme,
+        Host:     host,
+        Path:     path,
+        RawQuery: query,
+    })
+}
+
+impl URL {
+    fn RequestURI(self) string {
+        p := self.Path
+        if len(p) == 0 {
+            p = "/"
+        }
+        if len(self.RawQuery) > 0 {
+            return p + "?" + self.RawQuery
+        }
+        return p
+    }
+
+    fn Query(self) map[string]string {
+        out := make(map[string]string)
+        if len(self.RawQuery) == 0 {
+            return out
+        }
+        parts := strings.Split(self.RawQuery, "&")
+        for _, part := range parts {
+            if len(part) == 0 {
+                continue
+            }
+            eq := strings.Index(part, "=")
+            if eq < 0 {
+                match QueryUnescape(part) {
+                    Ok(k) => { out[k] = "" }
+                    Err(_) => { out[part] = "" }
+                }
+            } else {
+                rk := part[0:eq]
+                rv := part[eq + 1:]
+                k := rk
+                v := rv
+                match QueryUnescape(rk) {
+                    Ok(uk) => { k = uk }
+                    Err(_) => {}
+                }
+                match QueryUnescape(rv) {
+                    Ok(uv) => { v = uv }
+                    Err(_) => {}
+                }
+                out[k] = v
+            }
+        }
+        return out
+    }
+}
+
+type Request struct {
+    Method     string
+    URL        URL
+    RawTarget  string
+    Proto      string
+    Header     Header
+    Body       string
+    Host       string
+    RemoteAddr string
+}
+
+fn NewRequest(method string, rawURL string, body string) Result[Request, string] {
+    u := ParseURL(rawURL)?
+    if len(u.Host) == 0 {
+        return Err("http.NewRequest: missing host in URL")
+    }
+    return Ok(Request{
+        Method:     method,
+        URL:        u,
+        RawTarget:  u.RequestURI(),
+        Proto:      "HTTP/1.1",
+        Header:     NewHeader(),
+        Body:       body,
+        Host:       u.Host,
+        RemoteAddr: "",
+    })
+}
+
+type Response struct {
+    Status     string
+    StatusCode int
+    Proto      string
+    Header     Header
+    Body       string
+}
+
+type ResponseWriter interface {
+    io.Writer
+    fn Header(*self) *Header
+    fn WriteHeader(*self, statusCode int)
+    fn WriteString(*self, s string) Result[int, string]
+}
+
+type respState struct {
+    header     Header
+    statusCode int
+    wroteHdr   bool
+    body       string
+}
+
+type bufferedResponseWriter struct {
+    st *respState
+}
+
+impl io.Writer for bufferedResponseWriter {
+    fn Write(*self, data string) Result[int, string] {
+        if !self.st.wroteHdr {
+            self.st.wroteHdr = true
+            self.st.statusCode = StatusOK
+        }
+        self.st.body += data
+        return Ok(len(data))
+    }
+}
+
+impl ResponseWriter for bufferedResponseWriter {
+    fn Header(*self) *Header {
+        return &self.st.header
+    }
+
+    fn WriteHeader(*self, statusCode int) {
+        if !self.st.wroteHdr {
+            self.st.wroteHdr = true
+            self.st.statusCode = statusCode
+        }
+    }
+
+    fn WriteString(*self, s string) Result[int, string] {
+        return self.Write(s)
+    }
+}
+
+type Handler interface {
+    fn ServeHTTP(self, w ResponseWriter, r Request)
+}
+
+type HandlerFunc struct {
+    f fn(ResponseWriter, Request)
+}
+
+fn MakeHandlerFunc(f fn(ResponseWriter, Request)) HandlerFunc {
+    return HandlerFunc{f: f}
+}
+
+impl Handler for HandlerFunc {
+    fn ServeHTTP(self, w ResponseWriter, r Request) {
+        cb := self.f
+        cb(w, r)
+    }
+}
+
+fn Error(w ResponseWriter, msg string, code int) {
+    h := w.Header()
+    h.Set("Content-Type", "text/plain; charset=utf-8")
+    w.WriteHeader(code)
+    _ = w.WriteString(msg + "\n")
+}
+
+fn NotFound(w ResponseWriter, r Request) {
+    _ = r
+    Error(w, "404 page not found", StatusNotFound)
+}
+
+type muxEntry struct {
+    pattern string
+    handler Handler
+}
+
+type muxState struct {
+    mu      sync.Mutex
+    entries []muxEntry
+}
+
+type ServeMux struct {
+    st *muxState
+}
+
+fn NewServeMux() ServeMux {
+    raw := muxState{
+        mu:      sync.NewMutex(),
+        entries: make([]muxEntry, 0),
+    }
+    return ServeMux{st: &raw}
+}
+
+impl ServeMux {
+    fn Handle(self, pattern string, h Handler) {
+        self.st.mu.Lock()
+        replaced := false
+        for i := 0; i < len(self.st.entries); i += 1 {
+            if self.st.entries[i].pattern == pattern {
+                self.st.entries[i] = muxEntry{pattern: pattern, handler: h}
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            self.st.entries = append(self.st.entries, muxEntry{pattern: pattern, handler: h})
+        }
+        self.st.mu.Unlock()
+    }
+
+    fn HandleFunc(self, pattern string, f fn(ResponseWriter, Request)) {
+        var h Handler = HandlerFunc{f: f}
+        self.Handle(pattern, h)
+    }
+}
+
+impl Handler for ServeMux {
+    fn ServeHTTP(self, w ResponseWriter, r Request) {
+        path := r.URL.Path
+        if len(path) == 0 {
+            path = "/"
+        }
+        self.st.mu.Lock()
+        var matched Option[Handler] = None
+        bestLen := -1
+        for _, entry := range self.st.entries {
+            pat := entry.pattern
+            if pat == path {
+                matched = Some(entry.handler)
+                bestLen = len(pat) + 1000000
+                break
+            }
+            if len(pat) > 0 && pat[len(pat) - 1] == 47 && strings.HasPrefix(path, pat) {
+                if len(pat) > bestLen {
+                    bestLen = len(pat)
+                    matched = Some(entry.handler)
+                }
+            }
+        }
+        self.st.mu.Unlock()
+        match matched {
+            Some(h) => { h.ServeHTTP(w, r) }
+            None => { NotFound(w, r) }
+        }
+    }
+}
+
+fn readLineCRLF(br *bufio.Reader) Result[Option[string], string] {
+    opt := br.ReadLine()?
+    return Ok(opt)
+}
+
+fn readHeaders(br *bufio.Reader) Result[Header, string] {
+    hdr := NewHeader()
+    for {
+        lineOpt := readLineCRLF(br)?
+        match lineOpt {
+            None => { return Ok(hdr) }
+            Some(line) => {
+                if len(line) == 0 {
+                    return Ok(hdr)
+                }
+                colon := strings.Index(line, ":")
+                if colon > 0 {
+                    k := strings.TrimSpace(line[0:colon])
+                    v := strings.TrimSpace(line[colon + 1:])
+                    hdr.Add(k, v)
+                }
+            }
+        }
+    }
+}
+
+fn readExactBytes(br *bufio.Reader, n int) Result[string, string] {
+    out := ""
+    rem := n
+    for rem > 0 {
+        chunk := br.Read(rem)?
+        if len(chunk) == 0 {
+            return Err("http: unexpected EOF reading body")
+        }
+        out += chunk
+        rem -= len(chunk)
+    }
+    return Ok(out)
+}
+
+fn readChunkedBody(br *bufio.Reader) Result[string, string] {
+    out := ""
+    for {
+        sizeLineOpt := readLineCRLF(br)?
+        sizeLine := ""
+        match sizeLineOpt {
+            None => { return Err("http: unexpected EOF in chunked body") }
+            Some(l) => { sizeLine = l }
+        }
+        semi := strings.Index(sizeLine, ";")
+        if semi >= 0 {
+            sizeLine = sizeLine[0:semi]
+        }
+        sizeLine = strings.TrimSpace(sizeLine)
+        chunkSize := int(strconv.ParseInt(sizeLine, 16, 64)?)
+        if chunkSize == 0 {
+            // Consume trailer headers until empty line
+            for {
+                tOpt := readLineCRLF(br)?
+                match tOpt {
+                    None => { return Ok(out) }
+                    Some(tl) => {
+                        if len(tl) == 0 {
+                            return Ok(out)
+                        }
+                    }
+                }
+            }
+        }
+        chunk := readExactBytes(br, chunkSize)?
+        out += chunk
+        // Consume trailing CRLF after chunk payload
+        _ = readLineCRLF(br)?
+    }
+}
+
+fn readBody(br *bufio.Reader, hdr Header, readUntilEOF bool) Result[string, string] {
+    te := strings.ToLower(hdr.Get("Transfer-Encoding"))
+    if strings.Contains(te, "chunked") {
+        return readChunkedBody(br)
+    }
+    clStr := hdr.Get("Content-Length")
+    if len(clStr) > 0 {
+        cl := strconv.Atoi(strings.TrimSpace(clStr))?
+        if cl < 0 {
+            return Err("http: negative Content-Length")
+        }
+        return readExactBytes(br, cl)
+    }
+    if readUntilEOF {
+        out := ""
+        for {
+            chunk := br.Read(4096)?
+            if len(chunk) == 0 {
+                return Ok(out)
+            }
+            out += chunk
+        }
+    }
+    return Ok("")
+}
+
+fn formatHeaderLines(hdr Header) string {
+    out := ""
+    for k, vals := range hdr.entries {
+        for _, v := range vals {
+            out += k + ": " + v + "\r\n"
+        }
+    }
+    return out
+}
+
+fn handleConn(conn net.Conn, handler Handler) {
+    defer fn() { _ = conn.Close() }()
+    var rdr io.Reader = conn
+    br := bufio.NewReader(rdr)
+    for {
+        reqLineOpt := ""
+        match readLineCRLF(&br) {
+            Ok(opt) => {
+                match opt {
+                    None => { return }
+                    Some(l) => { reqLineOpt = l }
+                }
+            }
+            Err(_) => { return }
+        }
+        if len(reqLineOpt) == 0 {
+            continue
+        }
+        sp1 := strings.Index(reqLineOpt, " ")
+        if sp1 < 0 {
+            return
+        }
+        method := reqLineOpt[0:sp1]
+        rest := reqLineOpt[sp1 + 1:]
+        sp2 := strings.Index(rest, " ")
+        if sp2 < 0 {
+            return
+        }
+        target := rest[0:sp2]
+        proto := strings.TrimSpace(rest[sp2 + 1:])
+
+        var hdr Header = NewHeader()
+        match readHeaders(&br) {
+            Ok(h) => { hdr = h }
+            Err(_) => { return }
+        }
+        body := ""
+        match readBody(&br, hdr, false) {
+            Ok(b) => { body = b }
+            Err(_) => { return }
+        }
+        u := URL{Scheme: "", Host: hdr.Get("Host"), Path: "/", RawQuery: ""}
+        match ParseURL(target) {
+            Ok(parsed) => {
+                u = parsed
+                if len(u.Host) == 0 {
+                    u.Host = hdr.Get("Host")
+                }
+            }
+            Err(_) => {}
+        }
+        req := Request{
+            Method:     method,
+            URL:        u,
+            RawTarget:  target,
+            Proto:      proto,
+            Header:     hdr,
+            Body:       body,
+            Host:       hdr.Get("Host"),
+            RemoteAddr: conn.RemoteAddr(),
+        }
+
+        rawSt := respState{
+            header:     NewHeader(),
+            statusCode: StatusOK,
+            wroteHdr:   false,
+            body:       "",
+        }
+        bw := bufferedResponseWriter{st: &rawSt}
+        var rw ResponseWriter = bw
+        handler.ServeHTTP(rw, req)
+
+        code := rawSt.statusCode
+        if len(rawSt.header.Get("Content-Type")) == 0 && len(rawSt.body) > 0 {
+            rawSt.header.Set("Content-Type", "text/plain; charset=utf-8")
+        }
+        rawSt.header.Set("Content-Length", strconv.Itoa(len(rawSt.body)))
+        wantClose := strings.ToLower(hdr.Get("Connection")) == "close" || proto == "HTTP/1.0"
+        if wantClose {
+            rawSt.header.Set("Connection", "close")
+        }
+        stText := StatusText(code)
+        respWire := "HTTP/1.1 " + strconv.Itoa(code) + " " + stText + "\r\n" +
+            formatHeaderLines(rawSt.header) + "\r\n" + rawSt.body
+        match conn.Write(respWire) {
+            Ok(_) => {}
+            Err(_) => { return }
+        }
+        if wantClose {
+            return
+        }
+    }
+}
+
+type serverState struct {
+    mu       sync.Mutex
+    listener Option[net.Listener]
+    closed   bool
+}
+
+type Server struct {
+    Addr    string
+    Handler Handler
+    st      *serverState
+}
+
+fn NewServer(addr string, handler Handler) Server {
+    raw := serverState{
+        mu:       sync.NewMutex(),
+        listener: None,
+        closed:   false,
+    }
+    return Server{
+        Addr:    addr,
+        Handler: handler,
+        st:      &raw,
+    }
+}
+
+impl Server {
+    fn Serve(self, ln net.Listener) Result[int, string] {
+        self.st.mu.Lock()
+        if self.st.closed {
+            self.st.mu.Unlock()
+            return Err("http: Server closed")
+        }
+        self.st.listener = Some(ln)
+        self.st.mu.Unlock()
+
+        for {
+            match ln.Accept() {
+                Ok(conn) => {
+                    h := self.Handler
+                    go handleConn(conn, h)
+                }
+                Err(e) => {
+                    self.st.mu.Lock()
+                    wasClosed := self.st.closed
+                    self.st.mu.Unlock()
+                    if wasClosed {
+                        return Ok(0)
+                    }
+                    return Err(e)
+                }
+            }
+        }
+    }
+
+    fn ListenAndServe(self) Result[int, string] {
+        addr := self.Addr
+        if len(addr) == 0 {
+            addr = ":80"
+        }
+        ln := net.Listen("tcp", addr)?
+        return self.Serve(ln)
+    }
+
+    fn Close(self) Result[int, string] {
+        self.st.mu.Lock()
+        self.st.closed = true
+        lnOpt := self.st.listener
+        self.st.listener = None
+        self.st.mu.Unlock()
+        match lnOpt {
+            Some(ln) => { return ln.Close() }
+            None => { return Ok(0) }
+        }
+    }
+}
+
+fn ListenAndServe(addr string, handler Handler) Result[int, string] {
+    srv := NewServer(addr, handler)
+    return srv.ListenAndServe()
+}
+
+type Client struct {
+    TimeoutMs int
+}
+
+fn NewClient() Client {
+    return Client{TimeoutMs: 0}
+}
+
+fn dialAddrForURL(u URL) string {
+    host := u.Host
+    if strings.Contains(host, ":") {
+        return host
+    }
+    if u.Scheme == "https" {
+        return host + ":443"
+    }
+    return host + ":80"
+}
+
+impl Client {
+    fn Do(self, req Request) Result[Response, string] {
+        dialAddr := dialAddrForURL(req.URL)
+        var conn net.Conn = net.DialTimeout("tcp", dialAddr, self.TimeoutMs)?
+        defer fn() { _ = conn.Close() }()
+        if self.TimeoutMs > 0 {
+            _ = conn.SetDeadline(self.TimeoutMs)
+        }
+        hdr := req.Header
+        if len(hdr.Get("Host")) == 0 {
+            hdr.Set("Host", req.Host)
+        }
+        if len(hdr.Get("Connection")) == 0 {
+            hdr.Set("Connection", "close")
+        }
+        if len(req.Body) > 0 && len(hdr.Get("Content-Length")) == 0 {
+            hdr.Set("Content-Length", strconv.Itoa(len(req.Body)))
+        }
+        target := req.RawTarget
+        if len(target) == 0 {
+            target = req.URL.RequestURI()
+        }
+        reqWire := req.Method + " " + target + " HTTP/1.1\r\n" +
+            formatHeaderLines(hdr) + "\r\n" + req.Body
+        _ = conn.Write(reqWire)?
+
+        var rdr io.Reader = conn
+        br := bufio.NewReader(rdr)
+        statusLineOpt := readLineCRLF(&br)?
+        statusLine := ""
+        match statusLineOpt {
+            None => { return Err("http.Client.Do: unexpected EOF reading status line") }
+            Some(l) => { statusLine = l }
+        }
+        sp1 := strings.Index(statusLine, " ")
+        if sp1 < 0 {
+            return Err("http.Client.Do: malformed status line: " + statusLine)
+        }
+        proto := statusLine[0:sp1]
+        statusRest := strings.TrimSpace(statusLine[sp1 + 1:])
+        sp2 := strings.Index(statusRest, " ")
+        codeStr := statusRest
+        if sp2 >= 0 {
+            codeStr = statusRest[0:sp2]
+        }
+        code := strconv.Atoi(codeStr)?
+        respHdr := readHeaders(&br)?
+        readEOF := req.Method != "HEAD" && code != StatusNoContent && code != StatusNotModified
+        body := ""
+        if req.Method != "HEAD" && code != StatusNoContent && code != StatusNotModified {
+            body = readBody(&br, respHdr, readEOF)?
+        }
+        return Ok(Response{
+            Status:     statusRest,
+            StatusCode: code,
+            Proto:      proto,
+            Header:     respHdr,
+            Body:       body,
+        })
+    }
+
+    fn Get(self, rawURL string) Result[Response, string] {
+        req := NewRequest("GET", rawURL, "")?
+        return self.Do(req)
+    }
+
+    fn Post(self, rawURL string, contentType string, body string) Result[Response, string] {
+        req := NewRequest("POST", rawURL, body)?
+        if len(contentType) > 0 {
+            req.Header.Set("Content-Type", contentType)
+        }
+        return self.Do(req)
+    }
+}
+
+fn Get(rawURL string) Result[Response, string] {
+    c := NewClient()
+    return c.Get(rawURL)
+}
+
+fn Post(rawURL string, contentType string, body string) Result[Response, string] {
+    c := NewClient()
+    return c.Post(rawURL, contentType, body)
+}

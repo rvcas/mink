@@ -94,7 +94,7 @@ pub(crate) fn alloc_mink_string(text: &str) -> MinkString {
 ///
 /// # Safety
 /// `out` must be a valid writable pointer to a [`MinkString`].
-unsafe fn write_mink_string(out: *mut MinkString, s: MinkString) {
+pub(crate) unsafe fn write_mink_string(out: *mut MinkString, s: MinkString) {
     if out.is_null() {
         return;
     }

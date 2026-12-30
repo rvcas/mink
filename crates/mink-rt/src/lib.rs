@@ -17,6 +17,7 @@ pub mod heap;
 pub mod map;
 pub mod math;
 pub mod net;
+pub mod net_ffi;
 pub mod netpoller;
 pub mod panic;
 pub mod sched;
@@ -63,8 +64,8 @@ pub use heap::{
     set_min_gc_threshold, thread_alloc_stats,
 };
 pub use map::{
-    KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
-    mink_rt_map_new, mink_rt_map_new_desc, mink_rt_map_set,
+    KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_entries, mink_rt_map_get,
+    mink_rt_map_len, mink_rt_map_new, mink_rt_map_new_desc, mink_rt_map_set,
 };
 pub use math::{
     mink_rt_math_acos, mink_rt_math_asin, mink_rt_math_atan, mink_rt_math_atan2, mink_rt_math_cbrt,
@@ -72,6 +73,14 @@ pub use math::{
     mink_rt_math_float64frombits, mink_rt_math_floor, mink_rt_math_hypot, mink_rt_math_log,
     mink_rt_math_log2, mink_rt_math_log10, mink_rt_math_mod, mink_rt_math_pow, mink_rt_math_round,
     mink_rt_math_sin, mink_rt_math_sqrt, mink_rt_math_tan, mink_rt_math_trunc,
+};
+pub use net_ffi::{
+    mink_rt_net_lookup_host, mink_rt_net_tcp_accept, mink_rt_net_tcp_close, mink_rt_net_tcp_dial,
+    mink_rt_net_tcp_listen, mink_rt_net_tcp_listener_addr, mink_rt_net_tcp_listener_close,
+    mink_rt_net_tcp_listener_set_deadline, mink_rt_net_tcp_local_addr, mink_rt_net_tcp_peer_addr,
+    mink_rt_net_tcp_read, mink_rt_net_tcp_set_deadline, mink_rt_net_tcp_write,
+    mink_rt_net_udp_bind, mink_rt_net_udp_close, mink_rt_net_udp_local_addr,
+    mink_rt_net_udp_recv_from, mink_rt_net_udp_send_to, mink_rt_net_udp_set_deadline,
 };
 pub use netpoller::{NetpollStats, netpoll_stats};
 pub use panic::{
@@ -226,6 +235,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_map_set", mink_rt_map_set as *const u8),
         ("mink_rt_map_get", mink_rt_map_get as *const u8),
         ("mink_rt_map_delete", mink_rt_map_delete as *const u8),
+        ("mink_rt_map_entries", mink_rt_map_entries as *const u8),
         ("mink_rt_fmt_print", mink_rt_fmt_print as *const u8),
         ("mink_rt_fmt_println", mink_rt_fmt_println as *const u8),
         ("mink_rt_fmt_int", mink_rt_fmt_int as *const u8),
@@ -356,6 +366,64 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "mink_rt_atomic_cas_bool",
             mink_rt_atomic_cas_bool as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_listen",
+            mink_rt_net_tcp_listen as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_accept",
+            mink_rt_net_tcp_accept as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_listener_addr",
+            mink_rt_net_tcp_listener_addr as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_listener_set_deadline",
+            mink_rt_net_tcp_listener_set_deadline as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_listener_close",
+            mink_rt_net_tcp_listener_close as *const u8,
+        ),
+        ("mink_rt_net_tcp_dial", mink_rt_net_tcp_dial as *const u8),
+        ("mink_rt_net_tcp_read", mink_rt_net_tcp_read as *const u8),
+        ("mink_rt_net_tcp_write", mink_rt_net_tcp_write as *const u8),
+        (
+            "mink_rt_net_tcp_local_addr",
+            mink_rt_net_tcp_local_addr as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_peer_addr",
+            mink_rt_net_tcp_peer_addr as *const u8,
+        ),
+        (
+            "mink_rt_net_tcp_set_deadline",
+            mink_rt_net_tcp_set_deadline as *const u8,
+        ),
+        ("mink_rt_net_tcp_close", mink_rt_net_tcp_close as *const u8),
+        ("mink_rt_net_udp_bind", mink_rt_net_udp_bind as *const u8),
+        (
+            "mink_rt_net_udp_recv_from",
+            mink_rt_net_udp_recv_from as *const u8,
+        ),
+        (
+            "mink_rt_net_udp_send_to",
+            mink_rt_net_udp_send_to as *const u8,
+        ),
+        (
+            "mink_rt_net_udp_local_addr",
+            mink_rt_net_udp_local_addr as *const u8,
+        ),
+        (
+            "mink_rt_net_udp_set_deadline",
+            mink_rt_net_udp_set_deadline as *const u8,
+        ),
+        ("mink_rt_net_udp_close", mink_rt_net_udp_close as *const u8),
+        (
+            "mink_rt_net_lookup_host",
+            mink_rt_net_lookup_host as *const u8,
         ),
     ]
 }

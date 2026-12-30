@@ -963,10 +963,14 @@ fn load_std_packages_with_lookup(
                     && let mink_ast::AttrKind::List(arg_range) = ast.attrs.kind()[aid.index()]
                 {
                     for &arg_id in ast.attr_arg_slice(arg_range) {
-                        if let Some((None, dname_sym, _)) = ast.attr_arg_as_path(arg_id)
-                            && interner.resolve(dname_sym) == "Debug"
-                        {
-                            pending.push("std/fmt".to_owned());
+                        if let Some((None, dname_sym, _)) = ast.attr_arg_as_path(arg_id) {
+                            match interner.resolve(dname_sym) {
+                                "Debug" => pending.push("std/fmt".to_owned()),
+                                "Serialize" | "Deserialize" => {
+                                    pending.push("std/encoding/json".to_owned())
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }

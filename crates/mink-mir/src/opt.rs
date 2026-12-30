@@ -725,6 +725,15 @@ fn remap_stmt(stmt: &MirStmt, rl: impl Fn(LocalId) -> LocalId + Copy) -> MirStmt
             key: remap_operand(key, rl),
             key_ty: *key_ty,
         },
+        MirStmt::MapSnapshot {
+            map,
+            keys_dst,
+            vals_dst,
+        } => MirStmt::MapSnapshot {
+            map: remap_operand(map, rl),
+            keys_dst: rl(*keys_dst),
+            vals_dst: vals_dst.map(rl),
+        },
         MirStmt::GoSpawn {
             target,
             args,
@@ -1173,6 +1182,16 @@ fn propagate_copies(func: &mut MirFunction, stats: &mut OptStats) {
                     addr_taken[dst.index()] = true;
                     def_count[dst.index()] += 1;
                 }
+                MirStmt::MapSnapshot {
+                    keys_dst, vals_dst, ..
+                } => {
+                    addr_taken[keys_dst.index()] = true;
+                    def_count[keys_dst.index()] += 1;
+                    if let Some(vd) = vals_dst {
+                        addr_taken[vd.index()] = true;
+                        def_count[vd.index()] += 1;
+                    }
+                }
                 MirStmt::Assign { dst, rvalue } => {
                     if let PlaceBase::Local(lid) = dst.base {
                         def_count[lid.index()] += 1;
@@ -1322,6 +1341,14 @@ fn propagate_copies(func: &mut MirFunction, stats: &mut OptStats) {
                 }
                 MirStmt::HeapAlloc { dst, .. } => {
                     invalidate_local(&mut avail, *dst);
+                }
+                MirStmt::MapSnapshot {
+                    keys_dst, vals_dst, ..
+                } => {
+                    invalidate_local(&mut avail, *keys_dst);
+                    if let Some(vd) = vals_dst {
+                        invalidate_local(&mut avail, *vd);
+                    }
                 }
                 _ => {}
             }
@@ -1477,6 +1504,7 @@ fn rewrite_stmt_reads(stmt: &mut MirStmt, repl: &HashMap<LocalId, Operand>) -> u
         MirStmt::MapDelete { map, key, .. } => {
             rewrite_operand(map, repl) + rewrite_operand(key, repl)
         }
+        MirStmt::MapSnapshot { map, .. } => rewrite_operand(map, repl),
         MirStmt::GoSpawn { target, args, .. } => {
             let mut n = match target {
                 GoTarget::Direct(_) => 0,
@@ -1812,6 +1840,9 @@ fn collect_used_locals(func: &MirFunction) -> Vec<bool> {
                 MirStmt::MapDelete { map, key, .. } => {
                     mark_op(map, &mut used);
                     mark_op(key, &mut used);
+                }
+                MirStmt::MapSnapshot { map, .. } => {
+                    mark_op(map, &mut used);
                 }
                 MirStmt::GoSpawn { target, args, .. } => {
                     match target {

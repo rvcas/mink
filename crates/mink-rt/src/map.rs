@@ -588,6 +588,117 @@ pub unsafe extern "C" fn mink_rt_map_delete(map: *mut u8, key_ptr: *const u8) {
     }
 }
 
+/// Snapshots all occupied entries of `map` into freshly allocated GC-managed key and (optional)
+/// value [`crate::slice::MinkSlice`]s for `for k, v := range m`.
+///
+/// # Safety
+/// `out_keys` must be a valid writable pointer to a `MinkSlice`. `out_vals`, if non-null, must
+/// also be a valid writable pointer to a `MinkSlice`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mink_rt_map_entries(
+    map: *const u8,
+    out_keys: *mut crate::slice::MinkSlice,
+    out_vals: *mut crate::slice::MinkSlice,
+) {
+    let _mutator = gc::ActiveMutatorGuard::enter();
+    let empty_slice = crate::slice::MinkSlice {
+        ptr: ptr::null_mut(),
+        len: 0,
+        cap: 0,
+    };
+    if map.is_null() {
+        if !out_keys.is_null() {
+            unsafe {
+                gc::mink_rt_write_barrier(out_keys as *mut *mut u8, ptr::null_mut());
+                *out_keys = empty_slice;
+            }
+        }
+        if !out_vals.is_null() {
+            unsafe {
+                gc::mink_rt_write_barrier(out_vals as *mut *mut u8, ptr::null_mut());
+                *out_vals = empty_slice;
+            }
+        }
+        return;
+    }
+
+    let m = unsafe { &*(map as *const MinkMap) };
+    let key_size = m.meta.key_size;
+    let val_size = m.meta.val_size;
+    let key_bitmap = PtrBitmap::Inline(m.meta.key_ptr_bitmap());
+    let val_bitmap = m.meta.val_bitmap.clone();
+    let want_vals = !out_vals.is_null();
+
+    // Phase A (strict leaf lock): copy raw occupied key/value bytes out of the table.
+    let (count, key_bytes, val_bytes) = {
+        let table = m.table.read().expect("mink map read lock poisoned");
+        let n = table.len;
+        let mut kb = Vec::with_capacity(n * key_size);
+        let mut vb = if want_vals {
+            Vec::with_capacity(n * val_size)
+        } else {
+            Vec::new()
+        };
+        for slot in 0..table.cap {
+            if table.states[slot] == SlotState::Occupied {
+                if key_size > 0 {
+                    let kp = table.slot_key_ptr(&m.meta, slot);
+                    kb.extend_from_slice(unsafe { slice::from_raw_parts(kp, key_size) });
+                }
+                if want_vals && val_size > 0 {
+                    let vp = table.slot_val_ptr(&m.meta, slot);
+                    vb.extend_from_slice(unsafe { slice::from_raw_parts(vp, val_size) });
+                }
+            }
+        }
+        (n, kb, vb)
+    };
+
+    // Phase B (lock dropped): allocate GC-managed backing arrays and populate slices.
+    if !out_keys.is_null() {
+        let kbuf = if count == 0 || key_size == 0 {
+            ptr::null_mut()
+        } else {
+            let align = key_size.min(8).next_power_of_two().max(1);
+            let buf = crate::heap::alloc_array_bytes(key_bytes.len(), align, key_size, key_bitmap);
+            unsafe {
+                ptr::copy_nonoverlapping(key_bytes.as_ptr(), buf, key_bytes.len());
+            }
+            buf
+        };
+        unsafe {
+            gc::mink_rt_write_barrier(out_keys as *mut *mut u8, kbuf);
+            *out_keys = crate::slice::MinkSlice {
+                ptr: kbuf,
+                len: count as i64,
+                cap: count as i64,
+            };
+        }
+    }
+
+    if want_vals {
+        let vbuf = if count == 0 || val_size == 0 {
+            ptr::null_mut()
+        } else {
+            let align = val_size.min(8).next_power_of_two().max(1);
+            let buf = crate::heap::alloc_array_bytes(val_bytes.len(), align, val_size, val_bitmap);
+            unsafe {
+                ptr::copy_nonoverlapping(val_bytes.as_ptr(), buf, val_bytes.len());
+            }
+            buf
+        };
+        unsafe {
+            gc::mink_rt_write_barrier(out_vals as *mut *mut u8, vbuf);
+            *out_vals = crate::slice::MinkSlice {
+                ptr: vbuf,
+                len: count as i64,
+                cap: count as i64,
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;

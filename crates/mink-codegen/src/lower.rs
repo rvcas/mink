@@ -1964,6 +1964,7 @@ fn stmt_may_safepoint(stmt: &MirStmt) -> bool {
         MirStmt::HeapAlloc { .. }
         | MirStmt::MapSet { .. }
         | MirStmt::MapDelete { .. }
+        | MirStmt::MapSnapshot { .. }
         | MirStmt::GoSpawn { .. }
         | MirStmt::ChanSend { .. }
         | MirStmt::ChanClose { .. }
@@ -2265,6 +2266,9 @@ fn mark_stmt_reads(stmt: &MirStmt, bits: &mut [bool]) {
             mark_operand_locals(map, bits);
             mark_operand_locals(key, bits);
         }
+        MirStmt::MapSnapshot { map, .. } => {
+            mark_operand_locals(map, bits);
+        }
         MirStmt::GoSpawn { target, args, .. } => {
             match target {
                 GoTarget::Direct(_) => {}
@@ -2438,6 +2442,14 @@ fn compute_locals_live_at_safepoint(
                     MirStmt::HeapAlloc { dst, .. } => {
                         cur[dst.index()] = false;
                     }
+                    MirStmt::MapSnapshot {
+                        keys_dst, vals_dst, ..
+                    } => {
+                        cur[keys_dst.index()] = false;
+                        if let Some(vd) = vals_dst {
+                            cur[vd.index()] = false;
+                        }
+                    }
                     _ => {}
                 }
                 mark_stmt_reads(stmt, &mut cur);
@@ -2501,6 +2513,16 @@ fn compute_locals_live_at_safepoint(
                 }
                 MirStmt::HeapAlloc { dst, .. } => {
                     cur[dst.index()] = false;
+                }
+                MirStmt::MapSnapshot {
+                    keys_dst, vals_dst, ..
+                } => {
+                    cur[keys_dst.index()] = false;
+                    root_needed[keys_dst.index()] = true;
+                    if let Some(vd) = vals_dst {
+                        cur[vd.index()] = false;
+                        root_needed[vd.index()] = true;
+                    }
                 }
                 _ => {}
             }
@@ -3042,6 +3064,51 @@ pub(crate) fn lower_function<M: Module>(
                     );
                     let fref = module.declare_func_in_func(rt.map_delete, builder.func);
                     builder.ins().call(fref, &[map_ptr, key_ptr]);
+                }
+                MirStmt::MapSnapshot {
+                    map,
+                    keys_dst,
+                    vals_dst,
+                } => {
+                    let map_ptr = lower_scalar_operand(
+                        map,
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    )
+                    .expect("map handle must be scalar");
+                    let keys_addr = lower_place_addr(
+                        &Place::local(*keys_dst),
+                        func,
+                        &mut lctx,
+                        module,
+                        rt,
+                        &backings,
+                        &mut builder,
+                    );
+                    let vals_addr = match vals_dst {
+                        Some(vd) => lower_place_addr(
+                            &Place::local(*vd),
+                            func,
+                            &mut lctx,
+                            module,
+                            rt,
+                            &backings,
+                            &mut builder,
+                        ),
+                        None => builder.ins().iconst(types::I64, 0),
+                    };
+                    let rt_fid = declare_lazy_rt_fn(
+                        module,
+                        "mink_rt_map_entries",
+                        &[types::I64, types::I64, types::I64],
+                        None,
+                    );
+                    let fref = module.declare_func_in_func(rt_fid, builder.func);
+                    builder.ins().call(fref, &[map_ptr, keys_addr, vals_addr]);
                 }
                 MirStmt::GoSpawn { target, args, .. } => {
                     let spec_idx = go_thunks.by_site[&(func_idx, bb_idx, stmt_idx)];

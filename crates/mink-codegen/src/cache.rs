@@ -798,6 +798,9 @@ fn collect_cgu_refs(
                         collect_operand_refs(map, owned_global_mask, &mut ref_globals);
                         collect_operand_refs(key, owned_global_mask, &mut ref_globals);
                     }
+                    MirStmt::MapSnapshot { map, .. } => {
+                        collect_operand_refs(map, owned_global_mask, &mut ref_globals);
+                    }
                     MirStmt::GoSpawn { target, args, .. } => {
                         match target {
                             GoTarget::Direct(callee) => {
@@ -1767,6 +1770,22 @@ fn hash_cgu(
                         hash_operand(&mut h, map, &mut th);
                         hash_operand(&mut h, key, &mut th);
                         th.hash_ty(&mut h, *key_ty);
+                    }
+                    MirStmt::MapSnapshot {
+                        map,
+                        keys_dst,
+                        vals_dst,
+                    } => {
+                        h.update_tag(16);
+                        hash_operand(&mut h, map, &mut th);
+                        h.update_u32(keys_dst.0);
+                        match vals_dst {
+                            Some(vd) => {
+                                h.update_tag(1);
+                                h.update_u32(vd.0);
+                            }
+                            None => h.update_tag(0),
+                        }
                     }
                     MirStmt::GoSpawn {
                         target,

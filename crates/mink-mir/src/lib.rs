@@ -486,6 +486,11 @@ pub enum MirStmt {
         key: Operand,
         key_ty: TyId,
     },
+    MapSnapshot {
+        map: Operand,
+        keys_dst: LocalId,
+        vals_dst: Option<LocalId>,
+    },
     GoSpawn {
         target: GoTarget,
         args: Vec<Operand>,
@@ -3120,6 +3125,9 @@ fn sweep_stmt(ctx: &mut SweepCtx<'_>, stmt: &MirStmt) {
             sweep_operand(ctx, key);
             ctx.validate(*key_ty);
         }
+        MirStmt::MapSnapshot { map, .. } => {
+            sweep_operand(ctx, map);
+        }
         MirStmt::GoSpawn {
             target,
             args,
@@ -4564,6 +4572,108 @@ impl<'a> FnBuilder<'a> {
                     op: BinaryOp::Add,
                     lhs: Operand::Place(Place::local(idx_tmp)),
                     rhs: Operand::Place(Place::local(width_tmp)),
+                },
+            });
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(idx_tmp),
+                rvalue: Rvalue::Use(Operand::Place(Place::local(next_idx))),
+            });
+            self.terminate(Terminator::Goto(head_bb));
+
+            self.current = exit_bb;
+            return;
+        }
+
+        if let TyKind::Map(key_ty, val_ty) = *self.types.underlying_kind(iter_ty) {
+            let keys_slice_ty = self.types.slice_ty(key_ty);
+            let keys_tmp = self.new_temp(keys_slice_ty);
+            let vals_tmp = value_local.map(|_| {
+                let vals_slice_ty = self.types.slice_ty(val_ty);
+                self.new_temp(vals_slice_ty)
+            });
+            self.push_stmt(MirStmt::MapSnapshot {
+                map: Operand::Place(Place::local(iter_tmp)),
+                keys_dst: keys_tmp,
+                vals_dst: vals_tmp,
+            });
+
+            let len_tmp = self.new_temp(TyId::INT);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(len_tmp),
+                rvalue: Rvalue::Len {
+                    target: Operand::Place(Place::local(keys_tmp)),
+                    target_ty: keys_slice_ty,
+                },
+            });
+
+            let idx_tmp = self.new_temp(TyId::INT);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(idx_tmp),
+                rvalue: Rvalue::Use(Operand::ConstInt(0, TyId::INT)),
+            });
+
+            let head_bb = self.new_block();
+            let body_bb = self.new_block();
+            let step_bb = self.new_block();
+            let exit_bb = self.new_block();
+
+            self.terminate(Terminator::Goto(head_bb));
+
+            self.current = head_bb;
+            let cond_tmp = self.new_temp(TyId::BOOL);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(cond_tmp),
+                rvalue: Rvalue::Binary {
+                    op: BinaryOp::Lt,
+                    lhs: Operand::Place(Place::local(idx_tmp)),
+                    rhs: Operand::Place(Place::local(len_tmp)),
+                },
+            });
+            self.terminate(Terminator::Branch {
+                cond: Operand::Place(Place::local(cond_tmp)),
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            });
+
+            self.current = body_bb;
+            if let Some(k_lid) = index_local {
+                self.emit_heap_alloc_if_needed(k_lid);
+                let mut kp = Place::local(keys_tmp);
+                kp.projections.push(Projection::Index(idx_tmp));
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(k_lid),
+                    rvalue: Rvalue::Use(Operand::Place(kp)),
+                });
+            }
+            if let (Some(v_lid), Some(vt)) = (value_local, vals_tmp) {
+                self.emit_heap_alloc_if_needed(v_lid);
+                let mut vp = Place::local(vt);
+                vp.projections.push(Projection::Index(idx_tmp));
+                self.push_stmt(MirStmt::Assign {
+                    dst: Place::local(v_lid),
+                    rvalue: Rvalue::Use(Operand::Place(vp)),
+                });
+            }
+
+            self.loop_stack.push(LoopTargets {
+                label,
+                continue_bb: step_bb,
+                break_bb: exit_bb,
+            });
+            self.lower_stmt(body);
+            if !self.is_terminated(self.current) {
+                self.terminate(Terminator::Goto(step_bb));
+            }
+            self.loop_stack.pop();
+
+            self.current = step_bb;
+            let next_idx = self.new_temp(TyId::INT);
+            self.push_stmt(MirStmt::Assign {
+                dst: Place::local(next_idx),
+                rvalue: Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Operand::Place(Place::local(idx_tmp)),
+                    rhs: Operand::ConstInt(1, TyId::INT),
                 },
             });
             self.push_stmt(MirStmt::Assign {
@@ -9485,6 +9595,19 @@ pub fn format_package(pkg: &MirPackage) -> String {
                         fmt_operand(map, pkg, &mut out);
                         out.push_str(", ");
                         fmt_operand(key, pkg, &mut out);
+                        out.push_str(")\n");
+                    }
+                    MirStmt::MapSnapshot {
+                        map,
+                        keys_dst,
+                        vals_dst,
+                    } => {
+                        out.push_str("    map_snapshot(");
+                        fmt_operand(map, pkg, &mut out);
+                        out.push_str(&format!(" -> %{}", keys_dst.index()));
+                        if let Some(vd) = vals_dst {
+                            out.push_str(&format!(", %{}", vd.index()));
+                        }
                         out.push_str(")\n");
                     }
                     MirStmt::GoSpawn { target, args, .. } => {

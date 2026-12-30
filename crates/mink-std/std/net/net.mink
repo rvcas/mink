@@ -1,0 +1,329 @@
+package net
+
+import "std/io"
+
+type Conn interface {
+    io.Reader
+    io.Writer
+    io.Closer
+    fn LocalAddr(*self) string
+    fn RemoteAddr(*self) string
+    fn SetDeadline(*self, deltaMs int) Result[int, string]
+    fn SetReadDeadline(*self, deltaMs int) Result[int, string]
+    fn SetWriteDeadline(*self, deltaMs int) Result[int, string]
+}
+
+type Listener interface {
+    fn Accept(*self) Result[Conn, string]
+    fn Close(*self) Result[int, string]
+    fn Addr(*self) string
+}
+
+type TCPConn struct {
+    id int
+}
+
+impl io.Reader for TCPConn {
+    fn Read(*self, n int) Result[string, string] {
+        data := ""
+        err := ""
+        if __mink_net_tcp_read(self.id, n, &data, &err) {
+            return Ok(data)
+        }
+        return Err(err)
+    }
+}
+
+impl io.Writer for TCPConn {
+    fn Write(*self, data string) Result[int, string] {
+        err := ""
+        nw := __mink_net_tcp_write(self.id, data, &err)
+        if nw >= 0 {
+            return Ok(nw)
+        }
+        return Err(err)
+    }
+}
+
+impl io.Closer for TCPConn {
+    fn Close(*self) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_close(self.id, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+}
+
+impl io.ReadWriter for TCPConn {}
+impl io.ReadCloser for TCPConn {}
+impl io.WriteCloser for TCPConn {}
+impl io.ReadWriteCloser for TCPConn {}
+
+impl Conn for TCPConn {
+    fn LocalAddr(*self) string {
+        return __mink_net_tcp_local_addr(self.id)
+    }
+
+    fn RemoteAddr(*self) string {
+        return __mink_net_tcp_peer_addr(self.id)
+    }
+
+    fn SetDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_set_deadline(self.id, 0, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+
+    fn SetReadDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_set_deadline(self.id, 1, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+
+    fn SetWriteDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_set_deadline(self.id, 2, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+}
+
+type TCPListener struct {
+    id int
+}
+
+impl TCPListener {
+    fn AcceptTCP(*self) Result[TCPConn, string] {
+        err := ""
+        cid := __mink_net_tcp_accept(self.id, &err)
+        if cid > 0 {
+            return Ok(TCPConn{id: cid})
+        }
+        return Err(err)
+    }
+
+    fn SetDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_listener_set_deadline(self.id, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+}
+
+impl Listener for TCPListener {
+    fn Accept(*self) Result[Conn, string] {
+        c := self.AcceptTCP()?
+        var conn Conn = c
+        return Ok(conn)
+    }
+
+    fn Close(*self) Result[int, string] {
+        err := ""
+        if __mink_net_tcp_listener_close(self.id, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+
+    fn Addr(*self) string {
+        return __mink_net_tcp_listener_addr(self.id)
+    }
+}
+
+type UDPConn struct {
+    id int
+}
+
+impl UDPConn {
+    fn ReadFrom(*self, maxBytes int) Result[(string, string), string] {
+        data := ""
+        peer := ""
+        err := ""
+        if __mink_net_udp_recv_from(self.id, maxBytes, &data, &peer, &err) {
+            return Ok((data, peer))
+        }
+        return Err(err)
+    }
+
+    fn WriteTo(*self, data string, addr string) Result[int, string] {
+        err := ""
+        nw := __mink_net_udp_send_to(self.id, data, addr, &err)
+        if nw >= 0 {
+            return Ok(nw)
+        }
+        return Err(err)
+    }
+
+    fn LocalAddr(*self) string {
+        return __mink_net_udp_local_addr(self.id)
+    }
+
+    fn SetDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_udp_set_deadline(self.id, 0, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+
+    fn SetReadDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_udp_set_deadline(self.id, 1, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+
+    fn SetWriteDeadline(*self, deltaMs int) Result[int, string] {
+        err := ""
+        if __mink_net_udp_set_deadline(self.id, 2, deltaMs, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+}
+
+impl io.Closer for UDPConn {
+    fn Close(*self) Result[int, string] {
+        err := ""
+        if __mink_net_udp_close(self.id, &err) {
+            return Ok(0)
+        }
+        return Err(err)
+    }
+}
+
+fn ListenTCP(addr string) Result[TCPListener, string] {
+    err := ""
+    id := __mink_net_tcp_listen(addr, &err)
+    if id > 0 {
+        return Ok(TCPListener{id: id})
+    }
+    return Err(err)
+}
+
+fn Listen(network string, addr string) Result[Listener, string] {
+    if network != "tcp" && network != "tcp4" && network != "tcp6" {
+        return Err("net.Listen: unsupported network: " + network)
+    }
+    ln := ListenTCP(addr)?
+    var l Listener = ln
+    return Ok(l)
+}
+
+fn DialTCP(addr string) Result[TCPConn, string] {
+    err := ""
+    id := __mink_net_tcp_dial(addr, 0, &err)
+    if id > 0 {
+        return Ok(TCPConn{id: id})
+    }
+    return Err(err)
+}
+
+fn Dial(network string, addr string) Result[Conn, string] {
+    if network != "tcp" && network != "tcp4" && network != "tcp6" {
+        return Err("net.Dial: unsupported network: " + network)
+    }
+    c := DialTCP(addr)?
+    var conn Conn = c
+    return Ok(conn)
+}
+
+fn DialTimeout(network string, addr string, timeoutMs int) Result[Conn, string] {
+    if network != "tcp" && network != "tcp4" && network != "tcp6" {
+        return Err("net.DialTimeout: unsupported network: " + network)
+    }
+    err := ""
+    id := __mink_net_tcp_dial(addr, timeoutMs, &err)
+    if id > 0 {
+        var conn Conn = TCPConn{id: id}
+        return Ok(conn)
+    }
+    return Err(err)
+}
+
+fn ListenUDP(addr string) Result[UDPConn, string] {
+    err := ""
+    id := __mink_net_udp_bind(addr, &err)
+    if id > 0 {
+        return Ok(UDPConn{id: id})
+    }
+    return Err(err)
+}
+
+fn ListenPacket(network string, addr string) Result[UDPConn, string] {
+    if network != "udp" && network != "udp4" && network != "udp6" {
+        return Err("net.ListenPacket: unsupported network: " + network)
+    }
+    return ListenUDP(addr)
+}
+
+fn LookupHost(host string) Result[[]string, string] {
+    err := ""
+    addrs := __mink_net_lookup_host(host, &err)
+    if len(err) > 0 {
+        return Err(err)
+    }
+    return Ok(addrs)
+}
+
+fn SplitHostPort(hostport string) Result[(string, string), string] {
+    n := len(hostport)
+    if n == 0 {
+        return Err("net.SplitHostPort: missing port in address")
+    }
+    if hostport[0] == 91 {
+        // IPv6 bracketed host: [::1]:8080
+        closeIdx := -1
+        for i := 1; i < n; i += 1 {
+            if hostport[i] == 93 {
+                closeIdx = i
+                break
+            }
+        }
+        if closeIdx < 0 {
+            return Err("net.SplitHostPort: missing ']' in address")
+        }
+        if closeIdx + 1 >= n || hostport[closeIdx + 1] != 58 {
+            return Err("net.SplitHostPort: missing port in address")
+        }
+        return Ok((hostport[1:closeIdx], hostport[closeIdx + 2:]))
+    }
+    colon := -1
+    for i := n - 1; i >= 0; i -= 1 {
+        if hostport[i] == 58 {
+            colon = i
+            break
+        }
+    }
+    if colon < 0 {
+        return Err("net.SplitHostPort: missing port in address")
+    }
+    for i := 0; i < colon; i += 1 {
+        if hostport[i] == 58 {
+            return Err("net.SplitHostPort: too many colons in address")
+        }
+    }
+    return Ok((hostport[0:colon], hostport[colon + 1:]))
+}
+
+fn JoinHostPort(host string, port string) string {
+    hasColon := false
+    for i := 0; i < len(host); i += 1 {
+        if host[i] == 58 {
+            hasColon = true
+            break
+        }
+    }
+    if hasColon {
+        return "[" + host + "]:" + port
+    }
+    return host + ":" + port
+}

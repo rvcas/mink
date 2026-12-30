@@ -570,6 +570,25 @@ pub enum StdIntrinsic {
     AtomicStoreBool,
     AtomicSwapBool,
     AtomicCasBool,
+    NetTcpListen,
+    NetTcpAccept,
+    NetTcpListenerAddr,
+    NetTcpListenerSetDeadline,
+    NetTcpListenerClose,
+    NetTcpDial,
+    NetTcpRead,
+    NetTcpWrite,
+    NetTcpLocalAddr,
+    NetTcpPeerAddr,
+    NetTcpSetDeadline,
+    NetTcpClose,
+    NetUdpBind,
+    NetUdpRecvFrom,
+    NetUdpSendTo,
+    NetUdpLocalAddr,
+    NetUdpSetDeadline,
+    NetUdpClose,
+    NetLookupHost,
 }
 
 impl StdIntrinsic {
@@ -642,6 +661,25 @@ impl StdIntrinsic {
             "__mink_atomic_store_bool" => Some(Self::AtomicStoreBool),
             "__mink_atomic_swap_bool" => Some(Self::AtomicSwapBool),
             "__mink_atomic_cas_bool" => Some(Self::AtomicCasBool),
+            "__mink_net_tcp_listen" => Some(Self::NetTcpListen),
+            "__mink_net_tcp_accept" => Some(Self::NetTcpAccept),
+            "__mink_net_tcp_listener_addr" => Some(Self::NetTcpListenerAddr),
+            "__mink_net_tcp_listener_set_deadline" => Some(Self::NetTcpListenerSetDeadline),
+            "__mink_net_tcp_listener_close" => Some(Self::NetTcpListenerClose),
+            "__mink_net_tcp_dial" => Some(Self::NetTcpDial),
+            "__mink_net_tcp_read" => Some(Self::NetTcpRead),
+            "__mink_net_tcp_write" => Some(Self::NetTcpWrite),
+            "__mink_net_tcp_local_addr" => Some(Self::NetTcpLocalAddr),
+            "__mink_net_tcp_peer_addr" => Some(Self::NetTcpPeerAddr),
+            "__mink_net_tcp_set_deadline" => Some(Self::NetTcpSetDeadline),
+            "__mink_net_tcp_close" => Some(Self::NetTcpClose),
+            "__mink_net_udp_bind" => Some(Self::NetUdpBind),
+            "__mink_net_udp_recv_from" => Some(Self::NetUdpRecvFrom),
+            "__mink_net_udp_send_to" => Some(Self::NetUdpSendTo),
+            "__mink_net_udp_local_addr" => Some(Self::NetUdpLocalAddr),
+            "__mink_net_udp_set_deadline" => Some(Self::NetUdpSetDeadline),
+            "__mink_net_udp_close" => Some(Self::NetUdpClose),
+            "__mink_net_lookup_host" => Some(Self::NetLookupHost),
             _ => None,
         }
     }
@@ -715,6 +753,25 @@ impl StdIntrinsic {
             Self::AtomicStoreBool => "__mink_atomic_store_bool",
             Self::AtomicSwapBool => "__mink_atomic_swap_bool",
             Self::AtomicCasBool => "__mink_atomic_cas_bool",
+            Self::NetTcpListen => "__mink_net_tcp_listen",
+            Self::NetTcpAccept => "__mink_net_tcp_accept",
+            Self::NetTcpListenerAddr => "__mink_net_tcp_listener_addr",
+            Self::NetTcpListenerSetDeadline => "__mink_net_tcp_listener_set_deadline",
+            Self::NetTcpListenerClose => "__mink_net_tcp_listener_close",
+            Self::NetTcpDial => "__mink_net_tcp_dial",
+            Self::NetTcpRead => "__mink_net_tcp_read",
+            Self::NetTcpWrite => "__mink_net_tcp_write",
+            Self::NetTcpLocalAddr => "__mink_net_tcp_local_addr",
+            Self::NetTcpPeerAddr => "__mink_net_tcp_peer_addr",
+            Self::NetTcpSetDeadline => "__mink_net_tcp_set_deadline",
+            Self::NetTcpClose => "__mink_net_tcp_close",
+            Self::NetUdpBind => "__mink_net_udp_bind",
+            Self::NetUdpRecvFrom => "__mink_net_udp_recv_from",
+            Self::NetUdpSendTo => "__mink_net_udp_send_to",
+            Self::NetUdpLocalAddr => "__mink_net_udp_local_addr",
+            Self::NetUdpSetDeadline => "__mink_net_udp_set_deadline",
+            Self::NetUdpClose => "__mink_net_udp_close",
+            Self::NetLookupHost => "__mink_net_lookup_host",
         }
     }
 
@@ -787,6 +844,25 @@ impl StdIntrinsic {
             Self::AtomicStoreBool => "mink_rt_atomic_store_bool",
             Self::AtomicSwapBool => "mink_rt_atomic_swap_bool",
             Self::AtomicCasBool => "mink_rt_atomic_cas_bool",
+            Self::NetTcpListen => "mink_rt_net_tcp_listen",
+            Self::NetTcpAccept => "mink_rt_net_tcp_accept",
+            Self::NetTcpListenerAddr => "mink_rt_net_tcp_listener_addr",
+            Self::NetTcpListenerSetDeadline => "mink_rt_net_tcp_listener_set_deadline",
+            Self::NetTcpListenerClose => "mink_rt_net_tcp_listener_close",
+            Self::NetTcpDial => "mink_rt_net_tcp_dial",
+            Self::NetTcpRead => "mink_rt_net_tcp_read",
+            Self::NetTcpWrite => "mink_rt_net_tcp_write",
+            Self::NetTcpLocalAddr => "mink_rt_net_tcp_local_addr",
+            Self::NetTcpPeerAddr => "mink_rt_net_tcp_peer_addr",
+            Self::NetTcpSetDeadline => "mink_rt_net_tcp_set_deadline",
+            Self::NetTcpClose => "mink_rt_net_tcp_close",
+            Self::NetUdpBind => "mink_rt_net_udp_bind",
+            Self::NetUdpRecvFrom => "mink_rt_net_udp_recv_from",
+            Self::NetUdpSendTo => "mink_rt_net_udp_send_to",
+            Self::NetUdpLocalAddr => "mink_rt_net_udp_local_addr",
+            Self::NetUdpSetDeadline => "mink_rt_net_udp_set_deadline",
+            Self::NetUdpClose => "mink_rt_net_udp_close",
+            Self::NetLookupHost => "mink_rt_net_lookup_host",
         }
     }
 
@@ -797,7 +873,13 @@ impl StdIntrinsic {
             | Self::StrToUpper
             | Self::StrToLower
             | Self::OsUnsetenv => vec![TyId::STRING],
-            Self::FmtInt | Self::TimeAfter | Self::OsExit => vec![TyId::INT],
+            Self::FmtInt
+            | Self::TimeAfter
+            | Self::OsExit
+            | Self::NetTcpListenerAddr
+            | Self::NetTcpLocalAddr
+            | Self::NetTcpPeerAddr
+            | Self::NetUdpLocalAddr => vec![TyId::INT],
             Self::FmtUint => vec![TyId::UINT],
             Self::FmtFloat
             | Self::MathSqrt
@@ -830,7 +912,10 @@ impl StdIntrinsic {
             | Self::OsReadDir
             | Self::OsReadFile
             | Self::OsRemove
-            | Self::OsRemoveAll => vec![TyId::STRING, types.ptr(TyId::STRING)],
+            | Self::OsRemoveAll
+            | Self::NetTcpListen
+            | Self::NetUdpBind
+            | Self::NetLookupHost => vec![TyId::STRING, types.ptr(TyId::STRING)],
             Self::OsSetenv => vec![TyId::STRING, TyId::STRING],
             Self::OsWriteFile => vec![TyId::STRING, TyId::STRING, types.ptr(TyId::STRING)],
             Self::OsStat => vec![
@@ -861,6 +946,37 @@ impl StdIntrinsic {
                 vec![types.ptr(TyId::BOOL), TyId::BOOL]
             }
             Self::AtomicCasBool => vec![types.ptr(TyId::BOOL), TyId::BOOL, TyId::BOOL],
+            Self::NetTcpAccept
+            | Self::NetTcpListenerClose
+            | Self::NetTcpClose
+            | Self::NetUdpClose => vec![TyId::INT, types.ptr(TyId::STRING)],
+            Self::NetTcpListenerSetDeadline => {
+                vec![TyId::INT, TyId::INT, types.ptr(TyId::STRING)]
+            }
+            Self::NetTcpDial => vec![TyId::STRING, TyId::INT, types.ptr(TyId::STRING)],
+            Self::NetTcpRead => vec![
+                TyId::INT,
+                TyId::INT,
+                types.ptr(TyId::STRING),
+                types.ptr(TyId::STRING),
+            ],
+            Self::NetTcpWrite => vec![TyId::INT, TyId::STRING, types.ptr(TyId::STRING)],
+            Self::NetTcpSetDeadline | Self::NetUdpSetDeadline => {
+                vec![TyId::INT, TyId::INT, TyId::INT, types.ptr(TyId::STRING)]
+            }
+            Self::NetUdpRecvFrom => vec![
+                TyId::INT,
+                TyId::INT,
+                types.ptr(TyId::STRING),
+                types.ptr(TyId::STRING),
+                types.ptr(TyId::STRING),
+            ],
+            Self::NetUdpSendTo => vec![
+                TyId::INT,
+                TyId::STRING,
+                TyId::STRING,
+                types.ptr(TyId::STRING),
+            ],
         }
     }
 
@@ -879,10 +995,21 @@ impl StdIntrinsic {
             | Self::FmtSprintf
             | Self::StrToUpper
             | Self::StrToLower
-            | Self::OsTempDir => TyId::STRING,
-            Self::TimeNow | Self::OsWriteFile => TyId::INT,
+            | Self::OsTempDir
+            | Self::NetTcpListenerAddr
+            | Self::NetTcpLocalAddr
+            | Self::NetTcpPeerAddr
+            | Self::NetUdpLocalAddr => TyId::STRING,
+            Self::TimeNow
+            | Self::OsWriteFile
+            | Self::NetTcpListen
+            | Self::NetTcpAccept
+            | Self::NetTcpDial
+            | Self::NetTcpWrite
+            | Self::NetUdpBind
+            | Self::NetUdpSendTo => TyId::INT,
             Self::TimeAfter => types.chan_ty(TyId::INT),
-            Self::OsArgs | Self::OsReadDir => types.slice_ty(TyId::STRING),
+            Self::OsArgs | Self::OsReadDir | Self::NetLookupHost => types.slice_ty(TyId::STRING),
             Self::OsGetenv
             | Self::OsGetwd
             | Self::OsMkdir
@@ -899,7 +1026,15 @@ impl StdIntrinsic {
             | Self::AtomicCasI32
             | Self::AtomicLoadBool
             | Self::AtomicSwapBool
-            | Self::AtomicCasBool => TyId::BOOL,
+            | Self::AtomicCasBool
+            | Self::NetTcpListenerSetDeadline
+            | Self::NetTcpListenerClose
+            | Self::NetTcpRead
+            | Self::NetTcpSetDeadline
+            | Self::NetTcpClose
+            | Self::NetUdpRecvFrom
+            | Self::NetUdpSetDeadline
+            | Self::NetUdpClose => TyId::BOOL,
             Self::MathSqrt
             | Self::MathCbrt
             | Self::MathPow
