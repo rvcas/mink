@@ -10,15 +10,20 @@
 //! - Runtime helpers for strings, slices, and GC-managed maps
 
 pub mod chan;
+pub mod debug;
 pub mod gc;
 pub mod heap;
 pub mod map;
+pub mod net;
+pub mod netpoller;
 pub mod panic;
 pub mod sched;
 pub mod slice;
+pub mod stack;
 pub mod std_rt;
 pub mod string;
 pub mod timer;
+pub(crate) mod wait;
 
 use std::io::Write;
 use std::process;
@@ -27,11 +32,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use chan::{
     MinkSelectCase, SELECT_RECV, SELECT_SEND, mink_rt_chan_cap, mink_rt_chan_close,
-    mink_rt_chan_len, mink_rt_chan_new, mink_rt_chan_recv, mink_rt_chan_send, mink_rt_select,
+    mink_rt_chan_len, mink_rt_chan_new, mink_rt_chan_new_desc, mink_rt_chan_recv,
+    mink_rt_chan_send, mink_rt_select,
+};
+pub use debug::{
+    DEBUG_FILE_UNKNOWN, MinkDebugFile, MinkDebugFunc, MinkDebugLineEntry, MinkDebugTable,
+    ResolvedFrame, debug_table_count_for_owner, lookup_pc, lookup_return_addr,
+    mink_rt_register_debug_table, register_debug_table_owned, unregister_debug_table,
 };
 pub use gc::{
-    MinkGcFrame, MinkGcRootSlot, mink_rt_gc_collect, mink_rt_gc_pop_frame, mink_rt_gc_push_frame,
-    mink_rt_gc_safepoint, mink_rt_write_barrier, mink_rt_write_barrier_range,
+    MinkGcFrame, MinkGcRootSlot, MutatorGuard, global_root_count_for_owner, mink_rt_gc_collect,
+    mink_rt_gc_enter_mutator, mink_rt_gc_enter_syscall, mink_rt_gc_leave_mutator,
+    mink_rt_gc_leave_syscall, mink_rt_gc_pop_frame, mink_rt_gc_push_frame,
+    mink_rt_gc_register_global, mink_rt_gc_safepoint, mink_rt_gc_unregister_globals,
+    mink_rt_write_barrier, mink_rt_write_barrier_desc, mink_rt_write_barrier_range,
 };
 pub use heap::{
     AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc, set_gc_percent,
@@ -39,17 +53,20 @@ pub use heap::{
 };
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_get, mink_rt_map_len,
-    mink_rt_map_new, mink_rt_map_set,
+    mink_rt_map_new, mink_rt_map_new_desc, mink_rt_map_set,
 };
+pub use netpoller::{NetpollStats, netpoll_stats};
 pub use panic::{
-    MinkPanicFrame, mink_rt_panic_enter, mink_rt_panic_leave, mink_rt_panic_raise,
-    mink_rt_panic_recover, mink_rt_panic_rethrow,
+    MinkPanicFrame, PanicFrame, capture_panic_trace_during, capture_panic_traces_during,
+    clear_last_panic_trace, format_panic_trace, last_panic_trace, mink_rt_panic_enter,
+    mink_rt_panic_leave, mink_rt_panic_raise, mink_rt_panic_recover, mink_rt_panic_rethrow,
 };
 pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, sched_stats};
 pub use slice::{
-    MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_append,
-    mink_rt_slice_bounds_check,
+    MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_alloc_desc,
+    mink_rt_slice_append, mink_rt_slice_append_desc, mink_rt_slice_bounds_check,
 };
+pub use stack::{GStack, StackPoolStats, stack_pool_stats};
 pub use std_rt::{
     capture_stdout_during, clear_program_args, mink_rt_flush_stdio, mink_rt_fmt_float,
     mink_rt_fmt_int, mink_rt_fmt_print, mink_rt_fmt_println, mink_rt_fmt_sprintf, mink_rt_fmt_uint,
@@ -57,7 +74,11 @@ pub use std_rt::{
     mink_rt_os_remove, mink_rt_os_write_file, mink_rt_str_to_lower, mink_rt_str_to_upper,
     mink_rt_time_after, mink_rt_time_now, set_program_args,
 };
-pub use string::{MinkString, mink_rt_str_concat, mink_rt_str_eq};
+pub use string::{
+    MinkString, mink_rt_bytes_to_str, mink_rt_runes_to_str, mink_rt_str_concat,
+    mink_rt_str_decode_rune, mink_rt_str_eq, mink_rt_str_from_rune, mink_rt_str_to_bytes,
+    mink_rt_str_to_runes,
+};
 pub use timer::{TimerStats, timer_stats};
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -98,19 +119,52 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_panic_raise", mink_rt_panic_raise as *const u8),
         ("mink_rt_panic_recover", mink_rt_panic_recover as *const u8),
         ("mink_rt_panic_rethrow", mink_rt_panic_rethrow as *const u8),
+        (
+            "mink_rt_register_debug_table",
+            mink_rt_register_debug_table as *const u8,
+        ),
         ("mink_rt_alloc", mink_rt_alloc as *const u8),
         ("mink_rt_gc_push_frame", mink_rt_gc_push_frame as *const u8),
         ("mink_rt_gc_pop_frame", mink_rt_gc_pop_frame as *const u8),
         ("mink_rt_gc_safepoint", mink_rt_gc_safepoint as *const u8),
         ("mink_rt_gc_collect", mink_rt_gc_collect as *const u8),
+        (
+            "mink_rt_gc_enter_mutator",
+            mink_rt_gc_enter_mutator as *const u8,
+        ),
+        (
+            "mink_rt_gc_leave_mutator",
+            mink_rt_gc_leave_mutator as *const u8,
+        ),
+        (
+            "mink_rt_gc_enter_syscall",
+            mink_rt_gc_enter_syscall as *const u8,
+        ),
+        (
+            "mink_rt_gc_leave_syscall",
+            mink_rt_gc_leave_syscall as *const u8,
+        ),
+        (
+            "mink_rt_gc_register_global",
+            mink_rt_gc_register_global as *const u8,
+        ),
+        (
+            "mink_rt_gc_unregister_globals",
+            mink_rt_gc_unregister_globals as *const u8,
+        ),
         ("mink_rt_write_barrier", mink_rt_write_barrier as *const u8),
         (
             "mink_rt_write_barrier_range",
             mink_rt_write_barrier_range as *const u8,
         ),
+        (
+            "mink_rt_write_barrier_desc",
+            mink_rt_write_barrier_desc as *const u8,
+        ),
         ("mink_rt_go_spawn", mink_rt_go_spawn as *const u8),
         ("mink_rt_gosched", mink_rt_gosched as *const u8),
         ("mink_rt_chan_new", mink_rt_chan_new as *const u8),
+        ("mink_rt_chan_new_desc", mink_rt_chan_new_desc as *const u8),
         ("mink_rt_chan_len", mink_rt_chan_len as *const u8),
         ("mink_rt_chan_cap", mink_rt_chan_cap as *const u8),
         ("mink_rt_chan_send", mink_rt_chan_send as *const u8),
@@ -119,16 +173,34 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_select", mink_rt_select as *const u8),
         ("mink_rt_str_eq", mink_rt_str_eq as *const u8),
         ("mink_rt_str_concat", mink_rt_str_concat as *const u8),
+        (
+            "mink_rt_str_decode_rune",
+            mink_rt_str_decode_rune as *const u8,
+        ),
+        ("mink_rt_str_from_rune", mink_rt_str_from_rune as *const u8),
+        ("mink_rt_str_to_bytes", mink_rt_str_to_bytes as *const u8),
+        ("mink_rt_bytes_to_str", mink_rt_bytes_to_str as *const u8),
+        ("mink_rt_str_to_runes", mink_rt_str_to_runes as *const u8),
+        ("mink_rt_runes_to_str", mink_rt_runes_to_str as *const u8),
         ("mink_rt_str_to_upper", mink_rt_str_to_upper as *const u8),
         ("mink_rt_str_to_lower", mink_rt_str_to_lower as *const u8),
         ("mink_rt_slice_alloc", mink_rt_slice_alloc as *const u8),
+        (
+            "mink_rt_slice_alloc_desc",
+            mink_rt_slice_alloc_desc as *const u8,
+        ),
         ("mink_rt_slice_append", mink_rt_slice_append as *const u8),
+        (
+            "mink_rt_slice_append_desc",
+            mink_rt_slice_append_desc as *const u8,
+        ),
         ("mink_rt_bounds_check", mink_rt_bounds_check as *const u8),
         (
             "mink_rt_slice_bounds_check",
             mink_rt_slice_bounds_check as *const u8,
         ),
         ("mink_rt_map_new", mink_rt_map_new as *const u8),
+        ("mink_rt_map_new_desc", mink_rt_map_new_desc as *const u8),
         ("mink_rt_map_len", mink_rt_map_len as *const u8),
         ("mink_rt_map_set", mink_rt_map_set as *const u8),
         ("mink_rt_map_get", mink_rt_map_get as *const u8),

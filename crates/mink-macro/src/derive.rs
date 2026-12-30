@@ -26,6 +26,7 @@ pub(crate) fn expand_builtin_derive(
     };
 
     let file_id = sources.add_file(format!("<derive({derive_name})>"), &generated);
+    ast.record_expansion_file(file_id, attr_span.file);
     let empty_splices = HashMap::new();
     let decls = mink_parser::parse_decls_fragment(
         file_id,

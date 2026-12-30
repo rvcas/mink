@@ -1,0 +1,27 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+#[link_name = "foo"]
+extern "C" fn FooI8(x i8) i32
+
+#[link_name = "foo"]
+extern "C" fn FooU8(x u8) i32
+
+=== diagnostics ===
+E0428
+
+  × conflicting `extern "C"` declarations for C symbol `foo`
+   ╭─[test.mink:7:15]
+ 3 │ #[link_name = "foo"]
+ 4 │ extern "C" fn FooI8(x i8) i32
+   ·               ──┬──
+   ·                 ╰── previous `extern "C"` declaration here
+ 5 │ 
+ 6 │ #[link_name = "foo"]
+ 7 │ extern "C" fn FooU8(x u8) i32
+   ·               ──┬──
+   ·                 ╰── incompatible C ABI signature declared here
+   ╰────

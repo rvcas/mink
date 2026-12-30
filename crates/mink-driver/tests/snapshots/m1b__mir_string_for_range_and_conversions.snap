@@ -1,0 +1,65 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+fn Roundtrip(s string, r rune) int {
+    bs := []byte(s)
+    s1 := string(bs)
+    rs := []rune(s1)
+    s2 := string(rs)
+    s3 := string(r)
+    sum := 0
+    for i, ch := range s2 {
+        if ch == '!' {
+            continue
+        }
+        sum += i + int(ch)
+    }
+    return sum + len(s3)
+}
+
+=== mir ===
+fn Roundtrip(%0 (s): string, %1 (r): i32) -> int {
+  bb0:
+    %10 (_t10) = str_to_bytes(%0)
+    %2 (bs) = %10
+    %11 (_t11) = bytes_to_str(%2)
+    %3 (s1) = %11
+    %12 (_t12) = str_to_runes(%3)
+    %4 (rs) = %12
+    %13 (_t13) = runes_to_str(%4)
+    %5 (s2) = %13
+    %14 (_t14) = str_from_rune(%1)
+    %6 (s3) = %14
+    %7 (sum) = 0_int
+    %15 (_t15) = %5
+    %16 (_t16) = len(%15)
+    %17 (_t17) = 0_int
+    goto bb1
+  bb1:
+    %20 (_t20) = %17 < %16
+    branch %20 ? bb2 : bb4
+  bb2:
+    %19 (_t19) = str_decode_rune(%15, %17)
+    %18 (_t18) = %19.1
+    %8 (i) = %17
+    %9 (ch) = %19.0
+    %21 (_t21) = %9 == 33_i32
+    branch %21 ? bb3 : bb5
+  bb3:
+    %25 (_t25) = %17 + %18
+    %17 (_t17) = %25
+    goto bb1
+  bb4:
+    %26 (_t26) = len(%6)
+    %27 (_t27) = %7 + %26
+    return %27
+  bb5:
+    %22 (_t22) = cast<int>(%9)
+    %23 (_t23) = %8 + %22
+    %24 (_t24) = %7 + %23
+    %7 (sum) = %24
+    goto bb3
+}

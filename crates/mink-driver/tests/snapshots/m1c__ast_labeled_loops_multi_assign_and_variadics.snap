@@ -1,0 +1,206 @@
+---
+source: crates/mink-driver/tests/m1c.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+type Logger interface {
+    fn Log(self, prefix string, items ...string) int
+}
+
+fn Join[T](sep T, items ...T) []T {
+    return items
+}
+
+fn TrailingComma(xs ...int,) int {
+    return len(xs)
+}
+
+fn Demo(xs []int, p Point, cb fn(string, ...int) int) int {
+    a, b := 1, 2
+    c, d := Pair()
+    a, b = b, a
+    p.X, xs[0] = c, d
+    _, a = Pair()
+
+    f := fn(nums ...int) int {
+        return len(nums)
+    }
+
+    outer:
+    for i, j := 0, len(xs); i < j; i, j = i + 1, j - 1 {
+        inner: for _, v := range xs {
+            if v == 0 {
+                continue outer
+            }
+            if v < 0 {
+                break outer
+            }
+            break
+            outer2: for {
+                break outer2
+            }
+        }
+    }
+
+    n1 := TrailingComma(xs...)
+    n2 := TrailingComma(
+        1,
+        2,
+    )
+    n3 := TrailingComma(
+        xs[0:1]...
+    )
+    n4 := cb("hi", xs...)
+    n5 := f(1, 2, 3)
+    return n1 + n2 + n3 + n4 + n5 + a + b
+}
+
+=== ast ===
+Package main
+  Struct Point
+    X int
+    Y int
+  Interface Logger
+    Func Log(self, prefix string, items ...string) -> int
+  Func Join[T](sep T, items ...T) -> []T
+    Block
+      Return
+        Ident(items)
+  Func TrailingComma(xs ...int) -> int
+    Block
+      Return
+        Call
+          Ident(len)
+          Ident(xs)
+  Func Demo(xs []int, p Point, cb fn(string, ...int) int) -> int
+    Block
+      MultiShortVarDecl a, b
+        Int(1)
+        Int(2)
+      MultiShortVarDecl c, d
+        Call
+          Ident(Pair)
+      MultiAssign
+        Targets
+          Ident(a)
+          Ident(b)
+        Values
+          Ident(b)
+          Ident(a)
+      MultiAssign
+        Targets
+          Field(.X)
+            Ident(p)
+          Index
+            Ident(xs)
+            Int(0)
+        Values
+          Ident(c)
+          Ident(d)
+      MultiAssign
+        Targets
+          Ident(_)
+          Ident(a)
+        Values
+          Call
+            Ident(Pair)
+      ShortVarDecl f
+        Closure(nums ...int) -> int
+          Block
+            Return
+              Call
+                Ident(len)
+                Ident(nums)
+      Labeled outer
+        For
+          MultiShortVarDecl i, j
+            Int(0)
+            Call
+              Ident(len)
+              Ident(xs)
+          Binary(<)
+            Ident(i)
+            Ident(j)
+          MultiAssign
+            Targets
+              Ident(i)
+              Ident(j)
+            Values
+              Binary(+)
+                Ident(i)
+                Int(1)
+              Binary(-)
+                Ident(j)
+                Int(1)
+          Block
+            Labeled inner
+              ForRange _, v
+                Ident(xs)
+                Block
+                  If
+                    Binary(==)
+                      Ident(v)
+                      Int(0)
+                    Block
+                      Continue outer
+                  If
+                    Binary(<)
+                      Ident(v)
+                      Int(0)
+                    Block
+                      Break outer
+                  Break
+                  Labeled outer2
+                    For
+                      Block
+                        Break outer2
+      ShortVarDecl n1
+        Call
+          Ident(TrailingComma)
+          Spread(...)
+            Ident(xs)
+      ShortVarDecl n2
+        Call
+          Ident(TrailingComma)
+          Int(1)
+          Int(2)
+      ShortVarDecl n3
+        Call
+          Ident(TrailingComma)
+          Spread(...)
+            Slice
+              Ident(xs)
+              Int(0)
+              Int(1)
+      ShortVarDecl n4
+        Call
+          Ident(cb)
+          Str("hi")
+          Spread(...)
+            Ident(xs)
+      ShortVarDecl n5
+        Call
+          Ident(f)
+          Int(1)
+          Int(2)
+          Int(3)
+      Return
+        Binary(+)
+          Binary(+)
+            Binary(+)
+              Binary(+)
+                Binary(+)
+                  Binary(+)
+                    Ident(n1)
+                    Ident(n2)
+                  Ident(n3)
+                Ident(n4)
+              Ident(n5)
+            Ident(a)
+          Ident(b)

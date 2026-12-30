@@ -1,0 +1,179 @@
+---
+source: crates/mink-driver/tests/m2a.rs
+---
+=== source ===
+package main
+
+const Neg = -1
+const FloatLen = 2.5
+const HugeBytes = 300000000
+const HugeLen = 3000000000
+
+fn MakeArr() [3]int {
+    return [3]int{1, 2, 3}
+}
+
+fn BadArrays(n int) int {
+    var a [n]int = [0; 1]
+    var b [Neg]int = [0; 1]
+    var c [FloatLen]int = [0; 1]
+    var d [HugeBytes]int = [0; 1]
+    var d2 [HugeLen]u8 = [0; 1]
+    e := [3]int{1, 2}
+    f := [2]int{1, 2, 3}
+    s1 := [3]int{1, 2, 3}[0:2]
+    s2 := MakeArr()[0:2]
+    eq1 := [2]int{1, 2} == [3]int{1, 2, 3}
+    eq2 := [2][]int{[]int{1}, []int{2}} == [2][]int{[]int{1}, []int{2}}
+    [3]int{1, 2, 3}[0] = 9
+    p := &[3]int{1, 2, 3}[0]
+    _ = (a, b, c, d, d2, e, f, s1, s2, eq1, eq2, p)
+    return 0
+}
+
+=== diagnostics ===
+E0291
+
+  × `n` is not a compile-time constant
+    ╭─[test.mink:13:12]
+ 12 │ fn BadArrays(n int) int {
+ 13 │     var a [n]int = [0; 1]
+    ·            ┬
+    ·            ╰── expected a constant expression
+ 14 │     var b [Neg]int = [0; 1]
+    ╰────
+E0402
+
+  × array length cannot be negative: -1
+    ╭─[test.mink:14:12]
+ 13 │     var a [n]int = [0; 1]
+ 14 │     var b [Neg]int = [0; 1]
+    ·            ─┬─
+    ·             ╰── expected a non-negative integer constant
+ 15 │     var c [FloatLen]int = [0; 1]
+    ╰────
+E0402
+
+  × array length must be an integer constant
+    ╭─[test.mink:15:12]
+ 14 │     var b [Neg]int = [0; 1]
+ 15 │     var c [FloatLen]int = [0; 1]
+    ·            ────┬───
+    ·                ╰── expected a non-negative integer constant
+ 16 │     var d [HugeBytes]int = [0; 1]
+    ╰────
+E0206
+
+  × mismatched types: expected `[300000000]int`, found `[1]int`
+    ╭─[test.mink:16:28]
+ 15 │     var c [FloatLen]int = [0; 1]
+ 16 │     var d [HugeBytes]int = [0; 1]
+    ·                            ───┬──
+    ·                               ╰── expected `[300000000]int`, found `[1]int`
+ 17 │     var d2 [HugeLen]u8 = [0; 1]
+    ╰────
+E0403
+
+  × array length 3000000000 exceeds maximum supported length (2147483647)
+    ╭─[test.mink:17:13]
+ 16 │     var d [HugeBytes]int = [0; 1]
+ 17 │     var d2 [HugeLen]u8 = [0; 1]
+    ·             ───┬───
+    ·                ╰── array length overflow
+ 18 │     e := [3]int{1, 2}
+    ╰────
+E0404
+
+  × array literal expects 3 element(s), found 2
+    ╭─[test.mink:18:10]
+ 17 │     var d2 [HugeLen]u8 = [0; 1]
+ 18 │     e := [3]int{1, 2}
+    ·          ──────┬─────
+    ·                ╰── expected exactly 3 element(s)
+ 19 │     f := [2]int{1, 2, 3}
+    ╰────
+  help: Mink does not zero-initialize arrays; specify every element or use `[val; N]`
+E0404
+
+  × array literal expects 2 element(s), found 3
+    ╭─[test.mink:19:10]
+ 18 │     e := [3]int{1, 2}
+ 19 │     f := [2]int{1, 2, 3}
+    ·          ───────┬───────
+    ·                 ╰── expected exactly 2 element(s)
+ 20 │     s1 := [3]int{1, 2, 3}[0:2]
+    ╰────
+  help: Mink does not zero-initialize arrays; specify every element or use `[val; N]`
+E0405
+
+  × cannot slice non-addressable array expression
+    ╭─[test.mink:20:11]
+ 19 │     f := [2]int{1, 2, 3}
+ 20 │     s1 := [3]int{1, 2, 3}[0:2]
+    ·           ───────┬───────
+    ·                  ╰── array must be addressable to take a slice
+ 21 │     s2 := MakeArr()[0:2]
+    ╰────
+  help: bind the array to a local variable first
+E0405
+
+  × cannot slice non-addressable array expression
+    ╭─[test.mink:21:11]
+ 20 │     s1 := [3]int{1, 2, 3}[0:2]
+ 21 │     s2 := MakeArr()[0:2]
+    ·           ────┬────
+    ·               ╰── array must be addressable to take a slice
+ 22 │     eq1 := [2]int{1, 2} == [3]int{1, 2, 3}
+    ╰────
+  help: bind the array to a local variable first
+E0213
+
+  × cannot compare `[2]int` and `[3]int` with `==`
+    ╭─[test.mink:22:12]
+ 21 │     s2 := MakeArr()[0:2]
+ 22 │     eq1 := [2]int{1, 2} == [3]int{1, 2, 3}
+    ·            ──────┬─────    ───────┬───────
+    ·                  │                ╰── has type `[3]int`
+    ·                  ╰── has type `[2]int`
+ 23 │     eq2 := [2][]int{[]int{1}, []int{2}} == [2][]int{[]int{1}, []int{2}}
+    ╰────
+E0213
+
+  × cannot compare `[2][]int` with `==`
+    ╭─[test.mink:23:12]
+ 22 │     eq1 := [2]int{1, 2} == [3]int{1, 2, 3}
+ 23 │     eq2 := [2][]int{[]int{1}, []int{2}} == [2][]int{[]int{1}, []int{2}}
+    ·            ──────────────────────────────┬─────────────────────────────
+    ·                                          ╰── array element type is not comparable
+ 24 │     [3]int{1, 2, 3}[0] = 9
+    ╰────
+E0224
+
+  × invalid assignment target
+    ╭─[test.mink:24:5]
+ 23 │     eq2 := [2][]int{[]int{1}, []int{2}} == [2][]int{[]int{1}, []int{2}}
+ 24 │     [3]int{1, 2, 3}[0] = 9
+    ·     ─────────┬────────
+    ·              ╰── cannot assign to element of non-addressable array
+ 25 │     p := &[3]int{1, 2, 3}[0]
+    ╰────
+E0236
+
+  × cannot take address of non-addressable expression
+    ╭─[test.mink:25:11]
+ 24 │     [3]int{1, 2, 3}[0] = 9
+ 25 │     p := &[3]int{1, 2, 3}[0]
+    ·           ─────────┬────────
+    ·                    ╰── expected a variable, field, or dereference
+ 26 │     _ = (a, b, c, d, d2, e, f, s1, s2, eq1, eq2, p)
+    ╰────
+E0403
+
+  × array type `[300000000]int` exceeds maximum supported size (2147483647 bytes)
+    ╭─[test.mink:16:11]
+ 15 │     var c [FloatLen]int = [0; 1]
+ 16 │     var d [HugeBytes]int = [0; 1]
+    ·           ───────┬──────
+    ·                  ╰── array byte size overflow
+ 17 │     var d2 [HugeLen]u8 = [0; 1]
+    ╰────

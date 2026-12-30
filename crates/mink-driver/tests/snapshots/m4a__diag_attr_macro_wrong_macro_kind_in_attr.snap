@@ -1,0 +1,30 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+macro Plain(x Ast) Ast {
+    return x
+}
+
+#[Plain]
+fn Target() {}
+
+=== diagnostics ===
+E0277
+
+  × macro `Plain` is not marked with `#[attr_macro]`
+   ╭─[test.mink:7:3]
+ 2 │ 
+ 3 │ macro Plain(x Ast) Ast {
+   ·       ──┬──
+   ·         ╰── macro defined here without `#[attr_macro]`
+ 4 │     return x
+ 5 │ }
+ 6 │ 
+ 7 │ #[Plain]
+   ·   ──┬──
+   ·     ╰── cannot be used as an attribute macro
+ 8 │ fn Target() {}
+   ╰────

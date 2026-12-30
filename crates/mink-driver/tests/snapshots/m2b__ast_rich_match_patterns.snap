@@ -1,0 +1,120 @@
+---
+source: crates/mink-driver/tests/m2b.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+type Box[T] struct {
+    Val T
+}
+
+type Choice enum {
+    A(int)
+    B(int)
+}
+
+fn Demo(s string, t (int, (int, bool)), p Point, b Box[int], c Choice, r rune) {
+    match s {
+        "hello" => {}
+        `raw\nstr` => {}
+        _ => {}
+    }
+    match t {
+        (0..10, (1 | 2, true)) => {}
+        (-5..=5, (a, _)) if a > 0 => {}
+        _ => {}
+    }
+    match p {
+        Point{X: a, Y, ..} if a + Y > 10 => {}
+        _ => {}
+    }
+    match b {
+        Box[int]{Val: x} => {
+            _ = x
+        }
+    }
+    match c {
+        | Choice.A(v) | Choice.B(v) if v != 0 => {
+            _ = v
+        }
+        _ => {}
+    }
+    match r {
+        'a'..='z' => {}
+        _ => {}
+    }
+}
+
+=== ast ===
+Package main
+  Struct Point
+    X int
+    Y int
+  Struct Box[T]
+    Val T
+  Enum Choice
+    A(int)
+    B(int)
+  Func Demo(s string, t (int, (int, bool)), p Point, b Box[int], c Choice, r rune)
+    Block
+      Match
+        Ident(s)
+        Arm "hello"
+          Block
+        Arm "raw\\nstr"
+          Block
+        Arm _
+          Block
+      Match
+        Ident(t)
+        Arm (0..10, (1 | 2, true))
+          Block
+        Arm (-5..=5, (a, _))
+          Guard
+            Binary(>)
+              Ident(a)
+              Int(0)
+          Block
+        Arm _
+          Block
+      Match
+        Ident(p)
+        Arm Point{X: a, Y, ..}
+          Guard
+            Binary(>)
+              Binary(+)
+                Ident(a)
+                Ident(Y)
+              Int(10)
+          Block
+        Arm _
+          Block
+      Match
+        Ident(b)
+        Arm Box[int]{Val: x}
+          Block
+            Assign _
+              Ident(x)
+      Match
+        Ident(c)
+        Arm Choice.A(v) | Choice.B(v)
+          Guard
+            Binary(!=)
+              Ident(v)
+              Int(0)
+          Block
+            Assign _
+              Ident(v)
+        Arm _
+          Block
+      Match
+        Ident(r)
+        Arm 'a'..='z'
+          Block
+        Arm _
+          Block

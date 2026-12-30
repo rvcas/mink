@@ -1,0 +1,84 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro ZeroParams() Ast {
+    return ast_parse_decls("")
+}
+
+#[attr_macro]
+macro ThreeParams(a Ast, b Ast, c Ast) Ast {
+    return a
+}
+
+#[attr_macro]
+macro BadPair(a Ast, b Ast) Ast {
+    return a
+}
+
+#[attr_macro]
+macro BadSingle(args []Ast) Ast {
+    return ast_parse_decls("")
+}
+
+#[attr_macro]
+macro derive(item Ast) Ast {
+    return item
+}
+
+=== diagnostics ===
+E0271
+
+  × `#[attr_macro]` `ZeroParams` must take 1 parameter `(item Ast)` or 2 parameters `(args []Ast, item Ast)`, found 0
+   ╭─[test.mink:4:7]
+ 3 │ #[attr_macro]
+ 4 │ macro ZeroParams() Ast {
+   ·       ─────┬────
+   ·            ╰── invalid `#[attr_macro]` parameter count
+ 5 │     return ast_parse_decls("")
+   ╰────
+E0271
+
+  × `#[attr_macro]` `ThreeParams` must take 1 parameter `(item Ast)` or 2 parameters `(args []Ast, item Ast)`, found 3
+    ╭─[test.mink:9:7]
+  8 │ #[attr_macro]
+  9 │ macro ThreeParams(a Ast, b Ast, c Ast) Ast {
+    ·       ─────┬─────
+    ·            ╰── invalid `#[attr_macro]` parameter count
+ 10 │     return a
+    ╰────
+E0271
+
+  × `#[attr_macro]` `BadPair` first parameter must have type `[]Ast`, found `Ast`
+    ╭─[test.mink:14:17]
+ 13 │ #[attr_macro]
+ 14 │ macro BadPair(a Ast, b Ast) Ast {
+    ·                 ─┬─
+    ·                  ╰── expected `[]Ast` for attribute arguments
+ 15 │     return a
+    ╰────
+  help: use `macro Name(args []Ast, item Ast) Ast`
+E0271
+
+  × `#[attr_macro]` `BadSingle` single parameter must have type `Ast`, found `[]Ast`
+    ╭─[test.mink:19:22]
+ 18 │ #[attr_macro]
+ 19 │ macro BadSingle(args []Ast) Ast {
+    ·                      ──┬──
+    ·                        ╰── expected `Ast`
+ 20 │     return ast_parse_decls("")
+    ╰────
+  help: use `macro Name(item Ast) Ast` or `macro Name(args []Ast, item Ast) Ast`
+E0271
+
+  × cannot define `#[attr_macro]` with reserved attribute name `derive`
+    ╭─[test.mink:24:7]
+ 23 │ #[attr_macro]
+ 24 │ macro derive(item Ast) Ast {
+    ·       ───┬──
+    ·          ╰── reserved compiler attribute name
+ 25 │     return item
+    ╰────

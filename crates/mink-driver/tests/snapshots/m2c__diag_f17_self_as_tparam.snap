@@ -1,0 +1,21 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Box[T] struct { Val T }
+impl[T] Box[T] {
+    fn BadSelf[Self](self, x Self) Self { return x }
+}
+
+=== diagnostics ===
+E0122
+
+  × expected type parameter name, found `Self`
+   ╭─[test.mink:4:16]
+ 3 │ impl[T] Box[T] {
+ 4 │     fn BadSelf[Self](self, x Self) Self { return x }
+   ·                ──┬─
+   ·                  ╰── expected identifier
+ 5 │ }
+   ╰────

@@ -1,0 +1,62 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var X
+var A, B = 1, 2
+var Bad := 3
+var (
+    +
+    Ok = 10
+)
+
+fn Keep() int {
+    return Ok
+}
+
+=== diagnostics ===
+E0137
+
+  × expected type or `=` initializer in `var` declaration
+   ╭─[test.mink:3:1]
+ 2 │ 
+ 3 │ var X
+   · ──┬──
+   ·   ╰── expected type or `= <expr>`
+ 4 │ var A, B = 1, 2
+   ╰────
+  help: specify a type and/or initializer, e.g. `var X int = 0` or `var X = 0`
+E0137
+
+  × multiple variables in a single `var` declaration are not supported
+   ╭─[test.mink:4:6]
+ 3 │ var X
+ 4 │ var A, B = 1, 2
+   ·      ┬
+   ·      ╰── unexpected `,` in `var` declaration
+ 5 │ var Bad := 3
+   ╰────
+  help: declare each variable separately or inside a `var ( ... )` group
+E0137
+
+  × unexpected `:=` in `var` declaration
+   ╭─[test.mink:5:9]
+ 4 │ var A, B = 1, 2
+ 5 │ var Bad := 3
+   ·         ─┬
+   ·          ╰── use `=` instead of `:=`
+ 6 │ var (
+   ╰────
+  help: use `=` to initialize a `var` declaration, e.g. `var X = 1`
+E0137
+
+  × expected variable name in `var` declaration, found `+`
+   ╭─[test.mink:7:5]
+ 6 │ var (
+ 7 │     +
+   ·     ┬
+   ·     ╰── expected variable name
+ 8 │     Ok = 10
+   ╰────

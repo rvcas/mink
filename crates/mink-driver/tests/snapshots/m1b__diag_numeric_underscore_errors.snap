@@ -1,0 +1,131 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+fn BadNums() {
+    a := 0x_1
+    b := 0b_1
+    c := 0o_1
+    d := 1_
+    e := 1__2
+    f := 1._5
+    g := 1_.5
+    h := 1e_5
+    i := 1e+_5
+    j := 1.2_
+    k := 1e
+}
+
+=== diagnostics ===
+E0003
+
+  × invalid integer literal `0x_1`
+   ╭─[test.mink:4:10]
+ 3 │ fn BadNums() {
+ 4 │     a := 0x_1
+   ·          ──┬─
+   ·            ╰── misplaced `_` separator in numeric literal
+ 5 │     b := 0b_1
+   ╰────
+E0003
+
+  × invalid integer literal `0b_1`
+   ╭─[test.mink:5:10]
+ 4 │     a := 0x_1
+ 5 │     b := 0b_1
+   ·          ──┬─
+   ·            ╰── misplaced `_` separator in numeric literal
+ 6 │     c := 0o_1
+   ╰────
+E0003
+
+  × invalid integer literal `0o_1`
+   ╭─[test.mink:6:10]
+ 5 │     b := 0b_1
+ 6 │     c := 0o_1
+   ·          ──┬─
+   ·            ╰── misplaced `_` separator in numeric literal
+ 7 │     d := 1_
+   ╰────
+E0003
+
+  × invalid integer literal `1_`
+   ╭─[test.mink:7:10]
+ 6 │     c := 0o_1
+ 7 │     d := 1_
+   ·          ─┬
+   ·           ╰── misplaced `_` separator in numeric literal
+ 8 │     e := 1__2
+   ╰────
+E0003
+
+  × invalid integer literal `1__2`
+   ╭─[test.mink:8:10]
+ 7 │     d := 1_
+ 8 │     e := 1__2
+   ·          ──┬─
+   ·            ╰── misplaced `_` separator in numeric literal
+ 9 │     f := 1._5
+   ╰────
+E0003
+
+  × invalid float literal `1._5`
+    ╭─[test.mink:9:10]
+  8 │     e := 1__2
+  9 │     f := 1._5
+    ·          ──┬─
+    ·            ╰── misplaced `_` separator in numeric literal
+ 10 │     g := 1_.5
+    ╰────
+E0003
+
+  × invalid float literal `1_.5`
+    ╭─[test.mink:10:10]
+  9 │     f := 1._5
+ 10 │     g := 1_.5
+    ·          ──┬─
+    ·            ╰── misplaced `_` separator in numeric literal
+ 11 │     h := 1e_5
+    ╰────
+E0003
+
+  × invalid float literal `1e_5`
+    ╭─[test.mink:11:10]
+ 10 │     g := 1_.5
+ 11 │     h := 1e_5
+    ·          ──┬─
+    ·            ╰── misplaced `_` separator in numeric literal
+ 12 │     i := 1e+_5
+    ╰────
+E0003
+
+  × invalid float literal `1e+_5`
+    ╭─[test.mink:12:10]
+ 11 │     h := 1e_5
+ 12 │     i := 1e+_5
+    ·          ──┬──
+    ·            ╰── misplaced `_` separator in numeric literal
+ 13 │     j := 1.2_
+    ╰────
+E0003
+
+  × invalid float literal `1.2_`
+    ╭─[test.mink:13:10]
+ 12 │     i := 1e+_5
+ 13 │     j := 1.2_
+    ·          ──┬─
+    ·            ╰── misplaced `_` separator in numeric literal
+ 14 │     k := 1e
+    ╰────
+E0003
+
+  × invalid float literal `1e`
+    ╭─[test.mink:14:10]
+ 13 │     j := 1.2_
+ 14 │     k := 1e
+    ·          ─┬
+    ·           ╰── exponent has no digits
+ 15 │ }
+    ╰────

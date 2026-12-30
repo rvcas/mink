@@ -1,0 +1,195 @@
+---
+source: crates/mink-driver/tests/m1c.rs
+---
+=== source ===
+package main
+
+fn NonFinal(a ...int, b int) {}
+fn DupVar(a ...int, b ...int) {}
+fn MissingTy(a ...) {}
+macro BadMacro(args ...Ast) Ast { return args }
+fn BadFnTy(f fn(...int, int), g fn(...int, ...int), h fn(...)) {}
+
+fn BadStmts(xs []int, p Point) {
+    a := 1
+    b := 2
+    a, b += 1, 2
+    p.X, b := 1, 2
+    p.X := 1
+    a, b
+    z := (xs...)
+    w := []int{xs...}
+    NonFinal(xs......)
+    y := xs...;
+    dangling:
+}
+
+=== diagnostics ===
+E0126
+
+  × variadic parameter must be the final parameter
+   ╭─[test.mink:3:13]
+ 2 │ 
+ 3 │ fn NonFinal(a ...int, b int) {}
+   ·             ────┬───  ──┬──
+   ·                 │       ╰── followed by non-variadic parameter
+   ·                 ╰── variadic parameter must be last
+ 4 │ fn DupVar(a ...int, b ...int) {}
+   ╰────
+E0126
+
+  × function can have at most one variadic parameter
+   ╭─[test.mink:4:21]
+ 3 │ fn NonFinal(a ...int, b int) {}
+ 4 │ fn DupVar(a ...int, b ...int) {}
+   ·           ────┬───  ────┬───
+   ·               │         ╰── duplicate variadic parameter
+   ·               ╰── previous variadic parameter here
+ 5 │ fn MissingTy(a ...) {}
+   ╰────
+E0106
+
+  × expected element type after `...` in variadic parameter
+   ╭─[test.mink:5:16]
+ 4 │ fn DupVar(a ...int, b ...int) {}
+ 5 │ fn MissingTy(a ...) {}
+   ·                ─┬─
+   ·                 ╰── missing element type after `...`
+ 6 │ macro BadMacro(args ...Ast) Ast { return args }
+   ╰────
+E0126
+
+  × variadic `...` parameters are not supported on macros
+   ╭─[test.mink:6:21]
+ 5 │ fn MissingTy(a ...) {}
+ 6 │ macro BadMacro(args ...Ast) Ast { return args }
+   ·                     ─┬─
+   ·                      ╰── unexpected `...` in macro parameter
+ 7 │ fn BadFnTy(f fn(...int, int), g fn(...int, ...int), h fn(...)) {}
+   ╰────
+  help: use a slice parameter like `args []Ast` if needed
+E0126
+
+  × variadic parameter must be the final parameter
+   ╭─[test.mink:7:17]
+ 6 │ macro BadMacro(args ...Ast) Ast { return args }
+ 7 │ fn BadFnTy(f fn(...int, int), g fn(...int, ...int), h fn(...)) {}
+   ·                 ───┬──  ─┬─
+   ·                    │     ╰── followed by non-variadic parameter
+   ·                    ╰── variadic parameter must be last
+ 8 │ 
+   ╰────
+E0126
+
+  × function type can have at most one variadic parameter
+   ╭─[test.mink:7:44]
+ 6 │ macro BadMacro(args ...Ast) Ast { return args }
+ 7 │ fn BadFnTy(f fn(...int, int), g fn(...int, ...int), h fn(...)) {}
+   ·                                    ───┬──  ───┬──
+   ·                                       │       ╰── duplicate variadic parameter
+   ·                                       ╰── previous variadic parameter here
+ 8 │ 
+   ╰────
+E0106
+
+  × expected element type after `...` in variadic function type
+   ╭─[test.mink:7:58]
+ 6 │ macro BadMacro(args ...Ast) Ast { return args }
+ 7 │ fn BadFnTy(f fn(...int, int), g fn(...int, ...int), h fn(...)) {}
+   ·                                                          ─┬─
+   ·                                                           ╰── missing element type after `...`
+ 8 │ 
+   ╰────
+E0128
+
+  × compound assignment cannot have multiple targets
+    ╭─[test.mink:12:10]
+ 11 │     b := 2
+ 12 │     a, b += 1, 2
+    ·          ─┬
+    ·           ╰── compound assignment requires a single target
+ 13 │     p.X, b := 1, 2
+    ╰────
+E0128
+
+  × non-identifier on left side of `:=`
+    ╭─[test.mink:13:5]
+ 12 │     a, b += 1, 2
+ 13 │     p.X, b := 1, 2
+    ·     ─┬─
+    ·      ╰── expected an identifier here
+ 14 │     p.X := 1
+    ╰────
+  help: use `=` to assign to existing fields or indexed elements
+E0128
+
+  × cannot declare non-identifier with `:=`
+    ╭─[test.mink:14:5]
+ 13 │     p.X, b := 1, 2
+ 14 │     p.X := 1
+    ·     ─┬─
+    ·      ╰── not a variable name
+ 15 │     a, b
+    ╰────
+  help: use `=` to assign to an existing field, index, or expression
+E0128
+
+  × expected `=` or `:=` after comma-separated targets
+    ╭─[test.mink:15:9]
+ 14 │     p.X := 1
+ 15 │     a, b
+    ·         ┬
+    ·         ╰── expected `=` or `:=`
+ 16 │     z := (xs...)
+ 17 │     w := []int{xs...}
+    ╰────
+E0129
+
+  × spread `...` is only allowed on function or method call arguments
+    ╭─[test.mink:16:13]
+ 15 │     a, b
+ 16 │     z := (xs...)
+    ·             ─┬─
+    ·              ╰── unexpected `...` outside call argument list
+ 17 │     w := []int{xs...}
+    ╰────
+E0129
+
+  × spread `...` is only allowed on function or method call arguments
+    ╭─[test.mink:17:18]
+ 16 │     z := (xs...)
+ 17 │     w := []int{xs...}
+    ·                  ─┬─
+    ·                   ╰── unexpected `...` outside call argument list
+ 18 │     NonFinal(xs......)
+    ╰────
+E0129
+
+  × duplicate `...` spread operator
+    ╭─[test.mink:18:19]
+ 17 │     w := []int{xs...}
+ 18 │     NonFinal(xs......)
+    ·                   ─┬─
+    ·                    ╰── unexpected extra `...`
+ 19 │     y := xs...;
+    ╰────
+E0129
+
+  × spread `...` is only allowed on function or method call arguments
+    ╭─[test.mink:19:12]
+ 18 │     NonFinal(xs......)
+ 19 │     y := xs...;
+    ·            ─┬─
+    ·             ╰── unexpected `...` outside call argument list
+ 20 │     dangling:
+    ╰────
+E0127
+
+  × expected statement after label `dangling:`
+    ╭─[test.mink:20:5]
+ 19 │     y := xs...;
+ 20 │     dangling:
+    ·     ────┬───
+    ·         ╰── missing statement after this label
+ 21 │ }
+    ╰────

@@ -2,14 +2,21 @@
 //!
 //! Supports arbitrary value layouts (`val_size` bytes), both fixed-width byte keys
 //! (`KEY_KIND_BYTES = 0`: ints, uints, bool) and UTF-8 string keys (`KEY_KIND_STRING = 1`),
-//! exact GC tracing of string keys & pointer-bearing values, hybrid write barriers,
-//! and automatic reclamation when unreachable.
+//! exact GC tracing of string keys & pointer-bearing values, concurrent-GC-safe resizing
+//! via a strict-leaf `RwLock<MapTable>`, hybrid write barriers executed strictly outside
+//! `table` locks, and automatic reclamation when unreachable.
 
 use std::ptr;
 use std::slice;
+use std::sync::RwLock;
+use std::sync::atomic::Ordering;
 
-use crate::gc::{maybe_trigger_gc_on_alloc, mink_rt_write_barrier_range};
-use crate::heap::{CustomGcObj, global_heap, trace_bitmap};
+use crate::gc::{
+    self, maybe_trigger_gc_on_alloc, mink_rt_write_barrier_range, write_barrier_ptr_bitmap,
+};
+use crate::heap::{
+    CustomGcObj, GC_MARK_ACTIVE, MinkTypeDesc, PtrBitmap, global_heap, trace_bitmap,
+};
 use crate::string::MinkString;
 
 pub const KEY_KIND_BYTES: i64 = 0;
@@ -22,42 +29,37 @@ enum SlotState {
     Tombstone,
 }
 
-struct MinkMap {
+/// Immutable type metadata for a `MinkMap` (read lock-free without touching `table`).
+struct MapMeta {
     key_size: usize,
     val_size: usize,
     key_kind: i64,
-    val_ptr_bitmap: u64,
-    len: usize,
-    used: usize, // occupied + tombstones
-    cap: usize,
-    states: Vec<SlotState>,
-    keys: Vec<u8>,
-    vals: Vec<u8>,
+    val_bitmap: PtrBitmap,
 }
 
-impl MinkMap {
-    fn new(key_size: usize, val_size: usize, key_kind: i64, val_ptr_bitmap: u64) -> Self {
-        let cap = 8usize;
-        Self {
-            key_size,
-            val_size,
-            key_kind,
-            val_ptr_bitmap,
-            len: 0,
-            used: 0,
-            cap,
-            states: vec![SlotState::Empty; cap],
-            keys: vec![0u8; cap * key_size.max(1)],
-            vals: vec![0u8; cap * val_size.max(1)],
-        }
-    }
-
+impl MapMeta {
+    #[inline]
     fn key_ptr_bitmap(&self) -> u64 {
         if self.key_kind == KEY_KIND_STRING {
             1
         } else {
             0
         }
+    }
+
+    #[inline]
+    fn has_any_pointers(&self) -> bool {
+        self.key_ptr_bitmap() != 0 || self.val_bitmap.has_pointers()
+    }
+
+    #[inline]
+    fn key_stride(&self) -> usize {
+        self.key_size.max(1)
+    }
+
+    #[inline]
+    fn val_stride(&self) -> usize {
+        self.val_size.max(1)
     }
 
     unsafe fn key_bytes<'a>(&self, key_ptr: *const u8) -> &'a [u8] {
@@ -71,22 +73,6 @@ impl MinkMap {
         }
     }
 
-    fn slot_key_ptr(&self, slot: usize) -> *const u8 {
-        unsafe { self.keys.as_ptr().add(slot * self.key_size.max(1)) }
-    }
-
-    fn slot_key_mut_ptr(&mut self, slot: usize) -> *mut u8 {
-        unsafe { self.keys.as_mut_ptr().add(slot * self.key_size.max(1)) }
-    }
-
-    fn slot_val_ptr(&self, slot: usize) -> *const u8 {
-        unsafe { self.vals.as_ptr().add(slot * self.val_size.max(1)) }
-    }
-
-    fn slot_val_mut_ptr(&mut self, slot: usize) -> *mut u8 {
-        unsafe { self.vals.as_mut_ptr().add(slot * self.val_size.max(1)) }
-    }
-
     unsafe fn hash_key(&self, key_ptr: *const u8) -> u64 {
         let bytes = unsafe { self.key_bytes(key_ptr) };
         fnv1a(bytes)
@@ -97,15 +83,64 @@ impl MinkMap {
         let bb = unsafe { self.key_bytes(b) };
         ba == bb
     }
+}
 
-    unsafe fn find_slot(&self, key_ptr: *const u8) -> Option<usize> {
+/// Mutable backing table synchronized by a strict-leaf `RwLock`.
+///
+/// INVARIANT: Methods on `MapTable` NEVER allocate from the Mink GC heap, NEVER poll GC
+/// safepoints, and NEVER invoke write barriers or acquire `HEAP` / `GRAY_QUEUE`. All
+/// backing vectors use the Rust system allocator and all GC barriers execute strictly
+/// after releasing `MinkMap::table`.
+struct MapTable {
+    len: usize,
+    used: usize, // occupied + tombstones
+    cap: usize,
+    states: Vec<SlotState>,
+    keys: Vec<u8>,
+    vals: Vec<u8>,
+}
+
+impl MapTable {
+    fn new(meta: &MapMeta) -> Self {
+        let cap = 8usize;
+        Self {
+            len: 0,
+            used: 0,
+            cap,
+            states: vec![SlotState::Empty; cap],
+            keys: vec![0u8; cap * meta.key_stride()],
+            vals: vec![0u8; cap * meta.val_stride()],
+        }
+    }
+
+    #[inline]
+    fn slot_key_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
+        unsafe { self.keys.as_ptr().add(slot * meta.key_stride()) }
+    }
+
+    #[inline]
+    fn slot_key_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
+        unsafe { self.keys.as_mut_ptr().add(slot * meta.key_stride()) }
+    }
+
+    #[inline]
+    fn slot_val_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
+        unsafe { self.vals.as_ptr().add(slot * meta.val_stride()) }
+    }
+
+    #[inline]
+    fn slot_val_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
+        unsafe { self.vals.as_mut_ptr().add(slot * meta.val_stride()) }
+    }
+
+    unsafe fn find_slot(&self, meta: &MapMeta, key_ptr: *const u8) -> Option<usize> {
         let mask = self.cap - 1;
-        let mut idx = (unsafe { self.hash_key(key_ptr) } as usize) & mask;
+        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
         for _ in 0..self.cap {
             match self.states[idx] {
                 SlotState::Empty => return None,
                 SlotState::Occupied => {
-                    if unsafe { self.keys_equal(self.slot_key_ptr(idx), key_ptr) } {
+                    if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
                         return Some(idx);
                     }
                 }
@@ -116,32 +151,73 @@ impl MinkMap {
         None
     }
 
-    unsafe fn grow(&mut self) {
-        let new_cap = self.cap * 2;
+    /// Reinserts an existing occupied `(key, val)` pair during `grow()` without invoking
+    /// any write barriers (safe because `MinkMap::table` write lock excludes `trace_mink_map`).
+    unsafe fn reinsert_no_barrier(
+        &mut self,
+        meta: &MapMeta,
+        key_ptr: *const u8,
+        val_ptr: *const u8,
+    ) {
+        let mask = self.cap - 1;
+        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
+        loop {
+            if self.states[idx] == SlotState::Empty {
+                self.states[idx] = SlotState::Occupied;
+                self.len += 1;
+                self.used += 1;
+                unsafe {
+                    if meta.key_size > 0 {
+                        let dst_k = self.slot_key_mut_ptr(meta, idx);
+                        ptr::copy_nonoverlapping(key_ptr, dst_k, meta.key_size);
+                    }
+                    if meta.val_size > 0 {
+                        let dst_v = self.slot_val_mut_ptr(meta, idx);
+                        ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
+                    }
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    unsafe fn grow(&mut self, meta: &MapMeta) {
+        // If most slots are tombstones from deletions, rehash at the same capacity to reclaim them.
+        let new_cap = if self.len * 4 < self.cap && self.cap > 8 {
+            self.cap
+        } else {
+            self.cap * 2
+        };
         let old_states = std::mem::replace(&mut self.states, vec![SlotState::Empty; new_cap]);
-        let old_keys = std::mem::replace(&mut self.keys, vec![0u8; new_cap * self.key_size.max(1)]);
-        let old_vals = std::mem::replace(&mut self.vals, vec![0u8; new_cap * self.val_size.max(1)]);
+        let old_keys = std::mem::replace(&mut self.keys, vec![0u8; new_cap * meta.key_stride()]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![0u8; new_cap * meta.val_stride()]);
         self.cap = new_cap;
         self.len = 0;
         self.used = 0;
 
         for (i, &state) in old_states.iter().enumerate() {
             if state == SlotState::Occupied {
-                let kp = unsafe { old_keys.as_ptr().add(i * self.key_size.max(1)) };
-                let vp = unsafe { old_vals.as_ptr().add(i * self.val_size.max(1)) };
-                unsafe { self.set(kp, vp) };
+                let kp = unsafe { old_keys.as_ptr().add(i * meta.key_stride()) };
+                let vp = unsafe { old_vals.as_ptr().add(i * meta.val_stride()) };
+                unsafe { self.reinsert_no_barrier(meta, kp, vp) };
             }
         }
     }
 
-    unsafe fn set(&mut self, key_ptr: *const u8, val_ptr: *const u8) {
+    unsafe fn set(
+        &mut self,
+        meta: &MapMeta,
+        key_ptr: *const u8,
+        val_ptr: *const u8,
+        capture_old: bool,
+        old_ptrs: &mut Vec<usize>,
+    ) {
         if (self.used + 1) * 10 >= self.cap * 7 {
-            unsafe { self.grow() };
+            unsafe { self.grow(meta) };
         }
-        let k_bitmap = self.key_ptr_bitmap();
-        let v_bitmap = self.val_ptr_bitmap;
         let mask = self.cap - 1;
-        let mut idx = (unsafe { self.hash_key(key_ptr) } as usize) & mask;
+        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
         for _ in 0..self.cap {
             match self.states[idx] {
@@ -153,41 +229,30 @@ impl MinkMap {
                     self.states[target] = SlotState::Occupied;
                     self.len += 1;
                     unsafe {
-                        if self.key_size > 0 {
-                            let dst_k = self.slot_key_mut_ptr(target);
-                            mink_rt_write_barrier_range(
-                                ptr::null(),
-                                key_ptr,
-                                self.key_size,
-                                k_bitmap,
-                            );
-                            ptr::copy_nonoverlapping(key_ptr, dst_k, self.key_size);
+                        if meta.key_size > 0 {
+                            let dst_k = self.slot_key_mut_ptr(meta, target);
+                            ptr::copy_nonoverlapping(key_ptr, dst_k, meta.key_size);
                         }
-                        if self.val_size > 0 {
-                            let dst_v = self.slot_val_mut_ptr(target);
-                            mink_rt_write_barrier_range(
-                                ptr::null(),
-                                val_ptr,
-                                self.val_size,
-                                v_bitmap,
-                            );
-                            ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
+                        if meta.val_size > 0 {
+                            let dst_v = self.slot_val_mut_ptr(meta, target);
+                            ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
                         }
                     }
                     return;
                 }
                 SlotState::Occupied => {
-                    if unsafe { self.keys_equal(self.slot_key_ptr(idx), key_ptr) } {
-                        unsafe {
-                            if self.val_size > 0 {
-                                let dst_v = self.slot_val_mut_ptr(idx);
-                                mink_rt_write_barrier_range(
-                                    dst_v,
-                                    val_ptr,
-                                    self.val_size,
-                                    v_bitmap,
+                    if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
+                        if meta.val_size > 0 {
+                            if capture_old && meta.val_bitmap.has_pointers() {
+                                meta.val_bitmap.trace(
+                                    self.slot_val_ptr(meta, idx) as usize,
+                                    meta.val_size,
+                                    old_ptrs,
                                 );
-                                ptr::copy_nonoverlapping(val_ptr, dst_v, self.val_size);
+                            }
+                            let dst_v = self.slot_val_mut_ptr(meta, idx);
+                            unsafe {
+                                ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
                             }
                         }
                         return;
@@ -203,39 +268,51 @@ impl MinkMap {
         }
     }
 
-    unsafe fn get(&self, key_ptr: *const u8, out_val_ptr: *mut u8) -> u8 {
-        if let Some(slot) = unsafe { self.find_slot(key_ptr) } {
-            if self.val_size > 0 {
+    unsafe fn get(&self, meta: &MapMeta, key_ptr: *const u8, out_val_ptr: *mut u8) -> u8 {
+        if let Some(slot) = unsafe { self.find_slot(meta, key_ptr) } {
+            if meta.val_size > 0 && !out_val_ptr.is_null() {
                 unsafe {
-                    ptr::copy_nonoverlapping(self.slot_val_ptr(slot), out_val_ptr, self.val_size);
+                    ptr::copy_nonoverlapping(
+                        self.slot_val_ptr(meta, slot),
+                        out_val_ptr,
+                        meta.val_size,
+                    );
                 }
             }
             1
         } else {
+            if meta.val_size > 0 && !out_val_ptr.is_null() {
+                unsafe {
+                    ptr::write_bytes(out_val_ptr, 0, meta.val_size);
+                }
+            }
             0
         }
     }
 
-    unsafe fn delete(&mut self, key_ptr: *const u8) {
-        if let Some(slot) = unsafe { self.find_slot(key_ptr) } {
-            // Yuasa snapshot barrier before clearing deleted key/value pointers.
-            let k_bitmap = self.key_ptr_bitmap();
-            let v_bitmap = self.val_ptr_bitmap;
-            unsafe {
-                if k_bitmap != 0 {
-                    mink_rt_write_barrier_range(
-                        self.slot_key_ptr(slot),
-                        ptr::null(),
-                        self.key_size,
+    unsafe fn delete(
+        &mut self,
+        meta: &MapMeta,
+        key_ptr: *const u8,
+        capture_old: bool,
+        old_ptrs: &mut Vec<usize>,
+    ) {
+        if let Some(slot) = unsafe { self.find_slot(meta, key_ptr) } {
+            if capture_old {
+                let k_bitmap = meta.key_ptr_bitmap();
+                if k_bitmap != 0 && meta.key_size > 0 {
+                    trace_bitmap(
+                        self.slot_key_ptr(meta, slot) as usize,
+                        meta.key_size,
                         k_bitmap,
+                        old_ptrs,
                     );
                 }
-                if v_bitmap != 0 {
-                    mink_rt_write_barrier_range(
-                        self.slot_val_ptr(slot),
-                        ptr::null(),
-                        self.val_size,
-                        v_bitmap,
+                if meta.val_bitmap.has_pointers() && meta.val_size > 0 {
+                    meta.val_bitmap.trace(
+                        self.slot_val_ptr(meta, slot) as usize,
+                        meta.val_size,
+                        old_ptrs,
                     );
                 }
             }
@@ -244,39 +321,62 @@ impl MinkMap {
         }
     }
 
-    fn trace(&self, out_ptrs: &mut Vec<usize>) {
-        let k_bitmap = self.key_ptr_bitmap();
-        let v_bitmap = self.val_ptr_bitmap;
-        if k_bitmap == 0 && v_bitmap == 0 {
+    fn trace(&self, meta: &MapMeta, out_ptrs: &mut Vec<usize>) {
+        let k_bitmap = meta.key_ptr_bitmap();
+        let val_has_ptrs = meta.val_bitmap.has_pointers();
+        if k_bitmap == 0 && !val_has_ptrs {
             return;
         }
         for (i, &state) in self.states.iter().enumerate() {
             if state != SlotState::Occupied {
                 continue;
             }
-            if k_bitmap != 0 {
+            if k_bitmap != 0 && meta.key_size > 0 {
                 trace_bitmap(
-                    self.slot_key_ptr(i) as usize,
-                    self.key_size,
+                    self.slot_key_ptr(meta, i) as usize,
+                    meta.key_size,
                     k_bitmap,
                     out_ptrs,
                 );
             }
-            if v_bitmap != 0 {
-                trace_bitmap(
-                    self.slot_val_ptr(i) as usize,
-                    self.val_size,
-                    v_bitmap,
-                    out_ptrs,
-                );
+            if val_has_ptrs && meta.val_size > 0 {
+                meta.val_bitmap
+                    .trace(self.slot_val_ptr(meta, i) as usize, meta.val_size, out_ptrs);
             }
+        }
+    }
+}
+
+struct MinkMap {
+    meta: MapMeta,
+    table: RwLock<MapTable>,
+}
+
+impl MinkMap {
+    fn new(key_size: usize, val_size: usize, key_kind: i64, val_bitmap: PtrBitmap) -> Self {
+        let meta = MapMeta {
+            key_size,
+            val_size,
+            key_kind,
+            val_bitmap,
+        };
+        let table = MapTable::new(&meta);
+        Self {
+            meta,
+            table: RwLock::new(table),
         }
     }
 }
 
 unsafe fn trace_mink_map(ptr: *mut u8, out_ptrs: &mut Vec<usize>) {
     let m = unsafe { &*(ptr as *const MinkMap) };
-    m.trace(out_ptrs);
+    if !m.meta.has_any_pointers() {
+        return;
+    }
+    // Safe to take blocking `.read()` lock: `gc.rs` invokes `trace_fn` strictly outside
+    // `HEAP`, and `MinkMap::table` is a strict leaf lock (never held across barriers or STW).
+    let table = m.table.read().expect("mink map read lock poisoned");
+    table.trace(&m.meta, out_ptrs);
 }
 
 unsafe fn drop_mink_map(ptr: *mut u8) {
@@ -292,18 +392,14 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Allocates a new empty GC-managed Mink map handle.
-#[unsafe(no_mangle)]
-pub extern "C" fn mink_rt_map_new(
-    key_size: i64,
-    val_size: i64,
+fn alloc_map_with_bitmap(
+    ksize: usize,
+    vsize: usize,
     key_kind: i64,
-    val_ptr_bitmap: u64,
+    val_bitmap: PtrBitmap,
 ) -> *mut u8 {
     maybe_trigger_gc_on_alloc();
-    let ksize = key_size.max(0) as usize;
-    let vsize = val_size.max(0) as usize;
-    let map = Box::new(MinkMap::new(ksize, vsize, key_kind, val_ptr_bitmap));
+    let map = Box::new(MinkMap::new(ksize, vsize, key_kind, val_bitmap));
     let raw = Box::into_raw(map) as *mut u8;
     let approx = std::mem::size_of::<MinkMap>() + 8 * (ksize.max(1) + vsize.max(1) + 1);
     {
@@ -319,6 +415,45 @@ pub extern "C" fn mink_rt_map_new(
     raw
 }
 
+/// Allocates a new empty GC-managed Mink map handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn mink_rt_map_new(
+    key_size: i64,
+    val_size: i64,
+    key_kind: i64,
+    val_ptr_bitmap: u64,
+) -> *mut u8 {
+    let ksize = key_size.max(0) as usize;
+    let vsize = val_size.max(0) as usize;
+    alloc_map_with_bitmap(
+        ksize,
+        vsize,
+        key_kind,
+        PtrBitmap::from_inline(val_ptr_bitmap),
+    )
+}
+
+/// Allocates a new empty GC-managed Mink map handle for `> 512B` value types described by
+/// `val_desc`.
+///
+/// # Safety
+/// `val_desc` must be null or point to a valid [`MinkTypeDesc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mink_rt_map_new_desc(
+    key_size: i64,
+    key_kind: i64,
+    val_desc: *const MinkTypeDesc,
+) -> *mut u8 {
+    let ksize = key_size.max(0) as usize;
+    let vsize = if val_desc.is_null() {
+        0
+    } else {
+        unsafe { ptr::read_unaligned(val_desc).size }
+    };
+    let val_bitmap = unsafe { PtrBitmap::from_desc(val_desc) };
+    alloc_map_with_bitmap(ksize, vsize, key_kind, val_bitmap)
+}
+
 /// Returns the number of live entries in `map`.
 ///
 /// # Safety
@@ -329,7 +464,8 @@ pub unsafe extern "C" fn mink_rt_map_len(map: *const u8) -> i64 {
         return 0;
     }
     let m = unsafe { &*(map as *const MinkMap) };
-    m.len as i64
+    let table = m.table.read().expect("mink map read lock poisoned");
+    table.len as i64
 }
 
 /// Inserts or updates `(key, val)` in `map`.
@@ -338,8 +474,37 @@ pub unsafe extern "C" fn mink_rt_map_len(map: *const u8) -> i64 {
 /// `map`, `key_ptr`, and `val_ptr` must be valid pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_map_set(map: *mut u8, key_ptr: *const u8, val_ptr: *const u8) {
-    let m = unsafe { &mut *(map as *mut MinkMap) };
-    unsafe { m.set(key_ptr, val_ptr) };
+    if map.is_null() {
+        return;
+    }
+    let _mutator = gc::ActiveMutatorGuard::enter();
+    let m = unsafe { &*(map as *const MinkMap) };
+    let mut old_ptrs = Vec::new();
+    let mark_active;
+    {
+        let mut table = m.table.write().expect("mink map write lock poisoned");
+        mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
+        unsafe { table.set(&m.meta, key_ptr, val_ptr, mark_active, &mut old_ptrs) };
+    }
+    // Hybrid Yuasa + Dijkstra write barriers run strictly OUTSIDE `m.table` (never nesting
+    // `m.table` -> `HEAP`). Because `_mutator` keeps this thread active throughout, Phase 3 STW
+    // cannot terminate marking until all shaded pointers have been pushed to `GRAY_QUEUE`.
+    if mark_active || GC_MARK_ACTIVE.load(Ordering::Relaxed) {
+        if !old_ptrs.is_empty() {
+            gc::shade_addrs(&old_ptrs);
+        }
+        let k_bitmap = m.meta.key_ptr_bitmap();
+        if k_bitmap != 0 && m.meta.key_size > 0 && !key_ptr.is_null() {
+            unsafe {
+                mink_rt_write_barrier_range(ptr::null(), key_ptr, m.meta.key_size, k_bitmap);
+            }
+        }
+        if m.meta.val_bitmap.has_pointers() && m.meta.val_size > 0 && !val_ptr.is_null() {
+            unsafe {
+                write_barrier_ptr_bitmap(ptr::null(), val_ptr, m.meta.val_size, &m.meta.val_bitmap);
+            }
+        }
+    }
 }
 
 /// Looks up `key_ptr` in `map`. If found, copies the value into `out_val_ptr` and returns `1`;
@@ -356,8 +521,49 @@ pub unsafe extern "C" fn mink_rt_map_get(
     if map.is_null() {
         return 0;
     }
+    let _mutator = gc::ActiveMutatorGuard::enter();
     let m = unsafe { &*(map as *const MinkMap) };
-    unsafe { m.get(key_ptr, out_val_ptr) }
+    let mut old_ptrs = Vec::new();
+    let mark_active;
+    let found;
+    {
+        let table = m.table.read().expect("mink map read lock poisoned");
+        mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
+        if mark_active
+            && !out_val_ptr.is_null()
+            && m.meta.val_size > 0
+            && m.meta.val_bitmap.has_pointers()
+        {
+            // Yuasa deletion barrier: capture any pointers previously in `out_val_ptr` before
+            // overwriting or zeroing so concurrent mark cannot lose them.
+            m.meta
+                .val_bitmap
+                .trace(out_val_ptr as usize, m.meta.val_size, &mut old_ptrs);
+        }
+        found = unsafe { table.get(&m.meta, key_ptr, out_val_ptr) };
+    }
+    // Run hybrid Yuasa + Dijkstra barriers strictly OUTSIDE `m.table` (keeping `m.table` a
+    // strict leaf lock) while `_mutator` prevents Phase 3 STW from terminating marking early.
+    if mark_active || GC_MARK_ACTIVE.load(Ordering::Relaxed) {
+        if !old_ptrs.is_empty() {
+            gc::shade_addrs(&old_ptrs);
+        }
+        if found != 0
+            && !out_val_ptr.is_null()
+            && m.meta.val_size > 0
+            && m.meta.val_bitmap.has_pointers()
+        {
+            unsafe {
+                write_barrier_ptr_bitmap(
+                    ptr::null(),
+                    out_val_ptr,
+                    m.meta.val_size,
+                    &m.meta.val_bitmap,
+                );
+            }
+        }
+    }
+    found
 }
 
 /// Deletes `key_ptr` from `map` if present.
@@ -369,6 +575,497 @@ pub unsafe extern "C" fn mink_rt_map_delete(map: *mut u8, key_ptr: *const u8) {
     if map.is_null() {
         return;
     }
-    let m = unsafe { &mut *(map as *mut MinkMap) };
-    unsafe { m.delete(key_ptr) };
+    let _mutator = gc::ActiveMutatorGuard::enter();
+    let m = unsafe { &*(map as *const MinkMap) };
+    let mut old_ptrs = Vec::new();
+    {
+        let mut table = m.table.write().expect("mink map write lock poisoned");
+        let mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
+        unsafe { table.delete(&m.meta, key_ptr, mark_active, &mut old_ptrs) };
+    }
+    if !old_ptrs.is_empty() {
+        gc::shade_addrs(&old_ptrs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use super::*;
+    use crate::gc::{
+        mink_rt_gc_collect, mink_rt_gc_register_global, mink_rt_gc_safepoint,
+        mink_rt_gc_unregister_globals,
+    };
+    use crate::heap::SCALAR_PTR_DESC;
+    use crate::std_rt::alloc_mink_string;
+
+    struct GlobalRootGuard(u64);
+    impl Drop for GlobalRootGuard {
+        fn drop(&mut self) {
+            mink_rt_gc_unregister_globals(self.0);
+        }
+    }
+
+    #[test]
+    fn mink_map_concurrent_resize_and_gc_stress() {
+        // Hold active mutator state across allocation -> root registration so a concurrent GC
+        // running in a sibling test cannot sweep `map_ptr` before `root_slot` is registered.
+        gc::enter_mutator();
+        let map_ptr = mink_rt_map_new(
+            std::mem::size_of::<MinkString>() as i64,
+            std::mem::size_of::<MinkString>() as i64,
+            KEY_KIND_STRING,
+            1,
+        );
+        let mut root_slot: *mut u8 = map_ptr;
+        let owner_tag: u64 = 0x5152_5354_0000_0042;
+        unsafe {
+            mink_rt_gc_register_global(
+                (&mut root_slot as *mut *mut u8).cast::<u8>(),
+                &SCALAR_PTR_DESC,
+                owner_tag,
+            );
+        }
+        gc::leave_mutator();
+        let _guard = GlobalRootGuard(owner_tag);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_gc = Arc::clone(&stop);
+        // Synchronize start before workers enter mutator state (zero active mutators at barrier).
+        let start = Arc::new(Barrier::new(4));
+        let start_gc = Arc::clone(&start);
+        let gc_thread = thread::spawn(move || {
+            start_gc.wait();
+            let mut cycles = 0usize;
+            while cycles == 0 || !stop_gc.load(Ordering::Acquire) {
+                mink_rt_gc_collect();
+                cycles += 1;
+            }
+            assert!(cycles > 0);
+        });
+
+        let map_addr = map_ptr as usize;
+        let workers: Vec<_> = (0..3)
+            .map(|tid| {
+                let start_w = Arc::clone(&start);
+                thread::spawn(move || {
+                    start_w.wait();
+                    gc::enter_mutator();
+                    let m = map_addr as *mut u8;
+                    for i in 0..800usize {
+                        let k_text = format!("t{tid}_k{i}");
+                        let v_text = format!("t{tid}_v{i}");
+                        let k = alloc_mink_string(&k_text);
+                        let v = alloc_mink_string(&v_text);
+                        unsafe {
+                            mink_rt_map_set(
+                                m,
+                                (&k as *const MinkString).cast::<u8>(),
+                                (&v as *const MinkString).cast::<u8>(),
+                            );
+                        }
+                        if i % 3 == 0 {
+                            // Overwrite with updated value.
+                            let v2_text = format!("t{tid}_v2_{i}");
+                            let v2 = alloc_mink_string(&v2_text);
+                            unsafe {
+                                mink_rt_map_set(
+                                    m,
+                                    (&k as *const MinkString).cast::<u8>(),
+                                    (&v2 as *const MinkString).cast::<u8>(),
+                                );
+                            }
+                        }
+                        if i % 5 == 0 {
+                            unsafe {
+                                mink_rt_map_delete(m, (&k as *const MinkString).cast::<u8>());
+                            }
+                        }
+                        if i % 16 == 0 {
+                            mink_rt_gc_safepoint();
+                        }
+                    }
+                    gc::leave_mutator();
+                })
+            })
+            .collect();
+
+        for w in workers {
+            w.join().expect("map stress mutator thread panicked");
+        }
+        stop.store(true, Ordering::Release);
+        gc_thread.join().expect("map stress GC thread panicked");
+
+        // Run two full collections after stress, then verify every surviving key/value is intact!
+        mink_rt_gc_collect();
+        mink_rt_gc_collect();
+
+        let mut expected_survivors = 0i64;
+        for tid in 0..3usize {
+            for i in 0..800usize {
+                let k_text = format!("t{tid}_k{i}");
+                let k = MinkString {
+                    ptr: k_text.as_ptr(),
+                    len: k_text.len() as i64,
+                };
+                let mut out = MinkString {
+                    ptr: ptr::null(),
+                    len: 0,
+                };
+                let found = unsafe {
+                    mink_rt_map_get(
+                        map_ptr,
+                        (&k as *const MinkString).cast::<u8>(),
+                        (&mut out as *mut MinkString).cast::<u8>(),
+                    )
+                };
+                if i % 5 == 0 {
+                    assert_eq!(found, 0, "deleted key {k_text} must remain absent");
+                } else {
+                    expected_survivors += 1;
+                    assert_eq!(
+                        found, 1,
+                        "surviving key {k_text} lost during concurrent GC/resize"
+                    );
+                    let got = unsafe { std::str::from_utf8(out.as_bytes()).expect("valid utf8") };
+                    let expected = if i % 3 == 0 {
+                        format!("t{tid}_v2_{i}")
+                    } else {
+                        format!("t{tid}_v{i}")
+                    };
+                    assert_eq!(got, expected, "corrupted value for {k_text}");
+                }
+            }
+        }
+        assert_eq!(unsafe { mink_rt_map_len(map_ptr) }, expected_survivors);
+    }
+
+    #[test]
+    fn mink_map_tombstone_churn_8_to_8192_with_concurrent_gc() {
+        gc::enter_mutator();
+        let map_ptr = mink_rt_map_new(
+            std::mem::size_of::<MinkString>() as i64,
+            std::mem::size_of::<MinkString>() as i64,
+            KEY_KIND_STRING,
+            1,
+        );
+        let mut root_slot: *mut u8 = map_ptr;
+        let owner_tag: u64 = 0x5152_5354_0000_8192;
+        unsafe {
+            mink_rt_gc_register_global(
+                (&mut root_slot as *mut *mut u8).cast::<u8>(),
+                &SCALAR_PTR_DESC,
+                owner_tag,
+            );
+        }
+        gc::leave_mutator();
+        let _guard = GlobalRootGuard(owner_tag);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_gc1 = Arc::clone(&stop);
+        let stop_gc2 = Arc::clone(&stop);
+
+        // External non-mutator GC thread.
+        let gc_ext = thread::spawn(move || {
+            while !stop_gc1.load(Ordering::Acquire) {
+                mink_rt_gc_collect();
+            }
+        });
+        // Active mutator GC thread exercising leave/re-enter around concurrent collections.
+        let gc_mut = thread::spawn(move || {
+            gc::enter_mutator();
+            while !stop_gc2.load(Ordering::Acquire) {
+                mink_rt_gc_collect();
+            }
+            gc::leave_mutator();
+        });
+
+        // 4 worker threads grow the map from cap = 8 -> 8192 (4 * 900 = 3600 simultaneously live
+        // entries > 0.7 * 4096), then delete 80% (heavy tombstone churn) and insert/delete fresh
+        // transient keys to trigger same-capacity tombstone rehashes under continuous concurrent GC.
+        const THREADS: usize = 4;
+        const KEYS_PER_THREAD: usize = 900;
+        let map_addr = map_ptr as usize;
+
+        // Phase 1: Grow map from cap 8 -> >= 8192 (all 3600 keys live simultaneously).
+        let phase1_workers: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                thread::spawn(move || {
+                    gc::enter_mutator();
+                    let m = map_addr as *mut u8;
+                    for i in 0..KEYS_PER_THREAD {
+                        let k = alloc_mink_string(&format!("c{tid}_k{i}"));
+                        let v = alloc_mink_string(&format!("c{tid}_v{i}"));
+                        unsafe {
+                            mink_rt_map_set(
+                                m,
+                                (&k as *const MinkString).cast::<u8>(),
+                                (&v as *const MinkString).cast::<u8>(),
+                            );
+                        }
+                        if i % 32 == 0 {
+                            mink_rt_gc_safepoint();
+                        }
+                    }
+                    gc::leave_mutator();
+                })
+            })
+            .collect();
+        for w in phase1_workers {
+            w.join().expect("phase 1 grow worker panicked");
+        }
+
+        let cap_after_grow = {
+            let m = unsafe { &*(map_ptr as *const MinkMap) };
+            m.table.read().expect("map read lock poisoned").cap
+        };
+        assert!(
+            cap_after_grow >= 8192,
+            "expected map capacity to reach at least 8192 after 3600 inserts, got {cap_after_grow}"
+        );
+
+        // Phase 2 & 3: Delete 80% of entries (flooding with tombstones), then churn transient
+        // insert+delete keys to force same-capacity tombstone-reclaim rehashes.
+        let phase2_workers: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                thread::spawn(move || {
+                    gc::enter_mutator();
+                    let m = map_addr as *mut u8;
+
+                    for i in 0..KEYS_PER_THREAD {
+                        if i % 5 != 0 {
+                            let k = alloc_mink_string(&format!("c{tid}_k{i}"));
+                            unsafe {
+                                mink_rt_map_delete(m, (&k as *const MinkString).cast::<u8>());
+                            }
+                            if i % 32 == 0 {
+                                mink_rt_gc_safepoint();
+                            }
+                        }
+                    }
+
+                    for j in 0..600usize {
+                        let k = alloc_mink_string(&format!("c{tid}_tmp{j}"));
+                        let v = alloc_mink_string(&format!("c{tid}_tmpv{j}"));
+                        unsafe {
+                            mink_rt_map_set(
+                                m,
+                                (&k as *const MinkString).cast::<u8>(),
+                                (&v as *const MinkString).cast::<u8>(),
+                            );
+                            mink_rt_map_delete(m, (&k as *const MinkString).cast::<u8>());
+                        }
+                        if j % 32 == 0 {
+                            mink_rt_gc_safepoint();
+                        }
+                    }
+
+                    gc::leave_mutator();
+                })
+            })
+            .collect();
+
+        for w in phase2_workers {
+            w.join().expect("phase 2 tombstone churn worker panicked");
+        }
+        stop.store(true, Ordering::Release);
+        gc_ext.join().expect("external GC thread panicked");
+        gc_mut.join().expect("mutator GC thread panicked");
+
+        mink_rt_gc_collect();
+        mink_rt_gc_collect();
+
+        let cap = {
+            let m = unsafe { &*(map_ptr as *const MinkMap) };
+            m.table.read().expect("map read lock poisoned").cap
+        };
+        assert!(
+            cap >= 8192,
+            "expected map capacity to remain at least 8192, got {cap}"
+        );
+
+        let mut expected_survivors = 0i64;
+        for tid in 0..THREADS {
+            for i in 0..KEYS_PER_THREAD {
+                let k_text = format!("c{tid}_k{i}");
+                let k = MinkString {
+                    ptr: k_text.as_ptr(),
+                    len: k_text.len() as i64,
+                };
+                let mut out = MinkString {
+                    ptr: ptr::null(),
+                    len: 0,
+                };
+                let found = unsafe {
+                    mink_rt_map_get(
+                        map_ptr,
+                        (&k as *const MinkString).cast::<u8>(),
+                        (&mut out as *mut MinkString).cast::<u8>(),
+                    )
+                };
+                if i % 5 == 0 {
+                    expected_survivors += 1;
+                    assert_eq!(found, 1, "survivor {k_text} lost during tombstone churn");
+                    let got = unsafe { std::str::from_utf8(out.as_bytes()).expect("valid utf8") };
+                    assert_eq!(got, format!("c{tid}_v{i}"));
+                } else {
+                    assert_eq!(found, 0, "deleted key {k_text} reappeared");
+                }
+            }
+        }
+        assert_eq!(unsafe { mink_rt_map_len(map_ptr) }, expected_survivors);
+    }
+
+    #[test]
+    fn mink_map_external_non_mutator_set_get_delete_survives_concurrent_gc_spam() {
+        use crate::slice::MinkSlice;
+        use crate::string::mink_rt_bytes_to_str;
+
+        static STRING_DESC: MinkTypeDesc = MinkTypeDesc {
+            size: std::mem::size_of::<MinkString>(),
+            align: std::mem::align_of::<MinkString>(),
+            ptr_bitmap: 1,
+            ext_bitmap_ptr: ptr::null(),
+            ext_bitmap_words: 0,
+        };
+
+        let owner_tag: u64 = 0x5152_5354_0000_6A01;
+        let mut map_slot = Box::new(ptr::null_mut::<u8>());
+        let mut key_slot = Box::new(MinkString {
+            ptr: ptr::null(),
+            len: 0,
+        });
+        let mut val_slot = Box::new(MinkString {
+            ptr: ptr::null(),
+            len: 0,
+        });
+        let mut out_slot = Box::new(MinkString {
+            ptr: ptr::null(),
+            len: 0,
+        });
+
+        // Register all 4 slots BEFORE allocating so `GlobalRootGuard` unregisters before drop.
+        {
+            let _m = gc::MutatorGuard::enter();
+            *map_slot = mink_rt_map_new(
+                std::mem::size_of::<MinkString>() as i64,
+                std::mem::size_of::<MinkString>() as i64,
+                KEY_KIND_STRING,
+                1,
+            );
+            unsafe {
+                mink_rt_gc_register_global(
+                    (&mut *map_slot as *mut *mut u8).cast::<u8>(),
+                    &SCALAR_PTR_DESC,
+                    owner_tag,
+                );
+                mink_rt_gc_register_global(
+                    (&mut *key_slot as *mut MinkString).cast::<u8>(),
+                    &STRING_DESC,
+                    owner_tag,
+                );
+                mink_rt_gc_register_global(
+                    (&mut *val_slot as *mut MinkString).cast::<u8>(),
+                    &STRING_DESC,
+                    owner_tag,
+                );
+                mink_rt_gc_register_global(
+                    (&mut *out_slot as *mut MinkString).cast::<u8>(),
+                    &STRING_DESC,
+                    owner_tag,
+                );
+            }
+        }
+        let _root_guard = GlobalRootGuard(owner_tag);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_gc = Arc::clone(&stop);
+        let gc_thread = thread::spawn(move || {
+            while !stop_gc.load(Ordering::Acquire) {
+                mink_rt_gc_collect();
+            }
+        });
+
+        let map_addr = (*map_slot) as usize;
+        let key_addr = (&mut *key_slot as *mut MinkString) as usize;
+        let val_addr = (&mut *val_slot as *mut MinkString) as usize;
+        let out_addr = (&mut *out_slot as *mut MinkString) as usize;
+
+        // Run strictly on an external non-mutator OS thread (never calling `enter_mutator`).
+        let ext_worker = thread::spawn(move || {
+            assert!(!gc::is_mutator_active());
+            let map_ptr = map_addr as *mut u8;
+            let key_ptr = key_addr as *mut MinkString;
+            let val_ptr = val_addr as *mut MinkString;
+            let out_ptr = out_addr as *mut MinkString;
+            let empty_slice = MinkSlice {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+
+            for i in 0..400usize {
+                let k_text = format!("map-ext-k-{i:04}");
+                let v_text = format!("map-ext-payload-{i:04}-0123456789abcdef");
+                let k_slice = MinkSlice {
+                    ptr: k_text.as_ptr() as *mut u8,
+                    len: k_text.len() as i64,
+                    cap: k_text.len() as i64,
+                };
+                let v_slice = MinkSlice {
+                    ptr: v_text.as_ptr() as *mut u8,
+                    len: v_text.len() as i64,
+                    cap: v_text.len() as i64,
+                };
+
+                unsafe {
+                    mink_rt_bytes_to_str(&k_slice, key_ptr);
+                    mink_rt_bytes_to_str(&v_slice, val_ptr);
+                    assert!(!gc::is_mutator_active());
+
+                    // Insert into map, then immediately clear `val_ptr` so the map holds the
+                    // sole GC reference to `v_text`'s backing buffer.
+                    mink_rt_map_set(map_ptr, key_ptr.cast::<u8>(), val_ptr.cast::<u8>());
+                    assert!(!gc::is_mutator_active());
+                    mink_rt_bytes_to_str(&empty_slice, val_ptr);
+
+                    // Move pointer from map -> GLOBAL_ROOTS `out_ptr`, then immediately delete
+                    // from map while the GC thread spams concurrent mark/sweep cycles.
+                    let found =
+                        mink_rt_map_get(map_ptr, key_ptr.cast::<u8>(), out_ptr.cast::<u8>());
+                    assert_eq!(found, 1, "round {i}: map_get missed freshly inserted key");
+                    assert!(!gc::is_mutator_active());
+
+                    mink_rt_map_delete(map_ptr, key_ptr.cast::<u8>());
+                    assert!(!gc::is_mutator_active());
+                }
+
+                if i % 8 == 0 {
+                    mink_rt_gc_collect();
+                }
+
+                let got_bytes = unsafe { (*out_ptr).as_bytes() };
+                assert_eq!(
+                    got_bytes,
+                    v_text.as_bytes(),
+                    "round {i}: GC corrupted live MinkString moved out of map by non-mutator thread"
+                );
+
+                // Verify miss path zeroes `out_ptr` safely while running Yuasa barrier.
+                let found_after_del =
+                    unsafe { mink_rt_map_get(map_ptr, key_ptr.cast::<u8>(), out_ptr.cast::<u8>()) };
+                assert_eq!(found_after_del, 0);
+                assert!(unsafe { (*out_ptr).ptr.is_null() });
+                assert!(!gc::is_mutator_active());
+            }
+        });
+
+        ext_worker.join().expect("external map worker panicked");
+        stop.store(true, Ordering::Release);
+        gc_thread.join().expect("map GC spam thread panicked");
+        assert_eq!(unsafe { mink_rt_map_len(*map_slot) }, 0);
+    }
 }

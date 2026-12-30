@@ -1,0 +1,26 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[derive_macro]
+#[attr_macro]
+macro Both(item Ast) Ast {
+    return item
+}
+
+=== diagnostics ===
+E0277
+
+  × macro `Both` cannot be marked with both `#[derive_macro]` and `#[attr_macro]`
+   ╭─[test.mink:4:1]
+ 2 │ 
+ 3 │ #[derive_macro]
+   · ───────┬───────
+   ·        ╰── `#[derive_macro]` specified here
+ 4 │ #[attr_macro]
+   · ──────┬──────
+   ·       ╰── conflicting `#[attr_macro]` attribute
+ 5 │ macro Both(item Ast) Ast {
+   ╰────

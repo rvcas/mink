@@ -1,0 +1,37 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+// --- attrs/attrs.mink ---
+package attrs
+
+#[attr_macro]
+macro Public(item Ast) Ast {
+    return item
+}
+
+// --- main.mink ---
+package main
+
+import "attrs"
+
+#[attrs.Public]
+fn ImportedOk() {}
+
+// --- sibling.mink ---
+package main
+
+#[attrs.Public]
+fn UnimportedErr() {}
+
+=== diagnostics ===
+E0260
+
+  × cannot find imported package `attrs`
+   ╭─[sibling.mink:3:3]
+ 2 │ 
+ 3 │ #[attrs.Public]
+   ·   ──┬──
+   ·     ╰── unknown package alias
+ 4 │ fn UnimportedErr() {}
+   ╰────

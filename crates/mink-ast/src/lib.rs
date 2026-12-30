@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use mink_span::{Interner, PkgId, Span, Symbol, SyntaxContext};
+use mink_span::{FileId, Interner, PkgId, Span, Symbol, SyntaxContext};
 use soa_rs::{Soa, Soars};
+
+mod clone_subtree;
 
 macro_rules! define_id {
     ($name:ident) => {
@@ -24,6 +27,7 @@ define_id!(AttrId);
 define_id!(AttrArgId);
 define_id!(DeclId);
 define_id!(ParamId);
+define_id!(BindingId);
 define_id!(TypeParamId);
 define_id!(AssocTypeDeclId);
 define_id!(AssocTypeBindId);
@@ -31,6 +35,7 @@ define_id!(FieldId);
 define_id!(FieldInitId);
 define_id!(MapEntryId);
 define_id!(VariantId);
+define_id!(FieldPatId);
 define_id!(PatternId);
 define_id!(MatchArmId);
 define_id!(SelectArmId);
@@ -192,12 +197,40 @@ pub struct AssocTypeBindNode {
     pub context: SyntaxContext,
 }
 
+/// Classification of a `macro` declaration determined by its marker attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MacroKind {
+    /// Function-like macro invoked via `Name!(...)`.
+    FuncLike,
+    /// Derive macro marked `#[derive_macro]` and invoked via `#[derive(Name)]`.
+    Derive,
+    /// Attribute macro marked `#[attr_macro]` and invoked via `#[Name]` / `#[Name(...)]`.
+    Attr,
+}
+
+/// Syntactic form of an attribute payload on [`AttrNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrKind {
+    /// Bare marker attribute: `#[derive_macro]`, `#[attr_macro]`, `#[MyAttr]`, `#[pkg.MyAttr]`.
+    Marker,
+    /// Name-value attribute: `#[link_name = "strlen"]`, `#[MyAttr = expr]`, `#[pkg.MyAttr = expr]`.
+    NameValue(ExprId),
+    /// Parenthesized argument list: `#[derive(Clone, pkg.MyDerive)]`, `#[link(name = "m")]`,
+    /// `#[MyAttr("GET", "/users", auth = true)]`, `#[json(rename = "id")]`, `#[json(skip)]`.
+    List(IdxRange<AttrArgId>),
+}
+
+/// Simple identifier or `pkg.Name` path extracted from a positional attribute argument.
+pub type AttrArgPath = (Option<(Symbol, Span)>, Symbol, Span);
+
 #[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
 #[soa_derive(Debug, PartialEq, Eq)]
 pub struct AttrArgNode {
-    pub pkg: Option<(Symbol, Span)>,
-    pub name: Symbol,
-    pub name_span: Span,
+    /// `Some((key, key_span))` for named `key = expr` arguments; `None` for positional arguments.
+    pub key: Option<(Symbol, Span)>,
+    /// Argument expression: positional expression (including bare `Ident` / qualified `pkg.Ident`
+    /// as `ExprKind::Field`) or the RHS expression of `key = expr`.
+    pub value: ExprId,
     pub span: Span,
     pub context: SyntaxContext,
 }
@@ -205,9 +238,11 @@ pub struct AttrArgNode {
 #[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
 #[soa_derive(Debug, PartialEq, Eq)]
 pub struct AttrNode {
+    /// Optional package qualifier for `#[pkg.MyAttr(...)]`.
+    pub pkg: Option<(Symbol, Span)>,
     pub name: Symbol,
     pub name_span: Span,
-    pub args: IdxRange<AttrArgId>,
+    pub kind: AttrKind,
     pub span: Span,
     pub context: SyntaxContext,
 }
@@ -224,13 +259,33 @@ pub enum DeclKind {
         /// `None` for required methods inside a `type ... interface { ... }` block.
         body: Option<StmtId>,
     },
+    /// Foreign function declaration: standalone `extern "C" fn Name(params...) [RetType]`
+    /// or an item inside [`DeclKind::ExternBlock`].
+    /// `#[link(name = "...")]` and `#[link_name = "..."]` live in `DeclNode.attrs`
+    /// (single source of truth; see [`Ast::decl_link_libs`] / [`Ast::decl_link_name`]).
+    ExternFunc {
+        abi: Symbol,
+        abi_span: Span,
+        name: Symbol,
+        name_span: Span,
+        params: IdxRange<ParamId>,
+        return_type: Option<TypeId>,
+    },
+    /// Foreign block declaration: `extern "C" { fn ...; ... }`.
+    /// Block-level `#[link(name = "...")]` attributes live on this node's `DeclNode.attrs`;
+    /// each element of `items` is a [`DeclKind::ExternFunc`] (or [`DeclKind::Error`]).
+    ExternBlock {
+        abi: Symbol,
+        abi_span: Span,
+        items: IdxRange<DeclId>,
+    },
     Macro {
         name: Symbol,
         name_span: Span,
         params: IdxRange<ParamId>,
         return_type: Option<TypeId>,
         body: StmtId,
-        is_derive: bool,
+        kind: MacroKind,
     },
     MacroCall {
         pkg: Option<(Symbol, Span)>,
@@ -250,9 +305,22 @@ pub enum DeclKind {
         type_params: IdxRange<TypeParamId>,
         variants: IdxRange<VariantId>,
     },
+    TypeAlias {
+        name: Symbol,
+        name_span: Span,
+        type_params: IdxRange<TypeParamId>,
+        target: TypeId,
+    },
+    Newtype {
+        name: Symbol,
+        name_span: Span,
+        type_params: IdxRange<TypeParamId>,
+        underlying: TypeId,
+    },
     Interface {
         name: Symbol,
         name_span: Span,
+        embedded: IdxRange<TypeId>,
         assoc_types: IdxRange<AssocTypeDeclId>,
         methods: IdxRange<DeclId>,
     },
@@ -268,6 +336,12 @@ pub enum DeclKind {
         name_span: Span,
         ty: Option<TypeId>,
         value: ExprId,
+    },
+    Var {
+        name: Symbol,
+        name_span: Span,
+        ty: Option<TypeId>,
+        init: Option<ExprId>,
     },
     Error,
 }
@@ -287,6 +361,15 @@ pub struct ParamNode {
     pub name: Symbol,
     pub name_span: Span,
     pub ty: TypeId,
+    pub is_variadic: bool,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct BindingNode {
+    pub name: Symbol,
     pub span: Span,
     pub context: SyntaxContext,
 }
@@ -297,6 +380,7 @@ pub struct FieldNode {
     pub name: Symbol,
     pub name_span: Span,
     pub ty: TypeId,
+    pub attrs: IdxRange<AttrId>,
     pub span: Span,
     pub context: SyntaxContext,
 }
@@ -352,12 +436,44 @@ pub struct PackageUnit {
     pub decls: Vec<DeclId>,
 }
 
+#[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
+#[soa_derive(Debug, PartialEq, Eq)]
+pub struct FieldPatNode {
+    pub name: Symbol,
+    pub name_span: Span,
+    /// Always populated: for explicit `X: pat`, this is `pat`; for shorthand `X`,
+    /// the parser pushes `PatternKind::Ident(X)` with `span = name_span` and
+    /// `context = self.default_ctx`.
+    pub pat: PatternId,
+    /// `true` for shorthand `Point{X}`, `false` for explicit `Point{X: pat}`.
+    pub shorthand: bool,
+    pub span: Span,
+    pub context: SyntaxContext,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternKind {
     Wildcard,
-    IntLit(i64),
+    /// Integer literal pattern stored as `(value: u64, neg: bool)` so signed
+    /// `i64::MIN`, unsigned `u64::MAX`, and out-of-range literals are preserved
+    /// losslessly without `i64` truncation/wrapping.
+    IntLit {
+        value: u64,
+        neg: bool,
+    },
+    RuneLit(u32),
     BoolLit(bool),
+    StrLit(Symbol),
     Ident(Symbol),
+    Tuple(IdxRange<PatternId>),
+    Struct {
+        pkg: Option<(Symbol, Span)>,
+        name: Symbol,
+        name_span: Span,
+        type_args: IdxRange<TypeId>,
+        fields: IdxRange<FieldPatId>,
+        has_rest: bool,
+    },
     Variant {
         pkg_name: Option<Symbol>,
         enum_name: Option<Symbol>,
@@ -365,7 +481,21 @@ pub enum PatternKind {
         variant_span: Span,
         args: IdxRange<PatternId>,
     },
+    Or(IdxRange<PatternId>),
+    Range {
+        lo: PatternId,
+        hi: PatternId,
+        inclusive: bool,
+    },
     Error,
+}
+
+impl PatternKind {
+    /// Lossless signed value for `PatternKind::IntLit` (`-u64::MAX ..= u64::MAX`).
+    #[inline]
+    pub const fn int_value(value: u64, neg: bool) -> i128 {
+        if neg { -(value as i128) } else { value as i128 }
+    }
 }
 
 #[derive(Soars, Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +510,7 @@ pub struct PatternNode {
 #[soa_derive(Debug, PartialEq, Eq)]
 pub struct MatchArmNode {
     pub pattern: PatternId,
+    pub guard: Option<ExprId>,
     pub body: StmtId,
     pub span: Span,
     pub context: SyntaxContext,
@@ -428,6 +559,10 @@ pub enum TypeKind {
         args: IdxRange<TypeId>,
     },
     Slice(TypeId),
+    Array {
+        len: ExprId,
+        elem: TypeId,
+    },
     Map {
         key: TypeId,
         val: TypeId,
@@ -437,6 +572,7 @@ pub enum TypeKind {
     Func {
         params: IdxRange<TypeId>,
         return_type: Option<TypeId>,
+        is_variadic: bool,
     },
     Tuple(IdxRange<TypeId>),
     Error,
@@ -457,6 +593,10 @@ pub enum StmtKind {
         name_span: Span,
         init: ExprId,
     },
+    MultiShortVarDecl {
+        names: IdxRange<BindingId>,
+        values: IdxRange<ExprId>,
+    },
     VarDecl {
         name: Symbol,
         name_span: Span,
@@ -472,6 +612,10 @@ pub enum StmtKind {
     Assign {
         target: ExprId,
         value: ExprId,
+    },
+    MultiAssign {
+        targets: IdxRange<ExprId>,
+        values: IdxRange<ExprId>,
     },
     CompoundAssign {
         op: BinaryOp,
@@ -499,8 +643,8 @@ pub enum StmtKind {
         body: StmtId,
     },
     ForRange {
-        index_name: Option<(Symbol, Span)>,
-        value_name: Option<(Symbol, Span)>,
+        index_binding: Option<BindingId>,
+        value_binding: Option<BindingId>,
         iter: ExprId,
         body: StmtId,
     },
@@ -520,9 +664,14 @@ pub enum StmtKind {
         name_span: Span,
         args: IdxRange<ExprId>,
     },
+    Labeled {
+        label: Symbol,
+        label_span: Span,
+        body: StmtId,
+    },
     Return(Option<ExprId>),
-    Break,
-    Continue,
+    Break(Option<(Symbol, Span)>),
+    Continue(Option<(Symbol, Span)>),
     Error,
 }
 
@@ -539,9 +688,12 @@ pub enum ExprKind {
     IntLit(u64),
     FloatLit(u64),
     BoolLit(bool),
+    RuneLit(u32),
     StrLit(Symbol),
     Ident(Symbol),
     SelfValue,
+    /// Uppercase `Self` in type-receiver expression position (e.g. `Self.Default()`, `Self.From[int](s)`).
+    SelfType,
     /// Explicit generic instantiation on an expression: `Id[int]` or `Either[int, bool]`.
     GenericInst {
         base: ExprId,
@@ -558,6 +710,17 @@ pub enum ExprKind {
     SliceLit {
         elem_ty: TypeId,
         elems: IdxRange<ExprId>,
+    },
+    /// Fixed-size array literal: `[N]T{e1, ...}` (`len: Some(N)`) or `[...]T{e1, ...}` (`len: None`).
+    ArrayLit {
+        len: Option<ExprId>,
+        elem_ty: TypeId,
+        elems: IdxRange<ExprId>,
+    },
+    /// Repeat fixed-size array literal: `[val; N]`.
+    ArrayRepeat {
+        value: ExprId,
+        len: ExprId,
     },
     MapLit {
         key_ty: TypeId,
@@ -591,6 +754,7 @@ pub enum ExprKind {
         receiver: ExprId,
         method: Symbol,
         method_span: Span,
+        type_args: IdxRange<TypeId>,
         args: IdxRange<ExprId>,
     },
     Unary {
@@ -606,6 +770,11 @@ pub enum ExprKind {
         callee: ExprId,
         args: IdxRange<ExprId>,
     },
+    /// Explicit type-syntax conversion, e.g. `[]byte(s)`, `[]rune(s)`, `[]T(xs)`.
+    TypeConv {
+        ty: TypeId,
+        args: IdxRange<ExprId>,
+    },
     Closure {
         params: IdxRange<ParamId>,
         return_type: Option<TypeId>,
@@ -619,6 +788,7 @@ pub enum ExprKind {
     },
     Recv(ExprId),
     Try(ExprId),
+    Spread(ExprId),
     Error,
 }
 
@@ -638,11 +808,15 @@ pub struct Ast {
     pub package_span: Span,
     pub imports: Soa<ImportNode>,
     pub packages: Vec<PackageUnit>,
+    /// Maps synthetic `FileId`s allocated by macro / derive expansion back to
+    /// the call-site `FileId` whose per-file import scope they inherit.
+    pub expansion_file_origins: HashMap<FileId, FileId>,
 
     pub attrs: Soa<AttrNode>,
     pub attr_args: Soa<AttrArgNode>,
     pub decls: Soa<DeclNode>,
     pub params: Soa<ParamNode>,
+    pub bindings: Soa<BindingNode>,
     pub type_params: Soa<TypeParamNode>,
     pub assoc_type_decls: Soa<AssocTypeDeclNode>,
     pub assoc_type_binds: Soa<AssocTypeBindNode>,
@@ -650,6 +824,7 @@ pub struct Ast {
     pub field_inits: Soa<FieldInitNode>,
     pub map_entries: Soa<MapEntryNode>,
     pub variants: Soa<VariantNode>,
+    pub field_pats: Soa<FieldPatNode>,
     pub patterns: Soa<PatternNode>,
     pub match_arms: Soa<MatchArmNode>,
     pub select_arms: Soa<SelectArmNode>,
@@ -662,6 +837,7 @@ pub struct Ast {
     pub attr_arg_lists: Vec<AttrArgId>,
     pub decl_lists: Vec<DeclId>,
     pub param_lists: Vec<ParamId>,
+    pub binding_lists: Vec<BindingId>,
     pub type_param_lists: Vec<TypeParamId>,
     pub assoc_type_decl_lists: Vec<AssocTypeDeclId>,
     pub assoc_type_bind_lists: Vec<AssocTypeBindId>,
@@ -669,6 +845,7 @@ pub struct Ast {
     pub field_init_lists: Vec<FieldInitId>,
     pub map_entry_lists: Vec<MapEntryId>,
     pub variant_lists: Vec<VariantId>,
+    pub field_pat_lists: Vec<FieldPatId>,
     pub pattern_lists: Vec<PatternId>,
     pub match_arm_lists: Vec<MatchArmId>,
     pub select_arm_lists: Vec<SelectArmId>,
@@ -693,9 +870,10 @@ impl Clone for Ast {
         let mut attrs = Soa::<AttrNode>::with_capacity(self.attrs.len());
         for i in 0..self.attrs.len() {
             attrs.push(AttrNode {
+                pkg: self.attrs.pkg()[i],
                 name: self.attrs.name()[i],
                 name_span: self.attrs.name_span()[i],
-                args: self.attrs.args()[i],
+                kind: self.attrs.kind()[i],
                 span: self.attrs.span()[i],
                 context: self.attrs.context()[i],
             });
@@ -703,9 +881,8 @@ impl Clone for Ast {
         let mut attr_args = Soa::<AttrArgNode>::with_capacity(self.attr_args.len());
         for i in 0..self.attr_args.len() {
             attr_args.push(AttrArgNode {
-                pkg: self.attr_args.pkg()[i],
-                name: self.attr_args.name()[i],
-                name_span: self.attr_args.name_span()[i],
+                key: self.attr_args.key()[i],
+                value: self.attr_args.value()[i],
                 span: self.attr_args.span()[i],
                 context: self.attr_args.context()[i],
             });
@@ -725,8 +902,17 @@ impl Clone for Ast {
                 name: self.params.name()[i],
                 name_span: self.params.name_span()[i],
                 ty: self.params.ty()[i],
+                is_variadic: self.params.is_variadic()[i],
                 span: self.params.span()[i],
                 context: self.params.context()[i],
+            });
+        }
+        let mut bindings = Soa::<BindingNode>::with_capacity(self.bindings.len());
+        for i in 0..self.bindings.len() {
+            bindings.push(BindingNode {
+                name: self.bindings.name()[i],
+                span: self.bindings.span()[i],
+                context: self.bindings.context()[i],
             });
         }
         let mut type_params = Soa::<TypeParamNode>::with_capacity(self.type_params.len());
@@ -766,6 +952,7 @@ impl Clone for Ast {
                 name: self.fields.name()[i],
                 name_span: self.fields.name_span()[i],
                 ty: self.fields.ty()[i],
+                attrs: self.fields.attrs()[i],
                 span: self.fields.span()[i],
                 context: self.fields.context()[i],
             });
@@ -799,6 +986,17 @@ impl Clone for Ast {
                 context: self.variants.context()[i],
             });
         }
+        let mut field_pats = Soa::<FieldPatNode>::with_capacity(self.field_pats.len());
+        for i in 0..self.field_pats.len() {
+            field_pats.push(FieldPatNode {
+                name: self.field_pats.name()[i],
+                name_span: self.field_pats.name_span()[i],
+                pat: self.field_pats.pat()[i],
+                shorthand: self.field_pats.shorthand()[i],
+                span: self.field_pats.span()[i],
+                context: self.field_pats.context()[i],
+            });
+        }
         let mut patterns = Soa::<PatternNode>::with_capacity(self.patterns.len());
         for i in 0..self.patterns.len() {
             patterns.push(PatternNode {
@@ -811,6 +1009,7 @@ impl Clone for Ast {
         for i in 0..self.match_arms.len() {
             match_arms.push(MatchArmNode {
                 pattern: self.match_arms.pattern()[i],
+                guard: self.match_arms.guard()[i],
                 body: self.match_arms.body()[i],
                 span: self.match_arms.span()[i],
                 context: self.match_arms.context()[i],
@@ -854,10 +1053,12 @@ impl Clone for Ast {
             package_span: self.package_span,
             imports,
             packages: self.packages.clone(),
+            expansion_file_origins: self.expansion_file_origins.clone(),
             attrs,
             attr_args,
             decls,
             params,
+            bindings,
             type_params,
             assoc_type_decls,
             assoc_type_binds,
@@ -865,6 +1066,7 @@ impl Clone for Ast {
             field_inits,
             map_entries,
             variants,
+            field_pats,
             patterns,
             match_arms,
             select_arms,
@@ -876,6 +1078,7 @@ impl Clone for Ast {
             attr_arg_lists: self.attr_arg_lists.clone(),
             decl_lists: self.decl_lists.clone(),
             param_lists: self.param_lists.clone(),
+            binding_lists: self.binding_lists.clone(),
             type_param_lists: self.type_param_lists.clone(),
             assoc_type_decl_lists: self.assoc_type_decl_lists.clone(),
             assoc_type_bind_lists: self.assoc_type_bind_lists.clone(),
@@ -883,6 +1086,7 @@ impl Clone for Ast {
             field_init_lists: self.field_init_lists.clone(),
             map_entry_lists: self.map_entry_lists.clone(),
             variant_lists: self.variant_lists.clone(),
+            field_pat_lists: self.field_pat_lists.clone(),
             pattern_lists: self.pattern_lists.clone(),
             match_arm_lists: self.match_arm_lists.clone(),
             select_arm_lists: self.select_arm_lists.clone(),
@@ -898,19 +1102,39 @@ impl Ast {
         Self::default()
     }
 
+    /// Records that a synthetic `FileId` created during macro or derive expansion
+    /// originated from `call_site`, so per-file import lookups resolve against the
+    /// originating source file's imports (including across nested expansions).
+    pub fn record_expansion_file(&mut self, synthetic: FileId, call_site: FileId) {
+        let root = self.resolve_origin_file(call_site);
+        if synthetic != root {
+            self.expansion_file_origins.insert(synthetic, root);
+        }
+    }
+
+    /// Walks [`Self::expansion_file_origins`] to find the original user source [`FileId`]
+    /// for `file` (returning `file` unchanged for non-synthetic files).
+    pub fn resolve_origin_file(&self, mut file: FileId) -> FileId {
+        for _ in 0..64 {
+            match self.expansion_file_origins.get(&file).copied() {
+                Some(parent) if parent != file => file = parent,
+                _ => break,
+            }
+        }
+        file
+    }
+
     pub fn push_attr_arg(
         &mut self,
-        pkg: Option<(Symbol, Span)>,
-        name: Symbol,
-        name_span: Span,
+        key: Option<(Symbol, Span)>,
+        value: ExprId,
         span: Span,
         context: SyntaxContext,
     ) -> AttrArgId {
         let id = AttrArgId(self.attr_args.len() as u32);
         self.attr_args.push(AttrArgNode {
-            pkg,
-            name,
-            name_span,
+            key,
+            value,
             span,
             context,
         });
@@ -919,17 +1143,19 @@ impl Ast {
 
     pub fn push_attr(
         &mut self,
+        pkg: Option<(Symbol, Span)>,
         name: Symbol,
         name_span: Span,
-        args: IdxRange<AttrArgId>,
+        kind: AttrKind,
         span: Span,
         context: SyntaxContext,
     ) -> AttrId {
         let id = AttrId(self.attrs.len() as u32);
         self.attrs.push(AttrNode {
+            pkg,
             name,
             name_span,
-            args,
+            kind,
             span,
             context,
         });
@@ -956,6 +1182,95 @@ impl Ast {
     #[inline]
     pub fn attr_arg_slice(&self, range: IdxRange<AttrArgId>) -> &[AttrArgId] {
         &self.attr_arg_lists[range.as_range()]
+    }
+
+    /// Returns the argument list range if `id` is [`AttrKind::List`], else [`IdxRange::EMPTY`].
+    #[inline]
+    pub fn attr_args_range(&self, id: AttrId) -> IdxRange<AttrArgId> {
+        match self.attrs.kind()[id.index()] {
+            AttrKind::List(r) => r,
+            AttrKind::Marker | AttrKind::NameValue(_) => IdxRange::EMPTY,
+        }
+    }
+
+    /// If `arg_id` is a positional simple identifier (`Name`) or single-level qualified path
+    /// (`pkg.Name`), returns `Some((pkg_opt, name, name_span))`.
+    pub fn attr_arg_as_path(&self, arg_id: AttrArgId) -> Option<AttrArgPath> {
+        if self.attr_args.key()[arg_id.index()].is_some() {
+            return None;
+        }
+        let expr_id = self.attr_args.value()[arg_id.index()];
+        match self.expr_kind(expr_id) {
+            ExprKind::Ident(name) => Some((None, name, self.expr_span(expr_id))),
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => match self.expr_kind(base) {
+                ExprKind::Ident(pkg) => {
+                    Some((Some((pkg, self.expr_span(base))), field, field_span))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Extracts all valid non-empty, NUL-free, whitespace-free, non-flag `#[link(name = "...")]`
+    /// library names attached to `id` in declaration order.
+    pub fn decl_link_libs(&self, id: DeclId, interner: &Interner) -> Vec<(Symbol, Span)> {
+        let mut libs = Vec::new();
+        for &aid in self.attr_slice(self.decl_attrs(id)) {
+            if self.attrs.pkg()[aid.index()].is_some()
+                || interner.resolve(self.attrs.name()[aid.index()]) != "link"
+            {
+                continue;
+            }
+            if let AttrKind::List(args) = self.attrs.kind()[aid.index()] {
+                for &arg_id in self.attr_arg_slice(args) {
+                    if let Some((key_sym, _)) = self.attr_args.key()[arg_id.index()]
+                        && interner.resolve(key_sym) == "name"
+                    {
+                        let val_expr = self.attr_args.value()[arg_id.index()];
+                        if let ExprKind::StrLit(val_sym) = self.expr_kind(val_expr) {
+                            let val_span = self.expr_span(val_expr);
+                            let s = interner.resolve(val_sym);
+                            if !s.is_empty()
+                                && !s.contains('\0')
+                                && !s.starts_with('-')
+                                && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                            {
+                                libs.push((val_sym, val_span));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        libs
+    }
+
+    /// Extracts the first valid non-empty, NUL-free, whitespace-free `#[link_name = "..."]`
+    /// C symbol override attached to `id`, if present.
+    pub fn decl_link_name(&self, id: DeclId, interner: &Interner) -> Option<(Symbol, Span)> {
+        for &aid in self.attr_slice(self.decl_attrs(id)) {
+            if self.attrs.pkg()[aid.index()].is_some()
+                || interner.resolve(self.attrs.name()[aid.index()]) != "link_name"
+            {
+                continue;
+            }
+            if let AttrKind::NameValue(expr_id) = self.attrs.kind()[aid.index()]
+                && let ExprKind::StrLit(value) = self.expr_kind(expr_id)
+            {
+                let value_span = self.expr_span(expr_id);
+                let s = interner.resolve(value);
+                if !s.is_empty() && !s.contains('\0') && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                {
+                    return Some((value, value_span));
+                }
+            }
+        }
+        None
     }
 
     pub fn push_import(
@@ -1033,6 +1348,7 @@ impl Ast {
         name: Symbol,
         name_span: Span,
         ty: TypeId,
+        is_variadic: bool,
         span: Span,
         context: SyntaxContext,
     ) -> ParamId {
@@ -1041,6 +1357,17 @@ impl Ast {
             name,
             name_span,
             ty,
+            is_variadic,
+            span,
+            context,
+        });
+        id
+    }
+
+    pub fn push_binding(&mut self, name: Symbol, span: Span, context: SyntaxContext) -> BindingId {
+        let id = BindingId(self.bindings.len() as u32);
+        self.bindings.push(BindingNode {
+            name,
             span,
             context,
         });
@@ -1110,11 +1437,24 @@ impl Ast {
         span: Span,
         context: SyntaxContext,
     ) -> FieldId {
+        self.push_field_with_attrs(name, name_span, ty, IdxRange::EMPTY, span, context)
+    }
+
+    pub fn push_field_with_attrs(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        ty: TypeId,
+        attrs: IdxRange<AttrId>,
+        span: Span,
+        context: SyntaxContext,
+    ) -> FieldId {
         let id = FieldId(self.fields.len() as u32);
         self.fields.push(FieldNode {
             name,
             name_span,
             ty,
+            attrs,
             span,
             context,
         });
@@ -1159,6 +1499,27 @@ impl Ast {
         id
     }
 
+    pub fn push_field_pat(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        pat: PatternId,
+        shorthand: bool,
+        span: Span,
+        context: SyntaxContext,
+    ) -> FieldPatId {
+        let id = FieldPatId(self.field_pats.len() as u32);
+        self.field_pats.push(FieldPatNode {
+            name,
+            name_span,
+            pat,
+            shorthand,
+            span,
+            context,
+        });
+        id
+    }
+
     pub fn push_pattern(
         &mut self,
         kind: PatternKind,
@@ -1177,6 +1538,7 @@ impl Ast {
     pub fn push_match_arm(
         &mut self,
         pattern: PatternId,
+        guard: Option<ExprId>,
         body: StmtId,
         span: Span,
         context: SyntaxContext,
@@ -1184,6 +1546,7 @@ impl Ast {
         let id = MatchArmId(self.match_arms.len() as u32);
         self.match_arms.push(MatchArmNode {
             pattern,
+            guard,
             body,
             span,
             context,
@@ -1261,6 +1624,12 @@ impl Ast {
         IdxRange::new(start, items.len() as u32)
     }
 
+    pub fn push_binding_list(&mut self, items: &[BindingId]) -> IdxRange<BindingId> {
+        let start = self.binding_lists.len() as u32;
+        self.binding_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
     pub fn push_type_param_list(&mut self, items: &[TypeParamId]) -> IdxRange<TypeParamId> {
         let start = self.type_param_lists.len() as u32;
         self.type_param_lists.extend_from_slice(items);
@@ -1300,6 +1669,12 @@ impl Ast {
     pub fn push_variant_list(&mut self, items: &[VariantId]) -> IdxRange<VariantId> {
         let start = self.variant_lists.len() as u32;
         self.variant_lists.extend_from_slice(items);
+        IdxRange::new(start, items.len() as u32)
+    }
+
+    pub fn push_field_pat_list(&mut self, items: &[FieldPatId]) -> IdxRange<FieldPatId> {
+        let start = self.field_pat_lists.len() as u32;
+        self.field_pat_lists.extend_from_slice(items);
         IdxRange::new(start, items.len() as u32)
     }
 
@@ -1344,6 +1719,11 @@ impl Ast {
     }
 
     #[inline]
+    pub fn field_attrs(&self, id: FieldId) -> IdxRange<AttrId> {
+        self.fields.attrs()[id.index()]
+    }
+
+    #[inline]
     pub fn decl_span(&self, id: DeclId) -> Span {
         self.decls.span()[id.index()]
     }
@@ -1376,6 +1756,11 @@ impl Ast {
     #[inline]
     pub fn type_span(&self, id: TypeId) -> Span {
         self.types.span()[id.index()]
+    }
+
+    #[inline]
+    pub fn type_context(&self, id: TypeId) -> SyntaxContext {
+        self.types.context()[id.index()]
     }
 
     #[inline]
@@ -1419,6 +1804,11 @@ impl Ast {
     }
 
     #[inline]
+    pub fn binding_slice(&self, range: IdxRange<BindingId>) -> &[BindingId] {
+        &self.binding_lists[range.as_range()]
+    }
+
+    #[inline]
     pub fn type_param_slice(&self, range: IdxRange<TypeParamId>) -> &[TypeParamId] {
         &self.type_param_lists[range.as_range()]
     }
@@ -1446,6 +1836,11 @@ impl Ast {
     #[inline]
     pub fn variant_slice(&self, range: IdxRange<VariantId>) -> &[VariantId] {
         &self.variant_lists[range.as_range()]
+    }
+
+    #[inline]
+    pub fn field_pat_slice(&self, range: IdxRange<FieldPatId>) -> &[FieldPatId] {
+        &self.field_pat_lists[range.as_range()]
     }
 
     #[inline]
@@ -1550,6 +1945,15 @@ impl Ast {
 
     /// Formats an expression node in Mink source syntax (used by `ast_text`).
     pub fn format_expr_source(&self, id: ExprId, interner: &Interner) -> String {
+        self.format_expr_source_inner(id, interner, false)
+    }
+
+    fn format_expr_source_inner(
+        &self,
+        id: ExprId,
+        interner: &Interner,
+        disallow_struct_lit: bool,
+    ) -> String {
         match self.expr_kind(id) {
             ExprKind::IntLit(v) => v.to_string(),
             ExprKind::FloatLit(bits) => {
@@ -1561,9 +1965,11 @@ impl Ast {
                 }
             }
             ExprKind::BoolLit(v) => v.to_string(),
+            ExprKind::RuneLit(cp) => format_rune_lit(cp),
             ExprKind::StrLit(sym) => format!("{:?}", interner.resolve(sym)),
             ExprKind::Ident(sym) => interner.resolve(sym).to_owned(),
             ExprKind::SelfValue => "self".to_owned(),
+            ExprKind::SelfType => "Self".to_owned(),
             ExprKind::GenericInst { base, args } => {
                 let parts: Vec<String> = self
                     .type_slice(args)
@@ -1572,17 +1978,26 @@ impl Ast {
                     .collect();
                 format!(
                     "{}[{}]",
-                    self.format_expr_source(base, interner),
+                    self.format_expr_source_inner(base, interner, disallow_struct_lit),
                     parts.join(", ")
                 )
             }
             ExprKind::Tuple(elems) => {
-                let parts: Vec<String> = self
-                    .expr_slice(elems)
-                    .iter()
-                    .map(|&e| self.format_expr_source(e, interner))
-                    .collect();
-                format!("({})", parts.join(", "))
+                let items = self.expr_slice(elems);
+                match items.len() {
+                    0 => "()".to_owned(),
+                    1 => format!(
+                        "({},)",
+                        self.format_expr_source_inner(items[0], interner, false)
+                    ),
+                    _ => {
+                        let parts: Vec<String> = items
+                            .iter()
+                            .map(|&e| self.format_expr_source_inner(e, interner, false))
+                            .collect();
+                        format!("({})", parts.join(", "))
+                    }
+                }
             }
             ExprKind::StructLit {
                 pkg,
@@ -1608,18 +2023,26 @@ impl Ast {
                     .iter()
                     .map(|&fid| {
                         let fnm = interner.resolve(self.field_inits.name()[fid.index()]);
-                        let fval = self
-                            .format_expr_source(self.field_inits.value()[fid.index()], interner);
+                        let fval = self.format_expr_source_inner(
+                            self.field_inits.value()[fid.index()],
+                            interner,
+                            false,
+                        );
                         format!("{fnm}: {fval}")
                     })
                     .collect();
-                format!("{head}{{{}}}", fparts.join(", "))
+                let lit = format!("{head}{{{}}}", fparts.join(", "));
+                if disallow_struct_lit {
+                    format!("({lit})")
+                } else {
+                    lit
+                }
             }
             ExprKind::SliceLit { elem_ty, elems } => {
                 let parts: Vec<String> = self
                     .expr_slice(elems)
                     .iter()
-                    .map(|&e| self.format_expr_source(e, interner))
+                    .map(|&e| self.format_expr_source_inner(e, interner, false))
                     .collect();
                 format!(
                     "[]{}{{{}}}",
@@ -1627,6 +2050,31 @@ impl Ast {
                     parts.join(", ")
                 )
             }
+            ExprKind::ArrayLit {
+                len,
+                elem_ty,
+                elems,
+            } => {
+                let len_s = match len {
+                    Some(n) => self.format_expr_source_inner(n, interner, false),
+                    None => "...".to_owned(),
+                };
+                let parts: Vec<String> = self
+                    .expr_slice(elems)
+                    .iter()
+                    .map(|&e| self.format_expr_source_inner(e, interner, false))
+                    .collect();
+                format!(
+                    "[{len_s}]{}{{{}}}",
+                    self.fmt_type_inline(elem_ty, interner),
+                    parts.join(", ")
+                )
+            }
+            ExprKind::ArrayRepeat { value, len } => format!(
+                "[{}; {}]",
+                self.format_expr_source_inner(value, interner, false),
+                self.format_expr_source_inner(len, interner, false)
+            ),
             ExprKind::MapLit {
                 key_ty,
                 val_ty,
@@ -1636,10 +2084,16 @@ impl Ast {
                     .map_entry_slice(entries)
                     .iter()
                     .map(|&eid| {
-                        let k =
-                            self.format_expr_source(self.map_entries.key()[eid.index()], interner);
-                        let v = self
-                            .format_expr_source(self.map_entries.value()[eid.index()], interner);
+                        let k = self.format_expr_source_inner(
+                            self.map_entries.key()[eid.index()],
+                            interner,
+                            false,
+                        );
+                        let v = self.format_expr_source_inner(
+                            self.map_entries.value()[eid.index()],
+                            interner,
+                            false,
+                        );
                         format!("{k}: {v}")
                     })
                     .collect();
@@ -1655,7 +2109,7 @@ impl Ast {
                     format!(
                         "make({}, {})",
                         self.fmt_type_inline(ty, interner),
-                        self.format_expr_source(c, interner)
+                        self.format_expr_source_inner(c, interner, false)
                     )
                 } else {
                     format!("make({})", self.fmt_type_inline(ty, interner))
@@ -1663,90 +2117,130 @@ impl Ast {
             }
             ExprKind::Index { base, index } => format!(
                 "{}[{}]",
-                self.format_expr_source(base, interner),
-                self.format_expr_source(index, interner)
+                self.format_expr_source_inner(base, interner, disallow_struct_lit),
+                self.format_expr_source_inner(index, interner, false)
             ),
             ExprKind::Slice { base, low, high } => {
                 let lo = low
-                    .map(|e| self.format_expr_source(e, interner))
+                    .map(|e| self.format_expr_source_inner(e, interner, false))
                     .unwrap_or_default();
                 let hi = high
-                    .map(|e| self.format_expr_source(e, interner))
+                    .map(|e| self.format_expr_source_inner(e, interner, false))
                     .unwrap_or_default();
-                format!("{}[{lo}:{hi}]", self.format_expr_source(base, interner))
+                format!(
+                    "{}[{lo}:{hi}]",
+                    self.format_expr_source_inner(base, interner, disallow_struct_lit)
+                )
             }
             ExprKind::Field { base, field, .. } => format!(
                 "{}.{}",
-                self.format_expr_source(base, interner),
+                self.format_expr_source_inner(base, interner, disallow_struct_lit),
                 interner.resolve(field)
             ),
             ExprKind::TupleIndex { base, index, .. } => {
-                format!("{}.{index}", self.format_expr_source(base, interner))
+                let base_s = self.format_expr_source_inner(base, interner, disallow_struct_lit);
+                if matches!(self.expr_kind(base), ExprKind::TupleIndex { .. }) {
+                    format!("({base_s}).{index}")
+                } else {
+                    format!("{base_s}.{index}")
+                }
             }
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
                 ..
             } => {
                 let parts: Vec<String> = self
                     .expr_slice(args)
                     .iter()
-                    .map(|&a| self.format_expr_source(a, interner))
+                    .map(|&a| self.format_expr_source_inner(a, interner, false))
                     .collect();
-                format!(
-                    "{}.{}({})",
-                    self.format_expr_source(receiver, interner),
-                    interner.resolve(method),
-                    parts.join(", ")
-                )
+                if type_args.is_empty() {
+                    format!(
+                        "{}.{}({})",
+                        self.format_expr_source_inner(receiver, interner, disallow_struct_lit),
+                        interner.resolve(method),
+                        parts.join(", ")
+                    )
+                } else {
+                    let tparts: Vec<String> = self
+                        .type_slice(type_args)
+                        .iter()
+                        .map(|&t| self.fmt_type_inline(t, interner))
+                        .collect();
+                    format!(
+                        "{}.{}[{}]({})",
+                        self.format_expr_source_inner(receiver, interner, disallow_struct_lit),
+                        interner.resolve(method),
+                        tparts.join(", "),
+                        parts.join(", ")
+                    )
+                }
             }
             ExprKind::Unary { op, operand } => format!(
                 "({}{})",
                 op.as_str(),
-                self.format_expr_source(operand, interner)
+                self.format_expr_source_inner(operand, interner, disallow_struct_lit)
             ),
             ExprKind::Binary { op, lhs, rhs } => format!(
                 "({} {} {})",
-                self.format_expr_source(lhs, interner),
+                self.format_expr_source_inner(lhs, interner, disallow_struct_lit),
                 op.as_str(),
-                self.format_expr_source(rhs, interner)
+                self.format_expr_source_inner(rhs, interner, disallow_struct_lit)
             ),
             ExprKind::Call { callee, args } => {
                 let parts: Vec<String> = self
                     .expr_slice(args)
                     .iter()
-                    .map(|&a| self.format_expr_source(a, interner))
+                    .map(|&a| self.format_expr_source_inner(a, interner, false))
                     .collect();
                 format!(
                     "{}({})",
-                    self.format_expr_source(callee, interner),
+                    self.format_expr_source_inner(callee, interner, disallow_struct_lit),
                     parts.join(", ")
                 )
+            }
+            ExprKind::TypeConv { ty, args } => {
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source_inner(a, interner, false))
+                    .collect();
+                let ty_s = self.fmt_type_inline(ty, interner);
+                if matches!(self.type_kind(ty), TypeKind::Ptr(_) | TypeKind::Func { .. }) {
+                    format!("({ty_s})({})", parts.join(", "))
+                } else {
+                    format!("{ty_s}({})", parts.join(", "))
+                }
             }
             ExprKind::Closure {
                 params,
                 return_type,
-                ..
+                body,
             } => {
                 let parts: Vec<String> = self
                     .param_slice(params)
                     .iter()
                     .map(|&pid| {
-                        format!(
-                            "{} {}",
-                            interner.resolve(self.params.name()[pid.index()]),
-                            self.fmt_type_inline(self.params.ty()[pid.index()], interner)
-                        )
+                        let pname = interner.resolve(self.params.name()[pid.index()]);
+                        let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                        if self.params.is_variadic()[pid.index()] {
+                            format!("{pname} ...{pty}")
+                        } else {
+                            format!("{pname} {pty}")
+                        }
                     })
                     .collect();
+                let body_src = self.format_stmt_source(body, interner);
                 match return_type {
                     Some(rt) => format!(
-                        "fn({}) {} {{ ... }}",
+                        "fn({}) {} {body_src}",
                         parts.join(", "),
                         self.fmt_type_inline(rt, interner)
                     ),
-                    None => format!("fn({}) {{ ... }}", parts.join(", ")),
+                    None => format!("fn({}) {body_src}", parts.join(", ")),
                 }
             }
             ExprKind::MacroCall {
@@ -1759,36 +2253,723 @@ impl Ast {
                 let parts: Vec<String> = self
                     .expr_slice(args)
                     .iter()
-                    .map(|&a| self.format_expr_source(a, interner))
+                    .map(|&a| self.format_expr_source_inner(a, interner, false))
                     .collect();
                 format!("{qname}!({})", parts.join(", "))
             }
-            ExprKind::Recv(inner) => format!("(<-{})", self.format_expr_source(inner, interner)),
-            ExprKind::Try(inner) => format!("{}?", self.format_expr_source(inner, interner)),
+            ExprKind::Recv(inner) => format!(
+                "(<-{})",
+                self.format_expr_source_inner(inner, interner, disallow_struct_lit)
+            ),
+            ExprKind::Try(inner) => format!(
+                "{}?",
+                self.format_expr_source_inner(inner, interner, disallow_struct_lit)
+            ),
+            ExprKind::Spread(inner) => format!(
+                "{}...",
+                self.format_expr_source_inner(inner, interner, disallow_struct_lit)
+            ),
             ExprKind::Error => "<error>".to_owned(),
+        }
+    }
+
+    /// Formats a single attribute argument node in Mink source syntax.
+    pub fn format_attr_arg_source(&self, id: AttrArgId, interner: &Interner) -> String {
+        let val = self.format_expr_source(self.attr_args.value()[id.index()], interner);
+        if let Some((key, _)) = self.attr_args.key()[id.index()] {
+            format!("{} = {val}", interner.resolve(key))
+        } else {
+            val
+        }
+    }
+
+    /// Formats an attribute node in Mink source syntax (e.g. `#[pkg.MyAttr(a, k = "v")]`).
+    pub fn format_attr_source(&self, id: AttrId, interner: &Interner) -> String {
+        let name = interner.resolve(self.attrs.name()[id.index()]);
+        let qname = match self.attrs.pkg()[id.index()] {
+            Some((ps, _)) => format!("{}.{name}", interner.resolve(ps)),
+            None => name.to_owned(),
+        };
+        match self.attrs.kind()[id.index()] {
+            AttrKind::Marker => format!("#[{qname}]"),
+            AttrKind::NameValue(expr_id) => {
+                format!(
+                    "#[{qname} = {}]",
+                    self.format_expr_source(expr_id, interner)
+                )
+            }
+            AttrKind::List(args) => {
+                let parts: Vec<String> = self
+                    .attr_arg_slice(args)
+                    .iter()
+                    .map(|&arg_id| self.format_attr_arg_source(arg_id, interner))
+                    .collect();
+                format!("#[{qname}({})]", parts.join(", "))
+            }
+        }
+    }
+
+    fn format_expr_no_struct_lit(&self, id: ExprId, interner: &Interner) -> String {
+        self.format_expr_source_inner(id, interner, true)
+    }
+
+    /// Formats a statement node in valid, re-parseable Mink source syntax (used by `ast_text`).
+    pub fn format_stmt_source(&self, id: StmtId, interner: &Interner) -> String {
+        let mut out = String::new();
+        self.fmt_stmt_source_indented(id, interner, 0, &mut out);
+        out
+    }
+
+    fn fmt_stmt_source_indented(
+        &self,
+        id: StmtId,
+        interner: &Interner,
+        indent: usize,
+        out: &mut String,
+    ) {
+        self.fmt_stmt_source_inner(id, interner, indent, false, out);
+    }
+
+    fn fmt_stmt_source_inner(
+        &self,
+        id: StmtId,
+        interner: &Interner,
+        indent: usize,
+        disallow_struct_lit: bool,
+        out: &mut String,
+    ) {
+        let pad = "    ".repeat(indent);
+        let inner_pad = "    ".repeat(indent + 1);
+        match self.stmt_kind(id) {
+            StmtKind::ShortVarDecl { name, init, .. } => {
+                let _ = write!(
+                    out,
+                    "{} := {}",
+                    interner.resolve(name),
+                    self.format_expr_source_inner(init, interner, disallow_struct_lit)
+                );
+            }
+            StmtKind::MultiShortVarDecl { names, values } => {
+                let lhs: Vec<&str> = self
+                    .binding_slice(names)
+                    .iter()
+                    .map(|&bid| interner.resolve(self.bindings.name()[bid.index()]))
+                    .collect();
+                let rhs: Vec<String> = self
+                    .expr_slice(values)
+                    .iter()
+                    .map(|&e| self.format_expr_source_inner(e, interner, disallow_struct_lit))
+                    .collect();
+                let _ = write!(out, "{} := {}", lhs.join(", "), rhs.join(", "));
+            }
+            StmtKind::VarDecl { name, ty, init, .. } => {
+                let _ = write!(
+                    out,
+                    "var {} {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(ty, interner)
+                );
+                if let Some(e) = init {
+                    let _ = write!(out, " = {}", self.format_expr_source(e, interner));
+                }
+            }
+            StmtKind::Const {
+                name, ty, value, ..
+            } => {
+                let _ = write!(out, "const {}", interner.resolve(name));
+                if let Some(t) = ty {
+                    let _ = write!(out, " {}", self.fmt_type_inline(t, interner));
+                }
+                let _ = write!(out, " = {}", self.format_expr_source(value, interner));
+            }
+            StmtKind::Assign { target, value } => {
+                let _ = write!(
+                    out,
+                    "{} = {}",
+                    self.format_expr_source_inner(target, interner, disallow_struct_lit),
+                    self.format_expr_source_inner(value, interner, disallow_struct_lit)
+                );
+            }
+            StmtKind::MultiAssign { targets, values } => {
+                let lhs: Vec<String> = self
+                    .expr_slice(targets)
+                    .iter()
+                    .map(|&e| self.format_expr_source_inner(e, interner, disallow_struct_lit))
+                    .collect();
+                let rhs: Vec<String> = self
+                    .expr_slice(values)
+                    .iter()
+                    .map(|&e| self.format_expr_source_inner(e, interner, disallow_struct_lit))
+                    .collect();
+                let _ = write!(out, "{} = {}", lhs.join(", "), rhs.join(", "));
+            }
+            StmtKind::CompoundAssign { op, target, value } => {
+                let _ = write!(
+                    out,
+                    "{} {}= {}",
+                    self.format_expr_source_inner(target, interner, disallow_struct_lit),
+                    op.as_str(),
+                    self.format_expr_source_inner(value, interner, disallow_struct_lit)
+                );
+            }
+            StmtKind::Expr(e) => {
+                out.push_str(&self.format_expr_source_inner(e, interner, disallow_struct_lit));
+            }
+            StmtKind::Block(stmts) => {
+                let slice = self.stmt_slice(stmts);
+                if slice.is_empty() {
+                    out.push_str("{}");
+                } else {
+                    out.push_str("{\n");
+                    for &sid in slice {
+                        out.push_str(&inner_pad);
+                        self.fmt_stmt_source_indented(sid, interner, indent + 1, out);
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let _ = write!(
+                    out,
+                    "if {} ",
+                    self.format_expr_no_struct_lit(cond, interner)
+                );
+                self.fmt_stmt_source_indented(then_block, interner, indent, out);
+                if let Some(eb) = else_branch {
+                    // Go ASI requires `else` on the same line immediately after `}`.
+                    out.push_str(" else ");
+                    self.fmt_stmt_source_indented(eb, interner, indent, out);
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let _ = write!(
+                    out,
+                    "match {} ",
+                    self.format_expr_no_struct_lit(scrutinee, interner)
+                );
+                let arm_slice = self.match_arm_slice(arms);
+                if arm_slice.is_empty() {
+                    out.push_str("{}");
+                } else {
+                    out.push_str("{\n");
+                    for &aid in arm_slice {
+                        let pat = self
+                            .fmt_pattern_inline(self.match_arms.pattern()[aid.index()], interner);
+                        out.push_str(&inner_pad);
+                        out.push_str(&pat);
+                        if let Some(g) = self.match_arms.guard()[aid.index()] {
+                            let _ = write!(out, " if {}", self.format_expr_source(g, interner));
+                        }
+                        out.push_str(" => ");
+                        self.fmt_stmt_source_indented(
+                            self.match_arms.body()[aid.index()],
+                            interner,
+                            indent + 1,
+                            out,
+                        );
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            StmtKind::Select { arms } => {
+                let arm_slice = self.select_arm_slice(arms);
+                if arm_slice.is_empty() {
+                    out.push_str("select {}");
+                } else {
+                    out.push_str("select {\n");
+                    for &aid in arm_slice {
+                        out.push_str(&inner_pad);
+                        match self.select_arms.kind()[aid.index()] {
+                            SelectArmKind::Recv { binding, chan } => {
+                                let ch = self.format_expr_no_struct_lit(chan, interner);
+                                if let Some((sym, _)) = binding {
+                                    let _ = write!(out, "{} := <-{ch} => ", interner.resolve(sym));
+                                } else {
+                                    let _ = write!(out, "<-{ch} => ");
+                                }
+                            }
+                            SelectArmKind::Send { chan, value } => {
+                                let ch = self.format_expr_no_struct_lit(chan, interner);
+                                let val = self.format_expr_no_struct_lit(value, interner);
+                                let _ = write!(out, "{ch} <- {val} => ");
+                            }
+                            SelectArmKind::Default => {
+                                out.push_str("default => ");
+                            }
+                        }
+                        self.fmt_stmt_source_indented(
+                            self.select_arms.body()[aid.index()],
+                            interner,
+                            indent + 1,
+                            out,
+                        );
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                out.push_str("for ");
+                if init.is_none() && post.is_none() {
+                    if let Some(c) = cond {
+                        out.push_str(&self.format_expr_no_struct_lit(c, interner));
+                        out.push(' ');
+                    }
+                } else {
+                    if let Some(i) = init {
+                        self.fmt_stmt_source_inner(i, interner, indent, true, out);
+                    }
+                    out.push_str("; ");
+                    if let Some(c) = cond {
+                        out.push_str(&self.format_expr_no_struct_lit(c, interner));
+                    }
+                    out.push_str("; ");
+                    if let Some(p) = post {
+                        self.fmt_stmt_source_inner(p, interner, indent, true, out);
+                    }
+                    out.push(' ');
+                }
+                self.fmt_stmt_source_indented(body, interner, indent, out);
+            }
+            StmtKind::ForRange {
+                index_binding,
+                value_binding,
+                iter,
+                body,
+            } => {
+                let iter_s = self.format_expr_no_struct_lit(iter, interner);
+                match (index_binding, value_binding) {
+                    (None, None) => {
+                        let _ = write!(out, "for range {iter_s} ");
+                    }
+                    (Some(i), None) => {
+                        let iname = self.bindings.name()[i.index()];
+                        let _ = write!(out, "for {} := range {iter_s} ", interner.resolve(iname));
+                    }
+                    (None, Some(v)) => {
+                        let vname = self.bindings.name()[v.index()];
+                        let _ =
+                            write!(out, "for _, {} := range {iter_s} ", interner.resolve(vname));
+                    }
+                    (Some(i), Some(v)) => {
+                        let iname = self.bindings.name()[i.index()];
+                        let vname = self.bindings.name()[v.index()];
+                        let _ = write!(
+                            out,
+                            "for {}, {} := range {iter_s} ",
+                            interner.resolve(iname),
+                            interner.resolve(vname)
+                        );
+                    }
+                }
+                self.fmt_stmt_source_indented(body, interner, indent, out);
+            }
+            StmtKind::Go { expr } => {
+                let _ = write!(out, "go {}", self.format_expr_source(expr, interner));
+            }
+            StmtKind::Send { chan, value } => {
+                let _ = write!(
+                    out,
+                    "{} <- {}",
+                    self.format_expr_source_inner(chan, interner, disallow_struct_lit),
+                    self.format_expr_source_inner(value, interner, disallow_struct_lit)
+                );
+            }
+            StmtKind::Defer { expr } => {
+                let _ = write!(out, "defer {}", self.format_expr_source(expr, interner));
+            }
+            StmtKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source(a, interner))
+                    .collect();
+                let _ = write!(out, "{qname}!({})", parts.join(", "));
+            }
+            StmtKind::Labeled { label, body, .. } => {
+                let _ = write!(out, "{}: ", interner.resolve(label));
+                self.fmt_stmt_source_indented(body, interner, indent, out);
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    let _ = write!(out, "return {}", self.format_expr_source(e, interner));
+                } else {
+                    out.push_str("return");
+                }
+            }
+            StmtKind::Break(opt) => {
+                if let Some((lbl, _)) = opt {
+                    let _ = write!(out, "break {}", interner.resolve(lbl));
+                } else {
+                    out.push_str("break");
+                }
+            }
+            StmtKind::Continue(opt) => {
+                if let Some((lbl, _)) = opt {
+                    let _ = write!(out, "continue {}", interner.resolve(lbl));
+                } else {
+                    out.push_str("continue");
+                }
+            }
+            StmtKind::Error => {
+                out.push_str("<error>");
+            }
+        }
+    }
+
+    /// Formats a declaration node (including its leading attributes and field attributes)
+    /// in valid, re-parseable Mink source syntax (used by `ast_text`).
+    pub fn format_decl_source(&self, id: DeclId, interner: &Interner) -> String {
+        let mut out = String::new();
+        self.fmt_decl_source_indented(id, interner, 0, false, &mut out);
+        out
+    }
+
+    fn fmt_decl_source_indented(
+        &self,
+        id: DeclId,
+        interner: &Interner,
+        indent: usize,
+        in_extern_block: bool,
+        out: &mut String,
+    ) {
+        let pad = "    ".repeat(indent);
+        let inner_pad = "    ".repeat(indent + 1);
+        for &aid in self.attr_slice(self.decl_attrs(id)) {
+            let _ = writeln!(out, "{pad}{}", self.format_attr_source(aid, interner));
+        }
+        out.push_str(&pad);
+        match self.decl_kind(id) {
+            DeclKind::Func {
+                name,
+                type_params,
+                receiver,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = write!(out, "fn {}{tps}(", interner.resolve(name));
+                let mut wrote_any = false;
+                match receiver {
+                    ReceiverKind::None => {}
+                    ReceiverKind::Value(_) => {
+                        out.push_str("self");
+                        wrote_any = true;
+                    }
+                    ReceiverKind::Ptr(_) => {
+                        out.push_str("*self");
+                        wrote_any = true;
+                    }
+                }
+                for &pid in self.param_slice(params) {
+                    if wrote_any {
+                        out.push_str(", ");
+                    }
+                    wrote_any = true;
+                    let pname = interner.resolve(self.params.name()[pid.index()]);
+                    let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                    if self.params.is_variadic()[pid.index()] {
+                        let _ = write!(out, "{pname} ...{pty}");
+                    } else {
+                        let _ = write!(out, "{pname} {pty}");
+                    }
+                }
+                out.push(')');
+                if let Some(rt) = return_type {
+                    let _ = write!(out, " {}", self.fmt_type_inline(rt, interner));
+                }
+                if let Some(b) = body {
+                    out.push(' ');
+                    self.fmt_stmt_source_indented(b, interner, indent, out);
+                }
+            }
+            DeclKind::ExternFunc {
+                abi,
+                name,
+                params,
+                return_type,
+                ..
+            } => {
+                if in_extern_block {
+                    let _ = write!(out, "fn {}(", interner.resolve(name));
+                } else {
+                    let _ = write!(
+                        out,
+                        "extern {:?} fn {}(",
+                        interner.resolve(abi),
+                        interner.resolve(name)
+                    );
+                }
+                for (i, &pid) in self.param_slice(params).iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let pname = interner.resolve(self.params.name()[pid.index()]);
+                    let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                    let _ = write!(out, "{pname} {pty}");
+                }
+                out.push(')');
+                if let Some(rt) = return_type {
+                    let _ = write!(out, " {}", self.fmt_type_inline(rt, interner));
+                }
+            }
+            DeclKind::ExternBlock { abi, items, .. } => {
+                let slice = self.decl_slice(items);
+                if slice.is_empty() {
+                    let _ = write!(out, "extern {:?} {{}}", interner.resolve(abi));
+                } else {
+                    let _ = writeln!(out, "extern {:?} {{", interner.resolve(abi));
+                    for &item_id in slice {
+                        self.fmt_decl_source_indented(item_id, interner, indent + 1, true, out);
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            DeclKind::Macro {
+                name,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let _ = write!(out, "macro {}(", interner.resolve(name));
+                for (i, &pid) in self.param_slice(params).iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let pname = interner.resolve(self.params.name()[pid.index()]);
+                    let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                    if self.params.is_variadic()[pid.index()] {
+                        let _ = write!(out, "{pname} ...{pty}");
+                    } else {
+                        let _ = write!(out, "{pname} {pty}");
+                    }
+                }
+                out.push(')');
+                if let Some(rt) = return_type {
+                    let _ = write!(out, " {}", self.fmt_type_inline(rt, interner));
+                }
+                out.push(' ');
+                self.fmt_stmt_source_indented(body, interner, indent, out);
+            }
+            DeclKind::MacroCall {
+                pkg, name, args, ..
+            } => {
+                let qname = match pkg {
+                    Some((ps, _)) => format!("{}.{}", interner.resolve(ps), interner.resolve(name)),
+                    None => interner.resolve(name).to_owned(),
+                };
+                let parts: Vec<String> = self
+                    .expr_slice(args)
+                    .iter()
+                    .map(|&a| self.format_expr_source(a, interner))
+                    .collect();
+                let _ = write!(out, "{qname}!({})", parts.join(", "));
+            }
+            DeclKind::Struct {
+                name,
+                type_params,
+                fields,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let fslice = self.field_slice(fields);
+                if fslice.is_empty() {
+                    let _ = write!(out, "type {}{tps} struct {{}}", interner.resolve(name));
+                } else {
+                    let _ = writeln!(out, "type {}{tps} struct {{", interner.resolve(name));
+                    for &fid in fslice {
+                        for &aid in self.attr_slice(self.field_attrs(fid)) {
+                            let _ = writeln!(
+                                out,
+                                "{inner_pad}{}",
+                                self.format_attr_source(aid, interner)
+                            );
+                        }
+                        let fname = interner.resolve(self.fields.name()[fid.index()]);
+                        let fty = self.fmt_type_inline(self.fields.ty()[fid.index()], interner);
+                        let _ = writeln!(out, "{inner_pad}{fname} {fty}");
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            DeclKind::Enum {
+                name,
+                type_params,
+                variants,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let vslice = self.variant_slice(variants);
+                if vslice.is_empty() {
+                    let _ = write!(out, "type {}{tps} enum {{}}", interner.resolve(name));
+                } else {
+                    let _ = writeln!(out, "type {}{tps} enum {{", interner.resolve(name));
+                    for &vid in vslice {
+                        let vname = interner.resolve(self.variants.name()[vid.index()]);
+                        let vfields = self.variants.fields()[vid.index()];
+                        if vfields.is_empty() {
+                            let _ = writeln!(out, "{inner_pad}{vname}");
+                        } else {
+                            let tys: Vec<String> = self
+                                .type_slice(vfields)
+                                .iter()
+                                .map(|&t| self.fmt_type_inline(t, interner))
+                                .collect();
+                            let _ = writeln!(out, "{inner_pad}{vname}({})", tys.join(", "));
+                        }
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            DeclKind::TypeAlias {
+                name,
+                type_params,
+                target,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = write!(
+                    out,
+                    "type {}{tps} = {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(target, interner)
+                );
+            }
+            DeclKind::Newtype {
+                name,
+                type_params,
+                underlying,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = write!(
+                    out,
+                    "type {}{tps} {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(underlying, interner)
+                );
+            }
+            DeclKind::Interface {
+                name,
+                embedded,
+                assoc_types,
+                methods,
+                ..
+            } => {
+                let eslice = self.type_slice(embedded);
+                let aslice = self.assoc_type_decl_slice(assoc_types);
+                let mslice = self.decl_slice(methods);
+                if eslice.is_empty() && aslice.is_empty() && mslice.is_empty() {
+                    let _ = write!(out, "type {} interface {{}}", interner.resolve(name));
+                } else {
+                    let _ = writeln!(out, "type {} interface {{", interner.resolve(name));
+                    for &eid in eslice {
+                        let _ = writeln!(out, "{inner_pad}{}", self.fmt_type_inline(eid, interner));
+                    }
+                    for &aid in aslice {
+                        let aname = interner.resolve(self.assoc_type_decls.name()[aid.index()]);
+                        let _ = writeln!(out, "{inner_pad}type {aname}");
+                    }
+                    for &mid in mslice {
+                        self.fmt_decl_source_indented(mid, interner, indent + 1, false, out);
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            DeclKind::Impl {
+                type_params,
+                interface,
+                target_type,
+                assoc_bindings,
+                methods,
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let target = self.fmt_type_inline(target_type, interner);
+                if let Some(iface) = interface {
+                    let _ = write!(
+                        out,
+                        "impl{tps} {} for {target}",
+                        self.fmt_type_inline(iface, interner)
+                    );
+                } else {
+                    let _ = write!(out, "impl{tps} {target}");
+                }
+                let bslice = self.assoc_type_bind_slice(assoc_bindings);
+                let mslice = self.decl_slice(methods);
+                if bslice.is_empty() && mslice.is_empty() {
+                    out.push_str(" {}");
+                } else {
+                    out.push_str(" {\n");
+                    for &bid in bslice {
+                        let bname = interner.resolve(self.assoc_type_binds.name()[bid.index()]);
+                        let bty =
+                            self.fmt_type_inline(self.assoc_type_binds.ty()[bid.index()], interner);
+                        let _ = writeln!(out, "{inner_pad}type {bname} = {bty}");
+                    }
+                    for &mid in mslice {
+                        self.fmt_decl_source_indented(mid, interner, indent + 1, false, out);
+                        out.push('\n');
+                    }
+                    out.push_str(&pad);
+                    out.push('}');
+                }
+            }
+            DeclKind::Const {
+                name, ty, value, ..
+            } => {
+                let _ = write!(out, "const {}", interner.resolve(name));
+                if let Some(t) = ty {
+                    let _ = write!(out, " {}", self.fmt_type_inline(t, interner));
+                }
+                let _ = write!(out, " = {}", self.format_expr_source(value, interner));
+            }
+            DeclKind::Var { name, ty, init, .. } => {
+                let _ = write!(out, "var {}", interner.resolve(name));
+                if let Some(t) = ty {
+                    let _ = write!(out, " {}", self.fmt_type_inline(t, interner));
+                }
+                if let Some(e) = init {
+                    let _ = write!(out, " = {}", self.format_expr_source(e, interner));
+                }
+            }
+            DeclKind::Error => {
+                out.push_str("<error>");
+            }
         }
     }
 
     fn fmt_attrs(&self, range: IdxRange<AttrId>, interner: &Interner, pad: &str, out: &mut String) {
         for &aid in self.attr_slice(range) {
-            let name = interner.resolve(self.attrs.name()[aid.index()]);
-            let args = self.attrs.args()[aid.index()];
-            if args.is_empty() {
-                let _ = writeln!(out, "{pad}#[{name}]");
-            } else {
-                let parts: Vec<String> = self
-                    .attr_arg_slice(args)
-                    .iter()
-                    .map(|&arg_id| {
-                        let an = interner.resolve(self.attr_args.name()[arg_id.index()]);
-                        match self.attr_args.pkg()[arg_id.index()] {
-                            Some((ps, _)) => format!("{}.{an}", interner.resolve(ps)),
-                            None => an.to_owned(),
-                        }
-                    })
-                    .collect();
-                let _ = writeln!(out, "{pad}#[{name}({})]", parts.join(", "));
-            }
+            let _ = writeln!(out, "{pad}{}", self.format_attr_source(aid, interner));
         }
     }
 
@@ -1829,7 +3010,11 @@ impl Ast {
                     wrote_any = true;
                     let pname = interner.resolve(self.params.name()[pid.index()]);
                     let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
-                    let _ = write!(out, "{pname} {pty}");
+                    if self.params.is_variadic()[pid.index()] {
+                        let _ = write!(out, "{pname} ...{pty}");
+                    } else {
+                        let _ = write!(out, "{pname} {pty}");
+                    }
                 }
                 let _ = write!(out, ")");
                 if let Some(ret) = return_type {
@@ -1838,6 +3023,39 @@ impl Ast {
                 let _ = writeln!(out);
                 if let Some(body_stmt) = body {
                     self.fmt_stmt(body_stmt, interner, indent + 1, out);
+                }
+            }
+            DeclKind::ExternFunc {
+                abi,
+                name,
+                params,
+                return_type,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}ExternFunc {:?} {}(",
+                    interner.resolve(abi),
+                    interner.resolve(name)
+                );
+                for (i, &pid) in self.param_slice(params).iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(out, ", ");
+                    }
+                    let pname = interner.resolve(self.params.name()[pid.index()]);
+                    let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                    let _ = write!(out, "{pname} {pty}");
+                }
+                let _ = write!(out, ")");
+                if let Some(ret) = return_type {
+                    let _ = write!(out, " -> {}", self.fmt_type_inline(ret, interner));
+                }
+                let _ = writeln!(out);
+            }
+            DeclKind::ExternBlock { abi, items, .. } => {
+                let _ = writeln!(out, "{pad}ExternBlock {:?}", interner.resolve(abi));
+                for &item_id in self.decl_slice(items) {
+                    self.fmt_decl(item_id, interner, indent + 1, out);
                 }
             }
             DeclKind::Macro {
@@ -1854,7 +3072,11 @@ impl Ast {
                     }
                     let pname = interner.resolve(self.params.name()[pid.index()]);
                     let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
-                    let _ = write!(out, "{pname} {pty}");
+                    if self.params.is_variadic()[pid.index()] {
+                        let _ = write!(out, "{pname} ...{pty}");
+                    } else {
+                        let _ = write!(out, "{pname} {pty}");
+                    }
                 }
                 let _ = write!(out, ")");
                 if let Some(ret) = return_type {
@@ -1885,6 +3107,10 @@ impl Ast {
                 let _ = writeln!(out, "{pad}Struct {}{tps}", interner.resolve(name));
                 let field_pad = "  ".repeat(indent + 1);
                 for &fid in self.field_slice(fields) {
+                    let fattrs = self.field_attrs(fid);
+                    if !fattrs.is_empty() {
+                        self.fmt_attrs(fattrs, interner, &field_pad, out);
+                    }
                     let fname = interner.resolve(self.fields.name()[fid.index()]);
                     let fty = self.fmt_type_inline(self.fields.ty()[fid.index()], interner);
                     let _ = writeln!(out, "{field_pad}{fname} {fty}");
@@ -1914,14 +3140,50 @@ impl Ast {
                     }
                 }
             }
+            DeclKind::TypeAlias {
+                name,
+                type_params,
+                target,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = writeln!(
+                    out,
+                    "{pad}TypeAlias {}{tps} = {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(target, interner)
+                );
+            }
+            DeclKind::Newtype {
+                name,
+                type_params,
+                underlying,
+                ..
+            } => {
+                let tps = self.fmt_type_params_inline(type_params, interner);
+                let _ = writeln!(
+                    out,
+                    "{pad}Newtype {}{tps} {}",
+                    interner.resolve(name),
+                    self.fmt_type_inline(underlying, interner)
+                );
+            }
             DeclKind::Interface {
                 name,
+                embedded,
                 assoc_types,
                 methods,
                 ..
             } => {
                 let _ = writeln!(out, "{pad}Interface {}", interner.resolve(name));
                 let member_pad = "  ".repeat(indent + 1);
+                for &eid in self.type_slice(embedded) {
+                    let _ = writeln!(
+                        out,
+                        "{member_pad}Embed {}",
+                        self.fmt_type_inline(eid, interner)
+                    );
+                }
                 for &aid in self.assoc_type_decl_slice(assoc_types) {
                     let aname = interner.resolve(self.assoc_type_decls.name()[aid.index()]);
                     let _ = writeln!(out, "{member_pad}AssocType {aname}");
@@ -1971,6 +3233,21 @@ impl Ast {
                 }
                 self.fmt_expr(value, interner, indent + 1, out);
             }
+            DeclKind::Var { name, ty, init, .. } => {
+                if let Some(t) = ty {
+                    let _ = writeln!(
+                        out,
+                        "{pad}Var {} {}",
+                        interner.resolve(name),
+                        self.fmt_type_inline(t, interner)
+                    );
+                } else {
+                    let _ = writeln!(out, "{pad}Var {}", interner.resolve(name));
+                }
+                if let Some(init_expr) = init {
+                    self.fmt_expr(init_expr, interner, indent + 1, out);
+                }
+            }
             DeclKind::Error => {
                 let _ = writeln!(out, "{pad}DeclError");
             }
@@ -2012,6 +3289,11 @@ impl Ast {
                 format!("{}[{}]", interner.resolve(name), parts.join(", "))
             }
             TypeKind::Slice(elem) => format!("[]{}", self.fmt_type_inline(elem, interner)),
+            TypeKind::Array { len, elem } => format!(
+                "[{}]{}",
+                self.format_expr_source(len, interner),
+                self.fmt_type_inline(elem, interner)
+            ),
             TypeKind::Map { key, val } => format!(
                 "map[{}]{}",
                 self.fmt_type_inline(key, interner),
@@ -2022,11 +3304,20 @@ impl Ast {
             TypeKind::Func {
                 params,
                 return_type,
+                is_variadic,
             } => {
-                let parts: Vec<String> = self
-                    .type_slice(params)
+                let param_ids = self.type_slice(params);
+                let parts: Vec<String> = param_ids
                     .iter()
-                    .map(|&t| self.fmt_type_inline(t, interner))
+                    .enumerate()
+                    .map(|(i, &t)| {
+                        let s = self.fmt_type_inline(t, interner);
+                        if is_variadic && i + 1 == param_ids.len() {
+                            format!("...{s}")
+                        } else {
+                            s
+                        }
+                    })
                     .collect();
                 match return_type {
                     Some(rt) => format!(
@@ -2052,9 +3343,73 @@ impl Ast {
     fn fmt_pattern_inline(&self, id: PatternId, interner: &Interner) -> String {
         match self.pattern_kind(id) {
             PatternKind::Wildcard => "_".to_owned(),
-            PatternKind::IntLit(v) => v.to_string(),
+            PatternKind::IntLit { value, neg } => {
+                if neg && value != 0 {
+                    format!("-{value}")
+                } else {
+                    value.to_string()
+                }
+            }
+            PatternKind::RuneLit(cp) => format_rune_lit(cp),
             PatternKind::BoolLit(v) => v.to_string(),
+            PatternKind::StrLit(sym) => format!("{:?}", interner.resolve(sym)),
             PatternKind::Ident(sym) => interner.resolve(sym).to_owned(),
+            PatternKind::Tuple(elems) => {
+                let items = self.pattern_slice(elems);
+                match items.len() {
+                    0 => "()".to_owned(),
+                    1 => format!("({},)", self.fmt_pattern_inline(items[0], interner)),
+                    _ => {
+                        let parts: Vec<String> = items
+                            .iter()
+                            .map(|&p| self.fmt_pattern_inline(p, interner))
+                            .collect();
+                        format!("({})", parts.join(", "))
+                    }
+                }
+            }
+            PatternKind::Struct {
+                pkg,
+                name,
+                type_args,
+                fields,
+                has_rest,
+                ..
+            } => {
+                let mut head = match pkg {
+                    Some((pk, _)) => {
+                        format!("{}.{}", interner.resolve(pk), interner.resolve(name))
+                    }
+                    None => interner.resolve(name).to_owned(),
+                };
+                if !type_args.is_empty() {
+                    let targs: Vec<String> = self
+                        .type_slice(type_args)
+                        .iter()
+                        .map(|&t| self.fmt_type_inline(t, interner))
+                        .collect();
+                    head.push('[');
+                    head.push_str(&targs.join(", "));
+                    head.push(']');
+                }
+                let mut parts: Vec<String> = self
+                    .field_pat_slice(fields)
+                    .iter()
+                    .map(|&fid| {
+                        let fname = interner.resolve(self.field_pats.name()[fid.index()]);
+                        if self.field_pats.shorthand()[fid.index()] {
+                            fname.to_owned()
+                        } else {
+                            let pat = self.field_pats.pat()[fid.index()];
+                            format!("{fname}: {}", self.fmt_pattern_inline(pat, interner))
+                        }
+                    })
+                    .collect();
+                if has_rest {
+                    parts.push("..".to_owned());
+                }
+                format!("{head}{{{}}}", parts.join(", "))
+            }
             PatternKind::Variant {
                 pkg_name,
                 enum_name,
@@ -2087,6 +3442,22 @@ impl Ast {
                     format!("{head}({})", parts.join(", "))
                 }
             }
+            PatternKind::Or(alts) => {
+                let parts: Vec<String> = self
+                    .pattern_slice(alts)
+                    .iter()
+                    .map(|&p| self.fmt_pattern_inline(p, interner))
+                    .collect();
+                parts.join(" | ")
+            }
+            PatternKind::Range { lo, hi, inclusive } => {
+                let op = if inclusive { "..=" } else { ".." };
+                format!(
+                    "{}{op}{}",
+                    self.fmt_pattern_inline(lo, interner),
+                    self.fmt_pattern_inline(hi, interner)
+                )
+            }
             PatternKind::Error => "<error>".to_owned(),
         }
     }
@@ -2103,6 +3474,17 @@ impl Ast {
             StmtKind::ShortVarDecl { name, init, .. } => {
                 let _ = writeln!(out, "{pad}ShortVarDecl {}", interner.resolve(name));
                 self.fmt_expr(init, interner, indent + 1, out);
+            }
+            StmtKind::MultiShortVarDecl { names, values } => {
+                let list: Vec<&str> = self
+                    .binding_slice(names)
+                    .iter()
+                    .map(|&bid| interner.resolve(self.bindings.name()[bid.index()]))
+                    .collect();
+                let _ = writeln!(out, "{pad}MultiShortVarDecl {}", list.join(", "));
+                for &v in self.expr_slice(values) {
+                    self.fmt_expr(v, interner, indent + 1, out);
+                }
             }
             StmtKind::VarDecl { name, ty, init, .. } => {
                 let _ = writeln!(
@@ -2140,6 +3522,18 @@ impl Ast {
                     self.fmt_expr(value, interner, indent + 1, out);
                 }
             }
+            StmtKind::MultiAssign { targets, values } => {
+                let _ = writeln!(out, "{pad}MultiAssign");
+                let sub_pad = "  ".repeat(indent + 1);
+                let _ = writeln!(out, "{sub_pad}Targets");
+                for &t in self.expr_slice(targets) {
+                    self.fmt_expr(t, interner, indent + 2, out);
+                }
+                let _ = writeln!(out, "{sub_pad}Values");
+                for &v in self.expr_slice(values) {
+                    self.fmt_expr(v, interner, indent + 2, out);
+                }
+            }
             StmtKind::CompoundAssign { op, target, value } => {
                 let _ = writeln!(out, "{pad}CompoundAssign({}=)", op.as_str());
                 self.fmt_expr(target, interner, indent + 1, out);
@@ -2166,14 +3560,20 @@ impl Ast {
                 let _ = writeln!(out, "{pad}Match");
                 self.fmt_expr(scrutinee, interner, indent + 1, out);
                 let arm_pad = "  ".repeat(indent + 1);
+                let guard_pad = "  ".repeat(indent + 2);
                 for &aid in self.match_arm_slice(arms) {
                     let pat = self.match_arms.pattern()[aid.index()];
+                    let guard = self.match_arms.guard()[aid.index()];
                     let body = self.match_arms.body()[aid.index()];
                     let _ = writeln!(
                         out,
                         "{arm_pad}Arm {}",
                         self.fmt_pattern_inline(pat, interner)
                     );
+                    if let Some(g) = guard {
+                        let _ = writeln!(out, "{guard_pad}Guard");
+                        self.fmt_expr(g, interner, indent + 3, out);
+                    }
                     self.fmt_stmt(body, interner, indent + 2, out);
                 }
             }
@@ -2224,13 +3624,16 @@ impl Ast {
                 self.fmt_stmt(body, interner, indent + 1, out);
             }
             StmtKind::ForRange {
-                index_name,
-                value_name,
+                index_binding,
+                value_binding,
                 iter,
                 body,
             } => {
-                let idx_s = index_name.map(|(s, _)| interner.resolve(s)).unwrap_or("_");
-                if let Some((vs, _)) = value_name {
+                let idx_s = index_binding
+                    .map(|b| interner.resolve(self.bindings.name()[b.index()]))
+                    .unwrap_or("_");
+                if let Some(vb) = value_binding {
+                    let vs = self.bindings.name()[vb.index()];
                     let _ = writeln!(out, "{pad}ForRange {idx_s}, {}", interner.resolve(vs));
                 } else {
                     let _ = writeln!(out, "{pad}ForRange {idx_s}");
@@ -2263,17 +3666,27 @@ impl Ast {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
             }
+            StmtKind::Labeled { label, body, .. } => {
+                let _ = writeln!(out, "{pad}Labeled {}", interner.resolve(label));
+                self.fmt_stmt(body, interner, indent + 1, out);
+            }
             StmtKind::Return(expr) => {
                 let _ = writeln!(out, "{pad}Return");
                 if let Some(e) = expr {
                     self.fmt_expr(e, interner, indent + 1, out);
                 }
             }
-            StmtKind::Break => {
+            StmtKind::Break(None) => {
                 let _ = writeln!(out, "{pad}Break");
             }
-            StmtKind::Continue => {
+            StmtKind::Break(Some((sym, _))) => {
+                let _ = writeln!(out, "{pad}Break {}", interner.resolve(sym));
+            }
+            StmtKind::Continue(None) => {
                 let _ = writeln!(out, "{pad}Continue");
+            }
+            StmtKind::Continue(Some((sym, _))) => {
+                let _ = writeln!(out, "{pad}Continue {}", interner.resolve(sym));
             }
             StmtKind::Error => {
                 let _ = writeln!(out, "{pad}StmtError");
@@ -2298,6 +3711,9 @@ impl Ast {
             ExprKind::BoolLit(v) => {
                 let _ = writeln!(out, "{pad}Bool({v})");
             }
+            ExprKind::RuneLit(cp) => {
+                let _ = writeln!(out, "{pad}Rune({})", format_rune_lit(cp));
+            }
             ExprKind::StrLit(sym) => {
                 let _ = writeln!(out, "{pad}Str({:?})", interner.resolve(sym));
             }
@@ -2306,6 +3722,9 @@ impl Ast {
             }
             ExprKind::SelfValue => {
                 let _ = writeln!(out, "{pad}Self");
+            }
+            ExprKind::SelfType => {
+                let _ = writeln!(out, "{pad}SelfType");
             }
             ExprKind::GenericInst { base, args } => {
                 let parts: Vec<String> = self
@@ -2360,6 +3779,29 @@ impl Ast {
                 for &elem in self.expr_slice(elems) {
                     self.fmt_expr(elem, interner, indent + 1, out);
                 }
+            }
+            ExprKind::ArrayLit {
+                len,
+                elem_ty,
+                elems,
+            } => {
+                let len_s = match len {
+                    Some(n) => self.format_expr_source(n, interner),
+                    None => "...".to_owned(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}ArrayLit [{len_s}]{}",
+                    self.fmt_type_inline(elem_ty, interner)
+                );
+                for &elem in self.expr_slice(elems) {
+                    self.fmt_expr(elem, interner, indent + 1, out);
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                let _ = writeln!(out, "{pad}ArrayRepeat");
+                self.fmt_expr(value, interner, indent + 1, out);
+                self.fmt_expr(len, interner, indent + 1, out);
             }
             ExprKind::MapLit {
                 key_ty,
@@ -2421,10 +3863,25 @@ impl Ast {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
                 ..
             } => {
-                let _ = writeln!(out, "{pad}MethodCall(.{})", interner.resolve(method));
+                if type_args.is_empty() {
+                    let _ = writeln!(out, "{pad}MethodCall(.{})", interner.resolve(method));
+                } else {
+                    let tparts: Vec<String> = self
+                        .type_slice(type_args)
+                        .iter()
+                        .map(|&t| self.fmt_type_inline(t, interner))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "{pad}MethodCall(.{}[{}])",
+                        interner.resolve(method),
+                        tparts.join(", ")
+                    );
+                }
                 self.fmt_expr(receiver, interner, indent + 1, out);
                 for &arg in self.expr_slice(args) {
                     self.fmt_expr(arg, interner, indent + 1, out);
@@ -2446,6 +3903,12 @@ impl Ast {
                     self.fmt_expr(arg, interner, indent + 1, out);
                 }
             }
+            ExprKind::TypeConv { ty, args } => {
+                let _ = writeln!(out, "{pad}TypeConv {}", self.fmt_type_inline(ty, interner));
+                for &arg in self.expr_slice(args) {
+                    self.fmt_expr(arg, interner, indent + 1, out);
+                }
+            }
             ExprKind::Closure {
                 params,
                 return_type,
@@ -2455,11 +3918,13 @@ impl Ast {
                     .param_slice(params)
                     .iter()
                     .map(|&pid| {
-                        format!(
-                            "{} {}",
-                            interner.resolve(self.params.name()[pid.index()]),
-                            self.fmt_type_inline(self.params.ty()[pid.index()], interner)
-                        )
+                        let pname = interner.resolve(self.params.name()[pid.index()]);
+                        let pty = self.fmt_type_inline(self.params.ty()[pid.index()], interner);
+                        if self.params.is_variadic()[pid.index()] {
+                            format!("{pname} ...{pty}")
+                        } else {
+                            format!("{pname} {pty}")
+                        }
                     })
                     .collect();
                 let ret = match return_type {
@@ -2489,9 +3954,171 @@ impl Ast {
                 let _ = writeln!(out, "{pad}Try(?)");
                 self.fmt_expr(inner, interner, indent + 1, out);
             }
+            ExprKind::Spread(inner) => {
+                let _ = writeln!(out, "{pad}Spread(...)");
+                self.fmt_expr(inner, interner, indent + 1, out);
+            }
             ExprKind::Error => {
                 let _ = writeln!(out, "{pad}ExprError");
             }
         }
+    }
+}
+
+fn format_rune_lit(cp: u32) -> String {
+    match char::from_u32(cp) {
+        Some(ch) => format!("{ch:?}"),
+        None => format!("'\\u{{{cp:x}}}'"),
+    }
+}
+
+#[cfg(test)]
+mod format_source_tests {
+    use super::*;
+
+    #[test]
+    fn format_source_parenthesizes_chained_tuple_index_ptr_func_typeconv_and_header_struct_lits() {
+        let mut ast = Ast::new();
+        let mut int = Interner::new();
+        let sp = Span::DUMMY;
+        let cx = SyntaxContext::ROOT;
+
+        // 1. Chained TupleIndex: (t.0).1
+        let t_sym = int.intern("t");
+        let t_id = ast.push_expr(ExprKind::Ident(t_sym), sp, cx);
+        let t0 = ast.push_expr(
+            ExprKind::TupleIndex {
+                base: t_id,
+                index: 0,
+                index_span: sp,
+            },
+            sp,
+            cx,
+        );
+        let t01 = ast.push_expr(
+            ExprKind::TupleIndex {
+                base: t0,
+                index: 1,
+                index_span: sp,
+            },
+            sp,
+            cx,
+        );
+        assert_eq!(ast.format_expr_source(t01, &int), "(t.0).1");
+
+        // 2. TypeConv with Ptr and Func types: (*int)(p), (fn(int) int)(Inc)
+        let int_sym = int.intern("int");
+        let int_ty = ast.push_type(TypeKind::Named(int_sym), sp, cx);
+        let ptr_int = ast.push_type(TypeKind::Ptr(int_ty), sp, cx);
+        let p_sym = int.intern("p");
+        let p_expr = ast.push_expr(ExprKind::Ident(p_sym), sp, cx);
+        let p_args = ast.push_expr_list(&[p_expr]);
+        let ptr_conv = ast.push_expr(
+            ExprKind::TypeConv {
+                ty: ptr_int,
+                args: p_args,
+            },
+            sp,
+            cx,
+        );
+        assert_eq!(ast.format_expr_source(ptr_conv, &int), "(*int)(p)");
+
+        let fn_params = ast.push_type_list(&[int_ty]);
+        let fn_ty = ast.push_type(
+            TypeKind::Func {
+                params: fn_params,
+                return_type: Some(int_ty),
+                is_variadic: false,
+            },
+            sp,
+            cx,
+        );
+        let inc_sym = int.intern("Inc");
+        let inc_expr = ast.push_expr(ExprKind::Ident(inc_sym), sp, cx);
+        let inc_args = ast.push_expr_list(&[inc_expr]);
+        let fn_conv = ast.push_expr(
+            ExprKind::TypeConv {
+                ty: fn_ty,
+                args: inc_args,
+            },
+            sp,
+            cx,
+        );
+        assert_eq!(ast.format_expr_source(fn_conv, &int), "(fn(int) int)(Inc)");
+
+        // 3. Postfix StructLit chain in `if` header and `for` init/post
+        let flag_sym = int.intern("Flag");
+        let ok_sym = int.intern("Ok");
+        let true_expr = ast.push_expr(ExprKind::BoolLit(true), sp, cx);
+        let finit = ast.push_field_init(ok_sym, sp, true_expr, sp, cx);
+        let finits = ast.push_field_init_list(&[finit]);
+        let struct_lit = ast.push_expr(
+            ExprKind::StructLit {
+                pkg: None,
+                name: flag_sym,
+                name_span: sp,
+                type_args: IdxRange::EMPTY,
+                fields: finits,
+            },
+            sp,
+            cx,
+        );
+        let cond = ast.push_expr(
+            ExprKind::Field {
+                base: struct_lit,
+                field: ok_sym,
+                field_span: sp,
+            },
+            sp,
+            cx,
+        );
+        let empty_blk = ast.push_stmt(StmtKind::Block(IdxRange::EMPTY), sp, cx);
+        let if_stmt = ast.push_stmt(
+            StmtKind::If {
+                cond,
+                then_block: empty_blk,
+                else_branch: None,
+            },
+            sp,
+            cx,
+        );
+        assert_eq!(
+            ast.format_stmt_source(if_stmt, &int),
+            "if (Flag{Ok: true}).Ok {}"
+        );
+
+        let x_sym = int.intern("x");
+        let x_ident = ast.push_expr(ExprKind::Ident(x_sym), sp, cx);
+        let for_init = ast.push_stmt(
+            StmtKind::ShortVarDecl {
+                name: x_sym,
+                name_span: sp,
+                init: struct_lit,
+            },
+            sp,
+            cx,
+        );
+        let for_post = ast.push_stmt(
+            StmtKind::Assign {
+                target: x_ident,
+                value: struct_lit,
+            },
+            sp,
+            cx,
+        );
+        let for_stmt = ast.push_stmt(
+            StmtKind::For {
+                init: Some(for_init),
+                cond: Some(cond),
+                post: Some(for_post),
+                body: empty_blk,
+            },
+            sp,
+            cx,
+        );
+        assert_eq!(
+            ast.format_stmt_source(for_stmt, &int),
+            "for x := (Flag{Ok: true}); (Flag{Ok: true}).Ok; x = (Flag{Ok: true}) {}"
+        );
     }
 }

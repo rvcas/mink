@@ -733,8 +733,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "mink-codegen",
+ "mink-diagnostics",
  "mink-driver",
+ "mink-span",
  "mink-status",
+ "object",
 ]
 
 [[package]]
@@ -747,13 +750,18 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "gimli 0.33.0",
+ "libc",
  "mink-ast",
  "mink-diagnostics",
  "mink-mir",
  "mink-mono",
  "mink-rt",
  "mink-sema",
+ "mink-span",
  "mink-types",
+ "object",
+ "target-lexicon",
 ]
 
 [[package]]
@@ -768,6 +776,7 @@ dependencies = [
 name = "mink-driver"
 version = "0.1.0"
 dependencies = [
+ "gimli 0.33.0",
  "mink-ast",
  "mink-codegen",
  "mink-diagnostics",
@@ -781,6 +790,8 @@ dependencies = [
  "mink-status",
  "mink-std",
  "mink-test-support",
+ "object",
+ "target-lexicon",
 ]
 
 [[package]]
@@ -843,6 +854,9 @@ dependencies = [
 [[package]]
 name = "mink-rt"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "mink-sema"

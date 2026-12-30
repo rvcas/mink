@@ -1,0 +1,30 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package ffi
+
+#[link(name = "m")]
+extern "C" fn sqrt(x f64) f64
+
+#[link(name = "c")]
+extern "C" {
+    #[link_name = "strlen"]
+    fn CStrlen(s *u8) uint
+    fn free(p *u8)
+}
+
+#[link(name = "m")]
+extern "C" {}
+
+=== ast ===
+Package ffi
+  #[link(name = "m")]
+  ExternFunc "C" sqrt(x f64) -> f64
+  #[link(name = "c")]
+  ExternBlock "C"
+    #[link_name = "strlen"]
+    ExternFunc "C" CStrlen(s *u8) -> uint
+    ExternFunc "C" free(p *u8)
+  #[link(name = "m")]
+  ExternBlock "C"

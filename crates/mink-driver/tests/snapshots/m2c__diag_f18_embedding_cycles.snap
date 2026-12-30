@@ -1,0 +1,45 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type SelfCyc interface {
+    SelfCyc
+    fn A(self) int
+}
+type MutA interface {
+    MutB
+    fn Ma(self) int
+}
+type MutB interface {
+    MutA
+    fn Mb(self) int
+}
+
+=== diagnostics ===
+E0414
+
+  × cyclic interface embedding involving `SelfCyc`
+   ╭─[test.mink:3:5]
+ 1 │ package main
+ 2 │ type SelfCyc interface {
+   ·      ───┬───
+   ·         ╰── interface defined here
+ 3 │     SelfCyc
+   ·     ───┬───
+   ·        ╰── embedding `SelfCyc` creates a cycle
+ 4 │     fn A(self) int
+   ╰────
+E0414
+
+  × cyclic interface embedding involving `MutB`
+    ╭─[test.mink:11:5]
+  9 │ }
+ 10 │ type MutB interface {
+    ·      ──┬─
+    ·        ╰── interface defined here
+ 11 │     MutA
+    ·     ──┬─
+    ·       ╰── embedding `MutA` creates a cycle
+ 12 │     fn Mb(self) int
+    ╰────

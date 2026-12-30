@@ -1,0 +1,43 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+// --- secret/secret.mink ---
+package secret
+
+var hidden int = 7
+var Exported int = 10
+
+// --- main.mink ---
+package main
+
+import "secret"
+
+fn Bad() int {
+    secret.hidden = 9
+    return secret.hidden + secret.Exported
+}
+
+=== diagnostics ===
+E0261
+
+  × global variable `hidden` is private to package `secret`
+   ╭─[main.mink:6:12]
+ 5 │ fn Bad() int {
+ 6 │     secret.hidden = 9
+   ·            ───┬──
+   ·               ╰── unexported item cannot be accessed from another package
+ 7 │     return secret.hidden + secret.Exported
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter
+E0261
+
+  × global variable `hidden` is private to package `secret`
+   ╭─[main.mink:7:19]
+ 6 │     secret.hidden = 9
+ 7 │     return secret.hidden + secret.Exported
+   ·                   ───┬──
+   ·                      ╰── unexported item cannot be accessed from another package
+ 8 │ }
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter

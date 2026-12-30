@@ -1,0 +1,28 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+extern "C" fn abs(x i32) i32
+
+macro Impure() Ast {
+    _ = abs(-1)
+    return ast_parse_expr("1")
+}
+
+fn main() int {
+    return Impure!()
+}
+
+=== diagnostics ===
+E0423
+
+  × compile-time macros are pure and cannot call `extern "C"` function `abs`
+   ╭─[test.mink:6:9]
+ 5 │ macro Impure() Ast {
+ 6 │     _ = abs(-1)
+   ·         ─┬─
+   ·          ╰── `extern "C"` function referenced in macro
+ 7 │     return ast_parse_expr("1")
+   ╰────

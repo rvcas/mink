@@ -1,0 +1,65 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Eq interface { fn Eq(self, other Self) bool }
+type Hash interface { fn Hash(self) int }
+type OnlyEq struct { V int }
+impl Eq for OnlyEq { fn Eq(self, other Self) bool { return self.V == other.V } }
+type Set[T Eq + Hash] struct { Items []T }
+fn NeedBoth[T Eq + Hash](x T) int { return x.Hash() }
+fn BadCall(o OnlyEq) int {
+    var s Set[OnlyEq] = Set[OnlyEq]{Items: []OnlyEq{o}}
+    _ = s
+    return NeedBoth(o)
+}
+type Left interface { fn Ping(self) int }
+type Right interface { fn Ping(self) int }
+fn Ambig[T Left + Right](x T) int {
+    return x.Ping()
+}
+
+=== diagnostics ===
+E0256
+
+  × type `OnlyEq` does not implement `Hash`
+    ╭─[test.mink:9:11]
+  8 │ fn BadCall(o OnlyEq) int {
+  9 │     var s Set[OnlyEq] = Set[OnlyEq]{Items: []OnlyEq{o}}
+    ·           ─────┬─────
+    ·                ╰── required by interface bound `Hash`
+ 10 │     _ = s
+    ╰────
+E0256
+
+  × type `OnlyEq` does not implement interface `Hash`
+    ╭─[test.mink:9:25]
+  8 │ fn BadCall(o OnlyEq) int {
+  9 │     var s Set[OnlyEq] = Set[OnlyEq]{Items: []OnlyEq{o}}
+    ·                         ─┬─
+    ·                          ╰── required by interface bound `Hash`
+ 10 │     _ = s
+    ╰────
+  help: implement `Hash` with `impl Hash for OnlyEq { ... }`
+E0256
+
+  × type `OnlyEq` does not implement interface `Hash`
+    ╭─[test.mink:11:12]
+ 10 │     _ = s
+ 11 │     return NeedBoth(o)
+    ·            ─────┬─────
+    ·                 ╰── required by interface bound `Hash`
+ 12 │ }
+    ╰────
+  help: implement `Hash` with `impl Hash for OnlyEq { ... }`
+E0258
+
+  × ambiguous method `Ping` on type parameter `T`
+    ╭─[test.mink:16:14]
+ 15 │ fn Ambig[T Left + Right](x T) int {
+ 16 │     return x.Ping()
+    ·              ──┬─
+    ·                ╰── multiple interface bounds define this method
+ 17 │ }
+    ╰────

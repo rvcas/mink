@@ -1,0 +1,26 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro NoArgs(item Ast) Ast {
+    return item
+}
+
+#[NoArgs(1)]
+fn BadList() {}
+
+=== diagnostics ===
+E0271
+
+  × attribute macro `#[NoArgs]` does not accept arguments, found 1
+   ╭─[test.mink:8:1]
+ 7 │ 
+ 8 │ #[NoArgs(1)]
+   · ──────┬─────
+   ·       ╰── unexpected attribute arguments
+ 9 │ fn BadList() {}
+   ╰────
+  help: declare `macro NoArgs(args []Ast, item Ast) Ast` to accept attribute arguments

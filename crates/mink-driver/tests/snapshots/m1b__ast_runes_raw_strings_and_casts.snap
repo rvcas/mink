@@ -1,0 +1,135 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+fn Id[T](x T) T {
+    return x
+}
+
+fn Demo(s string, r rune) int {
+    a := 'a'
+    crab := '🦀'
+    raw := `hello\n"world"`
+    bs := []byte(s)
+    rs := []rune(s)
+    u8s := []u8(raw)
+    i32s := []i32(raw)
+    s1 := string(bs)
+    s2 := string(rs)
+    s3 := string(r)
+    first := []byte(s1)[0]
+    f := Id[rune]
+    total := int(first) + int(len(u8s)) + int(len(i32s)) + len(s2) + len(s3)
+    for _, ch := range []rune(s) {
+        match ch {
+            'a' => { total += 1 }
+            '🦀' => { total += 4 }
+            _ => { total += int(f(a)) + int(crab) }
+        }
+    }
+    return total
+}
+
+=== ast ===
+Package main
+  Func Id[T](x T) -> T
+    Block
+      Return
+        Ident(x)
+  Func Demo(s string, r rune) -> int
+    Block
+      ShortVarDecl a
+        Rune('a')
+      ShortVarDecl crab
+        Rune('🦀')
+      ShortVarDecl raw
+        Str("hello\\n\"world\"")
+      ShortVarDecl bs
+        TypeConv []byte
+          Ident(s)
+      ShortVarDecl rs
+        TypeConv []rune
+          Ident(s)
+      ShortVarDecl u8s
+        TypeConv []u8
+          Ident(raw)
+      ShortVarDecl i32s
+        TypeConv []i32
+          Ident(raw)
+      ShortVarDecl s1
+        Call
+          Ident(string)
+          Ident(bs)
+      ShortVarDecl s2
+        Call
+          Ident(string)
+          Ident(rs)
+      ShortVarDecl s3
+        Call
+          Ident(string)
+          Ident(r)
+      ShortVarDecl first
+        Index
+          TypeConv []byte
+            Ident(s1)
+          Int(0)
+      ShortVarDecl f
+        GenericInst[rune]
+          Ident(Id)
+      ShortVarDecl total
+        Binary(+)
+          Binary(+)
+            Binary(+)
+              Binary(+)
+                Call
+                  Ident(int)
+                  Ident(first)
+                Call
+                  Ident(int)
+                  Call
+                    Ident(len)
+                    Ident(u8s)
+              Call
+                Ident(int)
+                Call
+                  Ident(len)
+                  Ident(i32s)
+            Call
+              Ident(len)
+              Ident(s2)
+          Call
+            Ident(len)
+            Ident(s3)
+      ForRange _, ch
+        TypeConv []rune
+          Ident(s)
+        Block
+          Match
+            Ident(ch)
+            Arm 'a'
+              Block
+                CompoundAssign(+=)
+                  Ident(total)
+                  Int(1)
+            Arm '🦀'
+              Block
+                CompoundAssign(+=)
+                  Ident(total)
+                  Int(4)
+            Arm _
+              Block
+                CompoundAssign(+=)
+                  Ident(total)
+                  Binary(+)
+                    Call
+                      Ident(int)
+                      Call
+                        Ident(f)
+                        Ident(a)
+                    Call
+                      Ident(int)
+                      Ident(crab)
+      Return
+        Ident(total)

@@ -1,0 +1,21 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Foo[T] interface {
+    fn Get(self) T
+}
+
+=== diagnostics ===
+E0135
+
+  × generic interfaces are not supported
+   ╭─[test.mink:2:9]
+ 1 │ package main
+ 2 │ type Foo[T] interface {
+   ·         ─┬─
+   ·          ╰── interface declarations cannot have type parameters
+ 3 │     fn Get(self) T
+   ╰────
+  help: use associated types (`type Item`) or generic methods (`fn Map[U](...)`) instead

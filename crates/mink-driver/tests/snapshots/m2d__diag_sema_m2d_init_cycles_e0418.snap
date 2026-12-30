@@ -1,0 +1,55 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var SelfA int = SelfA + 1
+
+var MutA = MutB + 1
+var MutB = MutA + 1
+var NonCycleDependent = MutA + 5
+
+var FnA int = getB()
+var FnB int = getA()
+
+fn getA() int { return FnA }
+fn getB() int { return FnB }
+
+=== diagnostics ===
+E0418
+
+  × initialization cycle detected for global `SelfA`: SelfA -> SelfA
+   ╭─[test.mink:3:5]
+ 2 │ 
+ 3 │ var SelfA int = SelfA + 1
+   ·     ──┬──
+   ·       ╰── cyclic initialization starts here
+ 4 │ 
+   ╰────
+E0418
+
+  × initialization cycle detected for global `MutA`: MutA -> MutB -> MutA
+   ╭─[test.mink:5:5]
+ 4 │ 
+ 5 │ var MutA = MutB + 1
+   ·     ──┬─
+   ·       ╰── cyclic initialization starts here
+ 6 │ var MutB = MutA + 1
+   ·     ──┬─
+   ·       ╰── depends on this global
+ 7 │ var NonCycleDependent = MutA + 5
+   ╰────
+E0418
+
+  × initialization cycle detected for global `FnA`: FnA -> FnB -> FnA
+    ╭─[test.mink:9:5]
+  8 │ 
+  9 │ var FnA int = getB()
+    ·     ─┬─
+    ·      ╰── cyclic initialization starts here
+ 10 │ var FnB int = getA()
+    ·     ─┬─
+    ·      ╰── depends on this global
+ 11 │ 
+    ╰────

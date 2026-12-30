@@ -1,0 +1,38 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Eq interface { fn Eq(self, other Self) bool }
+type NoEq struct { V int }
+type Box[T] struct { Val T }
+impl[T] Box[T] {
+    fn NeedEq[U Eq](self, u U) bool { return u.Eq(u) }
+}
+fn Test(b Box[int], n NoEq) {
+    _ = b.NeedEq[int, bool](1)
+    _ = b.NeedEq[NoEq](n)
+}
+
+=== diagnostics ===
+E0242
+
+  × method `NeedEq` expects 1 type argument(s), found 2
+    ╭─[test.mink:9:9]
+  8 │ fn Test(b Box[int], n NoEq) {
+  9 │     _ = b.NeedEq[int, bool](1)
+    ·         ───────────┬──────────
+    ·                    ╰── expected 1 type argument(s)
+ 10 │     _ = b.NeedEq[NoEq](n)
+    ╰────
+E0256
+
+  × type `NoEq` does not implement interface `Eq`
+    ╭─[test.mink:10:9]
+  9 │     _ = b.NeedEq[int, bool](1)
+ 10 │     _ = b.NeedEq[NoEq](n)
+    ·         ────────┬────────
+    ·                 ╰── required by interface bound `Eq`
+ 11 │ }
+    ╰────
+  help: implement `Eq` with `impl Eq for NoEq { ... }`

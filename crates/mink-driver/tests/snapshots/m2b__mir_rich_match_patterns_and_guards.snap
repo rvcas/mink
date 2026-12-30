@@ -1,0 +1,157 @@
+---
+source: crates/mink-driver/tests/m2b.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+type Pair enum {
+    Left(int)
+    Right(int)
+}
+
+fn MatchStrAndRange(s string, n int, b u8) int {
+    match s {
+        "ok" | "yes" => {
+            return 1
+        }
+        _ => {}
+    }
+    match n {
+        -5..=5 => {
+            return 2
+        }
+        10..20 => {
+            return 3
+        }
+        _ => {}
+    }
+    match b {
+        0..128 => {
+            return 4
+        }
+        128..=255 => {
+            return 5
+        }
+    }
+}
+
+fn MatchStructAndGuard(p Point) int {
+    match p {
+        Point{X, Y} if X > Y => {
+            return X - Y
+        }
+        Point{X: 0, ..} => {
+            return 0
+        }
+        Point{Y: y, ..} => {
+            return y
+        }
+    }
+}
+
+fn MatchOrEscaped(p Pair) *int {
+    match p {
+        Pair.Left(x) | Pair.Right(x) => {
+            return &x
+        }
+    }
+}
+
+=== mir ===
+fn MatchStrAndRange(%0 (s): string, %1 (n): int, %2 (b): u8) -> int {
+  bb0:
+    %3 (_t3) = %0
+    %4 (_t4) = str("ok")
+    %5 (_t5) = str_eq(%3, %4)
+    branch %5 ? bb2 : bb3
+  bb1:
+    %9 (_t9) = %1 >= -5_int
+    branch %9 ? bb7 : bb6
+  bb2:
+    return 1_int
+  bb3:
+    %6 (_t6) = str("yes")
+    %7 (_t7) = str_eq(%3, %6)
+    branch %7 ? bb2 : bb1
+  bb4:
+    %14 (_t14) = %2 >= 0_u8
+    branch %14 ? bb12 : bb11
+  bb5:
+    return 2_int
+  bb6:
+    %11 (_t11) = %1 >= 10_int
+    branch %11 ? bb9 : bb4
+  bb7:
+    %10 (_t10) = %1 <= 5_int
+    branch %10 ? bb5 : bb6
+  bb8:
+    return 3_int
+  bb9:
+    %12 (_t12) = %1 < 20_int
+    branch %12 ? bb8 : bb4
+  bb10:
+    return 4_int
+  bb11:
+    %16 (_t16) = %2 >= 128_u8
+    branch %16 ? bb15 : bb14
+  bb12:
+    %15 (_t15) = %2 < 128_u8
+    branch %15 ? bb10 : bb11
+  bb13:
+    return 5_int
+  bb14:
+    unreachable
+  bb15:
+    %17 (_t17) = %2 <= 255_u8
+    branch %17 ? bb13 : bb14
+}
+
+fn MatchStructAndGuard(%0 (p): struct#0) -> int {
+  bb0:
+    %4 (_t4) = %0
+    %1 (X) = %4.0
+    %2 (Y) = %4.1
+    %5 (_t5) = %1 > %2
+    branch %5 ? bb1 : bb2
+  bb1:
+    %6 (_t6) = %1 - %2
+    return %6
+  bb2:
+    %7 (_t7) = %4.0 == 0_int
+    branch %7 ? bb3 : bb4
+  bb3:
+    return 0_int
+  bb4:
+    %3 (y) = %4.1
+    return %3
+}
+
+fn MatchOrEscaped(%0 (p): enum#0) -> *int {
+  bb0:
+    %2 (_t2) = %0
+    %4 (_t4) = tag(%2)
+    %5 (_t5) = %4 == 0_u32
+    branch %5 ? bb4 : bb3
+  bb1:
+    unreachable
+  bb2:
+    %1 (x) = heap_alloc(size=8, align=8, ptr_bits=0x0)
+    %1 (x) = %3
+    %8 (_t8) = &%1
+    return %8
+  bb3:
+    %6 (_t6) = tag(%2)
+    %7 (_t7) = %6 == 1_u32
+    branch %7 ? bb5 : bb1
+  bb4:
+    %3 (_t3) = (%2 as v0).0
+    goto bb2
+  bb5:
+    %3 (_t3) = (%2 as v1).0
+    goto bb2
+}

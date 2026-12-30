@@ -1,0 +1,37 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+extern "C" fn mink_rt_gc_enter_syscall(x i32) i32
+extern "C" {
+    #[link_name = "main"]
+    fn CMain(x i32) i32
+}
+
+fn main() i32 {
+    return mink_rt_gc_enter_syscall(1) + CMain(2)
+}
+
+=== diagnostics ===
+E0313
+
+  × extern "C" symbol `mink_rt_gc_enter_syscall` is reserved by the Mink runtime or compiler
+   ╭─[test.mink:3:15]
+ 2 │ 
+ 3 │ extern "C" fn mink_rt_gc_enter_syscall(x i32) i32
+   ·               ────────────┬───────────
+   ·                           ╰── cannot bind reserved Mink internal symbol name
+ 4 │ extern "C" {
+   ╰────
+E0313
+
+  × extern "C" symbol `main` is reserved by the Mink runtime or compiler
+   ╭─[test.mink:6:8]
+ 5 │     #[link_name = "main"]
+ 6 │     fn CMain(x i32) i32
+   ·        ──┬──
+   ·          ╰── cannot bind reserved Mink internal symbol name
+ 7 │ }
+   ╰────

@@ -1,0 +1,14 @@
+---
+source: crates/mink-driver/tests/m3d.rs
+---
+=== source ===
+package main
+fn main() int {
+    return 0
+}
+
+=== diagnostics ===
+E0320
+
+  × incremental object cache requires a cache directory
+  help: set `CodegenOptions::cache_dir` or pass `--cache-dir <dir>` (or use single-object compilation with `--no-cache`)

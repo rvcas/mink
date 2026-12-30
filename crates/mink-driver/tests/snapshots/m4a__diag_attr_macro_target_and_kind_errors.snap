@@ -1,0 +1,74 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro MyAttr(item Ast) Ast {
+    return item
+}
+
+#[derive_macro]
+macro MyDerive(item Ast) Ast {
+    return item
+}
+
+macro MyFunc(x Ast) Ast {
+    return x
+}
+
+#[MyAttr]
+const BadConst int = 1
+
+fn BadCalls() int {
+    a := MyAttr!(1)
+    b := MyDerive!(1)
+    return a + b
+}
+
+=== diagnostics ===
+E0277
+
+  × attribute macro `#[MyAttr]` can only be applied to a `fn`, `struct`, or `enum` declaration
+    ╭─[test.mink:17:1]
+ 16 │ 
+ 17 │ #[MyAttr]
+    · ────┬────
+    ·     ╰── expected `fn`, `struct`, or `enum` declaration
+ 18 │ const BadConst int = 1
+    ╰────
+E0277
+
+  × attribute macro `MyAttr` cannot be invoked as `MyAttr!(...)`; use `#[MyAttr]`
+   ╭─[test.mink:4:7]
+ 3 │ #[attr_macro]
+ 4 │ macro MyAttr(item Ast) Ast {
+   ·       ───┬──
+   ·          ╰── attribute macro defined here
+ 5 │     return item
+   ╰────
+    ╭─[test.mink:21:10]
+ 20 │ fn BadCalls() int {
+ 21 │     a := MyAttr!(1)
+    ·          ───┬──
+    ·             ╰── attribute macros must be invoked via `#[...]`
+ 22 │     b := MyDerive!(1)
+    ╰────
+E0275
+
+  × derive macro `MyDerive` cannot be invoked as `MyDerive!(...)`; use `#[derive(MyDerive)]`
+    ╭─[test.mink:9:7]
+  8 │ #[derive_macro]
+  9 │ macro MyDerive(item Ast) Ast {
+    ·       ────┬───
+    ·           ╰── derive macro defined here
+ 10 │     return item
+    ╰────
+    ╭─[test.mink:22:10]
+ 21 │     a := MyAttr!(1)
+ 22 │     b := MyDerive!(1)
+    ·          ────┬───
+    ·              ╰── derive macros must be invoked via `#[derive(...)]`
+ 23 │     return a + b
+    ╰────

@@ -1,0 +1,255 @@
+---
+source: crates/mink-driver/tests/m1c.rs
+---
+=== source ===
+package main
+
+fn Triple() (int, int, int) {
+    return (1, 2, 3)
+}
+
+fn BadMulti(s string) {
+    a, b := 1
+    c, d := Triple()
+    e, f := 1, 2, 3
+    g := 1, 2
+    _, _ := 1, 2
+    x := 1
+    y := 2
+    x, y := 3, 4
+    x, _ := 5, 6
+    x, z := "bad", 7
+    x, w := ("wrong", 8)
+    p, p := 1, 2
+    u, v := (), 1
+    x, y = 1
+    x, y = Triple()
+    x, y = 1, 2, 3
+    x = 1, 2
+    1, x = 2, 3
+    s[0], x = 65, 2
+    x, y = "wrong", true
+    m := map[string]int{"k": 1}
+    m["k"], x = "bad", 2
+}
+
+=== diagnostics ===
+E0298
+
+  × cannot destructure non-tuple type `{integer}` into 2 variables
+   ╭─[test.mink:8:13]
+ 7 │ fn BadMulti(s string) {
+ 8 │     a, b := 1
+   ·             ┬
+   ·             ╰── expected a 2-element tuple
+ 9 │     c, d := Triple()
+   ╰────
+E0298
+
+  × cannot unpack 3-element tuple into 2 variables
+    ╭─[test.mink:9:13]
+  8 │     a, b := 1
+  9 │     c, d := Triple()
+    ·             ────┬───
+    ·                 ╰── expected a 2-element tuple, found 3 elements
+ 10 │     e, f := 1, 2, 3
+    ╰────
+E0298
+
+  × assignment mismatch: 2 variable(s) but 3 value(s)
+    ╭─[test.mink:10:5]
+  9 │     c, d := Triple()
+ 10 │     e, f := 1, 2, 3
+    ·     ───────┬───────
+    ·            ╰── expected 2 value(s) or a 2-element tuple
+ 11 │     g := 1, 2
+    ╰────
+E0298
+
+  × assignment mismatch: 1 variable(s) but 2 value(s)
+    ╭─[test.mink:11:5]
+ 10 │     e, f := 1, 2, 3
+ 11 │     g := 1, 2
+    ·     ────┬────
+    ·         ╰── expected 1 value
+ 12 │     _, _ := 1, 2
+    ╰────
+E0204
+
+  × no new variables on left side of `:=`
+    ╭─[test.mink:12:5]
+ 11 │     g := 1, 2
+ 12 │     _, _ := 1, 2
+    ·     ──────┬─────
+    ·           ╰── at least one non-`_` variable must be newly declared in this block
+ 13 │     x := 1
+    ╰────
+  help: use `=` instead of `:=` to assign to existing variables
+E0204
+
+  × no new variables on left side of `:=`
+    ╭─[test.mink:15:5]
+ 14 │     y := 2
+ 15 │     x, y := 3, 4
+    ·     ──────┬─────
+    ·           ╰── at least one non-`_` variable must be newly declared in this block
+ 16 │     x, _ := 5, 6
+    ╰────
+  help: use `=` instead of `:=` to assign to existing variables
+E0204
+
+  × no new variables on left side of `:=`
+    ╭─[test.mink:16:5]
+ 15 │     x, y := 3, 4
+ 16 │     x, _ := 5, 6
+    ·     ──────┬─────
+    ·           ╰── at least one non-`_` variable must be newly declared in this block
+ 17 │     x, z := "bad", 7
+    ╰────
+  help: use `=` instead of `:=` to assign to existing variables
+E0206
+
+  × mismatched types: expected `{integer}`, found `string`
+    ╭─[test.mink:17:13]
+ 12 │     _, _ := 1, 2
+ 13 │     x := 1
+    ·     ┬
+    ·     ╰── variable declared here with type `{integer}`
+ 14 │     y := 2
+ 15 │     x, y := 3, 4
+ 16 │     x, _ := 5, 6
+ 17 │     x, z := "bad", 7
+    ·             ──┬──
+    ·               ╰── expected `{integer}`, found `string`
+ 18 │     x, w := ("wrong", 8)
+    ╰────
+E0206
+
+  × mismatched types: expected `{integer}`, found `string`
+    ╭─[test.mink:18:5]
+ 12 │     _, _ := 1, 2
+ 13 │     x := 1
+    ·     ┬
+    ·     ╰── variable declared here with type `{integer}`
+ 14 │     y := 2
+ 15 │     x, y := 3, 4
+ 16 │     x, _ := 5, 6
+ 17 │     x, z := "bad", 7
+ 18 │     x, w := ("wrong", 8)
+    ·     ┬
+    ·     ╰── expected `{integer}`, found `string`
+ 19 │     p, p := 1, 2
+    ╰────
+E0204
+
+  × `p` repeated on left side of `:=`
+    ╭─[test.mink:19:8]
+ 18 │     x, w := ("wrong", 8)
+ 19 │     p, p := 1, 2
+    ·     ┬  ┬
+    ·     │  ╰── repeated variable name
+    ·     ╰── first declared here
+ 20 │     u, v := (), 1
+    ╰────
+E0203
+
+  × cannot bind a void expression to a variable
+    ╭─[test.mink:20:13]
+ 19 │     p, p := 1, 2
+ 20 │     u, v := (), 1
+    ·             ─┬
+    ·              ╰── expression has no value
+ 21 │     x, y = 1
+    ╰────
+E0298
+
+  × cannot unpack non-tuple type `{integer}` into 2 targets
+    ╭─[test.mink:21:12]
+ 20 │     u, v := (), 1
+ 21 │     x, y = 1
+    ·            ┬
+    ·            ╰── expected a 2-element tuple
+ 22 │     x, y = Triple()
+    ╰────
+E0298
+
+  × cannot unpack 3-element tuple into 2 targets
+    ╭─[test.mink:22:12]
+ 21 │     x, y = 1
+ 22 │     x, y = Triple()
+    ·            ────┬───
+    ·                ╰── expected a 2-element tuple, found 3 elements
+ 23 │     x, y = 1, 2, 3
+    ╰────
+E0298
+
+  × assignment mismatch: 2 target(s) but 3 value(s)
+    ╭─[test.mink:23:5]
+ 22 │     x, y = Triple()
+ 23 │     x, y = 1, 2, 3
+    ·     ───────┬──────
+    ·            ╰── expected 2 value(s) or a 2-element tuple
+ 24 │     x = 1, 2
+    ╰────
+E0298
+
+  × assignment mismatch: 1 target(s) but 2 value(s)
+    ╭─[test.mink:24:5]
+ 23 │     x, y = 1, 2, 3
+ 24 │     x = 1, 2
+    ·     ────┬───
+    ·         ╰── expected 1 value
+ 25 │     1, x = 2, 3
+    ╰────
+E0224
+
+  × invalid assignment target
+    ╭─[test.mink:25:5]
+ 24 │     x = 1, 2
+ 25 │     1, x = 2, 3
+    ·     ┬
+    ·     ╰── cannot assign to this expression
+ 26 │     s[0], x = 65, 2
+    ╰────
+E0224
+
+  × invalid assignment target
+    ╭─[test.mink:26:5]
+ 25 │     1, x = 2, 3
+ 26 │     s[0], x = 65, 2
+    ·     ──┬─
+    ·       ╰── cannot assign to this expression
+ 27 │     x, y = "wrong", true
+    ╰────
+E0206
+
+  × mismatched types: expected `{integer}`, found `string`
+    ╭─[test.mink:27:12]
+ 26 │     s[0], x = 65, 2
+ 27 │     x, y = "wrong", true
+    ·     ┬      ───┬───
+    ·     │         ╰── expected `{integer}`, found `string`
+    ·     ╰── assignment target has type `{integer}`
+ 28 │     m := map[string]int{"k": 1}
+    ╰────
+E0206
+
+  × mismatched types: expected `{integer}`, found `bool`
+    ╭─[test.mink:27:21]
+ 26 │     s[0], x = 65, 2
+ 27 │     x, y = "wrong", true
+    ·        ┬            ──┬─
+    ·        │              ╰── expected `{integer}`, found `bool`
+    ·        ╰── assignment target has type `{integer}`
+ 28 │     m := map[string]int{"k": 1}
+    ╰────
+E0206
+
+  × mismatched map value type: expected `int`, found `string`
+    ╭─[test.mink:29:17]
+ 28 │     m := map[string]int{"k": 1}
+ 29 │     m["k"], x = "bad", 2
+    ·                 ──┬──
+    ·                   ╰── expected `int`, found `string`
+ 30 │ }
+    ╰────

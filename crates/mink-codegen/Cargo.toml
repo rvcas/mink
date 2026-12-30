@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mink-span.workspace = true
 mink-diagnostics.workspace = true
 mink-ast.workspace = true
 mink-types.workspace = true
@@ -18,3 +19,11 @@ cranelift-module.workspace = true
 cranelift-object.workspace = true
 cranelift-jit.workspace = true
 cranelift-native.workspace = true
+target-lexicon.workspace = true
+gimli.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
+[dev-dependencies]
+object.workspace = true

@@ -1,0 +1,14 @@
+---
+source: crates/mink-driver/tests/m3d.rs
+---
+=== source ===
+package main
+fn main() int {
+    return 0
+}
+
+=== diagnostics ===
+E0319
+
+  × cannot JIT-execute cross-compilation target `aarch64-unknown-linux-gnu` on host `<host-triple>`
+  help: use AOT compilation (`mink build --target <triple>`) for cross-compilation targets, or omit `--target` for JIT execution

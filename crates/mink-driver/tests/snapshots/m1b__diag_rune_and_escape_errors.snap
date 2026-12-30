@@ -1,0 +1,144 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+fn Bad() {
+    a := ''
+    b := 'ab'
+    c := 'a
+    s1 := "\xZZ"
+    s2 := "\xFF"
+    s3 := "\uD800"
+    s4 := "\u{110000}"
+    s5 := "\u{}"
+    s6 := "\u{0000041}"
+    s7 := "\🦀"
+    raw := `unterminated
+}
+
+=== diagnostics ===
+E0006
+
+  × empty rune literal
+   ╭─[test.mink:4:10]
+ 3 │ fn Bad() {
+ 4 │     a := ''
+   ·          ─┬
+   ·           ╰── rune literal must contain a single character
+ 5 │     b := 'ab'
+   ╰────
+E0006
+
+  × rune literal may only contain one character
+   ╭─[test.mink:5:10]
+ 4 │     a := ''
+ 5 │     b := 'ab'
+   ·          ──┬─
+   ·            ╰── found 2 characters in rune literal
+ 6 │     c := 'a
+   ╰────
+E0006
+
+  × unterminated rune literal
+   ╭─[test.mink:6:10]
+ 5 │     b := 'ab'
+ 6 │     c := 'a
+   ·          ─┬
+   ·           ╰── rune literal starts here and is never closed
+ 7 │     s1 := "\xZZ"
+   ╰────
+E0005
+
+  × invalid hex escape: expected 2 hex digits
+   ╭─[test.mink:7:12]
+ 6 │     c := 'a
+ 7 │     s1 := "\xZZ"
+   ·            ─┬
+   ·             ╰── expected two hexadecimal digits after `\x`
+ 8 │     s2 := "\xFF"
+   ╰────
+E0005
+
+  × hex escape `\xFF` is out of ASCII range (0x00..=0x7F) in string literal
+   ╭─[test.mink:8:12]
+ 7 │     s1 := "\xZZ"
+ 8 │     s2 := "\xFF"
+   ·            ──┬─
+   ·              ╰── out-of-range hex escape in UTF-8 string literal
+ 9 │     s3 := "\uD800"
+   ╰────
+  help: use `\u00HH` or `\u{HH}` for Unicode code points above U+007F, or `string([]byte{0xHH})` for raw bytes
+E0005
+
+  × invalid Unicode scalar value (surrogate code point)
+    ╭─[test.mink:9:12]
+  8 │     s2 := "\xFF"
+  9 │     s3 := "\uD800"
+    ·            ───┬──
+    ·               ╰── surrogate code points (U+D800..=U+DFFF) are not valid Unicode scalars
+ 10 │     s4 := "\u{110000}"
+    ╰────
+E0005
+
+  × Unicode escape out of range (max U+10FFFF)
+    ╭─[test.mink:10:12]
+  9 │     s3 := "\uD800"
+ 10 │     s4 := "\u{110000}"
+    ·            ─────┬────
+    ·                 ╰── code point exceeds U+10FFFF
+ 11 │     s5 := "\u{}"
+    ╰────
+E0005
+
+  × empty Unicode escape `\u{}`
+    ╭─[test.mink:11:12]
+ 10 │     s4 := "\u{110000}"
+ 11 │     s5 := "\u{}"
+    ·            ──┬─
+    ·              ╰── expected 1 to 6 hex digits inside `\u{...}`
+ 12 │     s6 := "\u{0000041}"
+    ╰────
+E0005
+
+  × Unicode escape must have at most 6 hex digits
+    ╭─[test.mink:12:12]
+ 11 │     s5 := "\u{}"
+ 12 │     s6 := "\u{0000041}"
+    ·            ─────┬─────
+    ·                 ╰── too many hex digits in `\u{...}`
+ 13 │     s7 := "\🦀"
+    ╰────
+E0005
+
+  × unknown escape sequence `\🦀`
+    ╭─[test.mink:13:12]
+ 12 │     s6 := "\u{0000041}"
+ 13 │     s7 := "\🦀"
+    ·            ─┬─
+    ·             ╰── invalid escape in string literal
+ 14 │     raw := `unterminated
+    ╰────
+E0004
+
+  × unterminated raw string literal
+    ╭─[test.mink:14:12]
+ 13 │         s7 := "\🦀"
+ 14 │ ╭─▶     raw := `unterminated
+ 15 │ ├─▶ }
+    · ╰──── raw string starts here and is never closed
+    ╰────
+E0107
+
+  × unclosed block
+   ╭─[test.mink:3:10]
+ 2 │ 
+ 3 │ fn Bad() {
+   ·          ┬
+   ·          ╰── block opened here
+ 4 │     a := ''
+   ╰────
+    ╭─[test.mink:16:1]
+ 15 │ }
+    ╰────

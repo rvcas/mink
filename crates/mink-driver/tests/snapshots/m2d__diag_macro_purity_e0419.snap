@@ -1,0 +1,29 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var Counter int = 1
+
+macro ReadGlobal() Ast {
+    _ = Counter
+    return ast_parse_expr("0")
+}
+
+fn main() int {
+    return ReadGlobal!()
+}
+
+=== diagnostics ===
+E0419
+
+  × compile-time macros are pure and cannot access mutable package variable `Counter`
+   ╭─[test.mink:6:9]
+ 5 │ macro ReadGlobal() Ast {
+ 6 │     _ = Counter
+   ·         ───┬───
+   ·            ╰── mutable package global accessed in macro
+ 7 │     return ast_parse_expr("0")
+   ╰────
+  help: use a `const` instead of `var` for compile-time constants

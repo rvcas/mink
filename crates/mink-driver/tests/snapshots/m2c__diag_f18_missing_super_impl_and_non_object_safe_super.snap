@@ -1,0 +1,54 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Reader interface {
+    fn Read(self) int
+}
+type ReadWriter interface {
+    Reader
+    fn Write(self, v int) int
+}
+type OnlyW struct {}
+impl ReadWriter for OnlyW {
+    fn Write(self, v int) int { return v }
+}
+type NonObj interface {
+    fn Eq(self, other Self) bool
+}
+type SubNonObj interface {
+    NonObj
+    fn Tag(self) int
+}
+fn TakeSub(x SubNonObj) {}
+
+=== diagnostics ===
+E0416
+
+  × cannot implement interface `ReadWriter` for `OnlyW`: missing implementation of superinterface `Reader`
+   ╭─[test.mink:2:6]
+ 1 │ package main
+ 2 │ type Reader interface {
+   ·      ───┬──
+   ·         ╰── superinterface defined here
+ 3 │     fn Read(self) int
+   ╰────
+    ╭─[test.mink:10:21]
+  9 │ type OnlyW struct {}
+ 10 │ impl ReadWriter for OnlyW {
+    ·                     ──┬──
+    ·                       ╰── superinterface `Reader` is not implemented for `OnlyW`
+ 11 │     fn Write(self, v int) int { return v }
+    ╰────
+  help: add `impl Reader for OnlyW { ... }`
+E0255
+
+  × interface `SubNonObj` cannot be used as a dynamic value type
+    ╭─[test.mink:20:14]
+ 19 │ }
+ 20 │ fn TakeSub(x SubNonObj) {}
+    ·              ────┬────
+    ·                  ╰── superinterface `NonObj` is not object-safe: method `Eq` mentions `Self` in its signature
+    ╰────
+  help: use a generic type parameter `[T SubNonObj]` for static dispatch instead

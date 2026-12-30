@@ -1,0 +1,66 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+fn Bad(a int) int {
+    _ = ast_param_count(a)
+    _ = ast_type_param_count(a)
+    _ = ast_field_attr_count(a, 0)
+    _ = ast_attr_key(a)
+    _ = ast_fn_body(a)
+    return 0
+}
+
+=== diagnostics ===
+E0276
+
+  × compile-time macro intrinsic `ast_param_count` can only be called inside a `macro`
+   ╭─[test.mink:4:9]
+ 3 │ fn Bad(a int) int {
+ 4 │     _ = ast_param_count(a)
+   ·         ───────┬───────
+   ·                ╰── not available at runtime
+ 5 │     _ = ast_type_param_count(a)
+   ╰────
+E0276
+
+  × compile-time macro intrinsic `ast_type_param_count` can only be called inside a `macro`
+   ╭─[test.mink:5:9]
+ 4 │     _ = ast_param_count(a)
+ 5 │     _ = ast_type_param_count(a)
+   ·         ──────────┬─────────
+   ·                   ╰── not available at runtime
+ 6 │     _ = ast_field_attr_count(a, 0)
+   ╰────
+E0276
+
+  × compile-time macro intrinsic `ast_field_attr_count` can only be called inside a `macro`
+   ╭─[test.mink:6:9]
+ 5 │     _ = ast_type_param_count(a)
+ 6 │     _ = ast_field_attr_count(a, 0)
+   ·         ──────────┬─────────
+   ·                   ╰── not available at runtime
+ 7 │     _ = ast_attr_key(a)
+   ╰────
+E0276
+
+  × compile-time macro intrinsic `ast_attr_key` can only be called inside a `macro`
+   ╭─[test.mink:7:9]
+ 6 │     _ = ast_field_attr_count(a, 0)
+ 7 │     _ = ast_attr_key(a)
+   ·         ──────┬─────
+   ·               ╰── not available at runtime
+ 8 │     _ = ast_fn_body(a)
+   ╰────
+E0276
+
+  × compile-time macro intrinsic `ast_fn_body` can only be called inside a `macro`
+   ╭─[test.mink:8:9]
+ 7 │     _ = ast_attr_key(a)
+ 8 │     _ = ast_fn_body(a)
+   ·         ─────┬─────
+   ·              ╰── not available at runtime
+ 9 │     return 0
+   ╰────

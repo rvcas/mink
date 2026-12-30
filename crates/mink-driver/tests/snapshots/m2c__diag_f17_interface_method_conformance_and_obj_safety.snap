@@ -1,0 +1,64 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Eq interface { fn Eq(self, other Self) bool }
+type Hash interface { fn Hash(self) int }
+type Mapper interface {
+    fn Map[U Eq](self, x U) U
+}
+type BadCount struct {}
+impl Mapper for BadCount {
+    fn Map(self, x int) int { return x }
+}
+type BadBounds struct {}
+impl Mapper for BadBounds {
+    fn Map[V Hash](self, x V) V { return x }
+}
+fn TakeDyn(m Mapper) {}
+
+=== diagnostics ===
+E0252
+
+  × method `Map` has 0 type parameter(s), but interface declares 1
+    ╭─[test.mink:9:8]
+  4 │ type Mapper interface {
+  5 │     fn Map[U Eq](self, x U) U
+    ·        ─┬─
+    ·         ╰── interface declares method here
+  6 │ }
+  7 │ type BadCount struct {}
+  8 │ impl Mapper for BadCount {
+  9 │     fn Map(self, x int) int { return x }
+    ·        ─┬─
+    ·         ╰── wrong number of type parameters
+ 10 │ }
+    ╰────
+E0252
+
+  × method `Map` type parameter `V` bounds do not match interface declaration
+   ╭─[test.mink:5:12]
+ 4 │ type Mapper interface {
+ 5 │     fn Map[U Eq](self, x U) U
+   ·            ┬
+   ·            ╰── interface declares bounds here
+ 6 │ }
+   ╰────
+    ╭─[test.mink:13:12]
+ 12 │ impl Mapper for BadBounds {
+ 13 │     fn Map[V Hash](self, x V) V { return x }
+    ·            ┬
+    ·            ╰── mismatched type parameter bounds
+ 14 │ }
+    ╰────
+E0255
+
+  × interface `Mapper` cannot be used as a dynamic value type
+    ╭─[test.mink:15:14]
+ 14 │ }
+ 15 │ fn TakeDyn(m Mapper) {}
+    ·              ───┬──
+    ·                 ╰── method `Map` has generic type parameters
+    ╰────
+  help: use a generic type parameter `[T Mapper]` for static dispatch instead

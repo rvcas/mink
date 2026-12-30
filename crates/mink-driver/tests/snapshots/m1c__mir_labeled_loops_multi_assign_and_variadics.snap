@@ -1,0 +1,167 @@
+---
+source: crates/mink-driver/tests/m1c.rs
+---
+=== source ===
+package main
+
+fn Pair() (int, int) {
+    return (10, 20)
+}
+
+fn Sum(nums ...int) int {
+    total := 0
+    for _, v := range nums {
+        total += v
+    }
+    return total
+}
+
+fn Run(xs []int) int {
+    a, b := Pair()
+    a, b = b, a
+    acc := Sum() + Sum(1, 2, 3) + Sum(xs...)
+    outer: for i := 0; i < 3; i += 1 {
+        for j := 0; j < 3; j += 1 {
+            if j == 1 {
+                continue outer
+            }
+            if i == 2 {
+                break outer
+            }
+            acc += i + j
+        }
+    }
+    return acc + a - b
+}
+
+=== mir ===
+fn Pair() -> (int, int) {
+  bb0:
+    %0 (_t0) = {10_int, 20_int}
+    return %0
+}
+
+fn Sum(%0 (nums): []int) -> int {
+  bb0:
+    %1 (total) = 0_int
+    %3 (_t3) = %0
+    %4 (_t4) = len(%3)
+    %5 (_t5) = 0_int
+    goto bb1
+  bb1:
+    %6 (_t6) = %5 < %4
+    branch %6 ? bb2 : bb3
+  bb2:
+    %2 (v) = %3[%5]
+    %7 (_t7) = %1 + %2
+    %1 (total) = %7
+    %8 (_t8) = %5 + 1_int
+    %5 (_t5) = %8
+    goto bb1
+  bb3:
+    return %1
+}
+
+fn Run(%0 (xs): []int) -> int {
+  bb0:
+    %30 (inl_Pair__t0) = {10_int, 20_int}
+    %7 (_t7) = %30
+    %6 (_t6) = %7
+    %1 (a) = %6.0
+    %2 (b) = %6.1
+    %9 (_t9) = %1
+    %1 (a) = %2
+    %2 (b) = %9
+    %10 (_t10) = slice_alloc(int, cap=0_int)
+    %31 (inl_Sum_nums) = %10
+    %32 (inl_Sum_total) = 0_int
+    %34 (inl_Sum__t3) = %31
+    %35 (inl_Sum__t4) = len(%34)
+    %36 (inl_Sum__t5) = 0_int
+    goto bb9
+  bb1:
+    %20 (_t20) = %4 < 3_int
+    branch %20 ? bb2 : bb4
+  bb2:
+    %5 (j) = 0_int
+    goto bb5
+  bb3:
+    %27 (_t27) = %4 + 1_int
+    %4 (i) = %27
+    goto bb1
+  bb4:
+    %28 (_t28) = %3 + %1
+    %29 (_t29) = %28 - %2
+    return %29
+  bb5:
+    %21 (_t21) = %5 < 3_int
+    branch %21 ? bb6 : bb3
+  bb6:
+    %22 (_t22) = %5 == 1_int
+    branch %22 ? bb3 : bb7
+  bb7:
+    %23 (_t23) = %4 == 2_int
+    branch %23 ? bb4 : bb8
+  bb8:
+    %24 (_t24) = %4 + %5
+    %25 (_t25) = %3 + %24
+    %3 (acc) = %25
+    %26 (_t26) = %5 + 1_int
+    %5 (j) = %26
+    goto bb5
+  bb9:
+    %37 (inl_Sum__t6) = %36 < %35
+    branch %37 ? bb10 : bb11
+  bb10:
+    %33 (inl_Sum_v) = %34[%36]
+    %38 (inl_Sum__t7) = %32 + %33
+    %32 (inl_Sum_total) = %38
+    %39 (inl_Sum__t8) = %36 + 1_int
+    %36 (inl_Sum__t5) = %39
+    goto bb9
+  bb11:
+    %11 (_t11) = %32
+    %12 (_t12) = slice_alloc(int, cap=3_int)
+    %13 (_t13) = slice_append(%12, 1_int)
+    %14 (_t14) = slice_append(%13, 2_int)
+    %15 (_t15) = slice_append(%14, 3_int)
+    %40 (inl_Sum_nums) = %15
+    %41 (inl_Sum_total) = 0_int
+    %43 (inl_Sum__t3) = %40
+    %44 (inl_Sum__t4) = len(%43)
+    %45 (inl_Sum__t5) = 0_int
+    goto bb12
+  bb12:
+    %46 (inl_Sum__t6) = %45 < %44
+    branch %46 ? bb13 : bb14
+  bb13:
+    %42 (inl_Sum_v) = %43[%45]
+    %47 (inl_Sum__t7) = %41 + %42
+    %41 (inl_Sum_total) = %47
+    %48 (inl_Sum__t8) = %45 + 1_int
+    %45 (inl_Sum__t5) = %48
+    goto bb12
+  bb14:
+    %17 (_t17) = %11 + %41
+    %49 (inl_Sum_nums) = %0
+    %50 (inl_Sum_total) = 0_int
+    %52 (inl_Sum__t3) = %49
+    %53 (inl_Sum__t4) = len(%52)
+    %54 (inl_Sum__t5) = 0_int
+    goto bb15
+  bb15:
+    %55 (inl_Sum__t6) = %54 < %53
+    branch %55 ? bb16 : bb17
+  bb16:
+    %51 (inl_Sum_v) = %52[%54]
+    %56 (inl_Sum__t7) = %50 + %51
+    %50 (inl_Sum_total) = %56
+    %57 (inl_Sum__t8) = %54 + 1_int
+    %54 (inl_Sum__t5) = %57
+    goto bb15
+  bb17:
+    %19 (_t19) = %17 + %50
+    %3 (acc) = %19
+    %4 (i) = 0_int
+    goto bb1
+}

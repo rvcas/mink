@@ -1,0 +1,109 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+
+type Eq interface {
+    fn Eq(self, other Self) bool
+}
+
+type Hash interface {
+    fn Hash(self) int
+}
+
+type Reader interface {
+    fn Read(*self) int
+}
+
+type Writer interface {
+    fn Write(*self, v int) int
+}
+
+type ReadWriter interface {
+    Reader
+    Writer
+    fn Flush(*self) int
+}
+
+type Box[T] struct {
+    Val T
+}
+
+type Functor interface {
+    type Item
+    fn Map[U](self, f fn(Self.Item) U) U
+}
+
+impl[T] Box[T] {
+    fn Transform[U Eq + Hash](self, f fn(T) U) U {
+        return f(self.Val)
+    }
+}
+
+fn UseAll[T Eq + Hash, U, V Reader + Writer](a T, b U, c V) bool {
+    _ = b
+    _ = c
+    return a.Eq(a) && a.Hash() > 0
+}
+
+fn Calls(b Box[int], f fn(int) string) {
+    _ = b.Transform[string](f)
+    _ = int.Default()
+    _ = Self.Default()
+}
+
+=== ast ===
+Package main
+  Interface Eq
+    Func Eq(self, other Self) -> bool
+  Interface Hash
+    Func Hash(self) -> int
+  Interface Reader
+    Func Read(*self) -> int
+  Interface Writer
+    Func Write(*self, v int) -> int
+  Interface ReadWriter
+    Embed Reader
+    Embed Writer
+    Func Flush(*self) -> int
+  Struct Box[T]
+    Val T
+  Interface Functor
+    AssocType Item
+    Func Map[U](self, f fn(Self.Item) U) -> U
+  Impl[T] Box[T]
+    Func Transform[U Eq + Hash](self, f fn(T) U) -> U
+      Block
+        Return
+          Call
+            Ident(f)
+            Field(.Val)
+              Self
+  Func UseAll[T Eq + Hash, U, V Reader + Writer](a T, b U, c V) -> bool
+    Block
+      Assign _
+        Ident(b)
+      Assign _
+        Ident(c)
+      Return
+        Binary(&&)
+          MethodCall(.Eq)
+            Ident(a)
+            Ident(a)
+          Binary(>)
+            MethodCall(.Hash)
+              Ident(a)
+            Int(0)
+  Func Calls(b Box[int], f fn(int) string)
+    Block
+      Assign _
+        MethodCall(.Transform[string])
+          Ident(b)
+          Ident(f)
+      Assign _
+        MethodCall(.Default)
+          Ident(int)
+      Assign _
+        MethodCall(.Default)
+          SelfType

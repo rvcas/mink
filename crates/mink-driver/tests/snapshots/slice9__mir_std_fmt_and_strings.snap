@@ -25,7 +25,7 @@ fn Greet(p Point) string {
 }
 
 === mir ===
-fn Point__String(%0 (self): struct#0) -> string {
+fn __impl_pkg_Nstd_Sfmt_NStringer__Point__String(%0 (self): struct#0) -> string {
   bb0:
     %1 (_t1) = str("(%d,%d)")
     %2 (_t2) = slice_alloc(string, cap=2_int)
@@ -41,31 +41,31 @@ fn Greet(%0 (p): struct#0) -> string {
   bb0:
     %3 (_t3) = str("a,b")
     %4 (_t4) = str(",")
-    %5 = call strings__Split(%3, %4) -> bb1
+    %5 = call __pkg_std_Sstrings__Split(%3, %4) -> bb1
   bb1:
     %1 (parts) = %5
     %6 (_t6) = str("-")
-    %7 = call strings__Join(%1, %6) -> bb2
+    %7 = call __pkg_std_Sstrings__Join(%1, %6) -> bb2
   bb2:
     %2 (joined) = %7
     %8 (_t8) = str("%s:%v")
     %9 (_t9) = slice_alloc(string, cap=2_int)
     %10 (_t10) = slice_append(%9, %2)
-    %14 (inl_Point__String_self) = %0
-    %15 (inl_Point__String__t1) = str("(%d,%d)")
-    %16 (inl_Point__String__t2) = slice_alloc(string, cap=2_int)
-    %17 (inl_Point__String__t3) = __mink_fmt_int(%14.0)
-    %18 (inl_Point__String__t4) = slice_append(%16, %17)
-    %19 (inl_Point__String__t5) = __mink_fmt_int(%14.1)
-    %20 (inl_Point__String__t6) = slice_append(%18, %19)
-    %21 (inl_Point__String__t7) = __mink_fmt_sprintf(%15, %20)
+    %14 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String_self) = %0
+    %15 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t1) = str("(%d,%d)")
+    %16 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t2) = slice_alloc(string, cap=2_int)
+    %17 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t3) = __mink_fmt_int(%14.0)
+    %18 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t4) = slice_append(%16, %17)
+    %19 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t5) = __mink_fmt_int(%14.1)
+    %20 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t6) = slice_append(%18, %19)
+    %21 (inl___impl_pkg_Nstd_Sfmt_NStringer__Point__String__t7) = __mink_fmt_sprintf(%15, %20)
     %11 (_t11) = %21
     %12 (_t12) = slice_append(%10, %11)
     %13 (_t13) = __mink_fmt_sprintf(%8, %12)
     return %13
 }
 
-fn strings__Split(%0 (s): string, %1 (sep): string) -> []string {
+fn __pkg_std_Sstrings__Split(%0 (s): string, %1 (sep): string) -> []string {
   bb0:
     %8 (_t8) = slice_alloc(string, cap=0_int)
     %2 (out) = %8
@@ -121,7 +121,7 @@ fn strings__Split(%0 (s): string, %1 (sep): string) -> []string {
     goto bb6
 }
 
-fn strings__Join(%0 (parts): []string, %1 (sep): string) -> string {
+fn __pkg_std_Sstrings__Join(%0 (parts): []string, %1 (sep): string) -> string {
   bb0:
     %4 (_t4) = len(%0)
     %5 (_t5) = %4 == 0_int

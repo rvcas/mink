@@ -1,0 +1,394 @@
+---
+source: crates/mink-driver/tests/m2b.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+type MyPoint Point
+
+type Val enum {
+    Int(int)
+    Str(string)
+}
+
+fn BadPatterns(
+    n int,
+    b u8,
+    s string,
+    t (int, int),
+    u (),
+    p Point,
+    mp MyPoint,
+    opt Option[int],
+    v Val,
+) {
+    match n {
+        "str" => {}
+        (1, 2) => {}
+        18446744073709551615 => {}
+        10..5 => {}
+        5..5 => {}
+        10..=5 => {}
+        x if 42 => {
+            _ = x
+        }
+        _ => {}
+    }
+    match b {
+        300 => {}
+        0..256 => {}
+        0..=256 => {}
+        -1..=5 => {}
+        'a'..='中' => {}
+        _ => {}
+    }
+    match s {
+        0..=10 => {}
+        _ => {}
+    }
+    match t {
+        (a, b, c) => {
+            _ = (a, b, c)
+        }
+        (x, x) => {
+            _ = x
+        }
+        _ => {}
+    }
+    match u {
+        (a,) => {
+            _ = a
+        }
+        _ => {}
+    }
+    match p {
+        Point{X: 1} => {}
+        Point{X: 1, X: 2, Y: 3} => {}
+        Point{X: 1, Z: 2, ..} => {}
+        Point{X, Y: X} => {
+            _ = X
+        }
+        Unknown{X: 1} => {}
+        _ => {}
+    }
+    match mp {
+        Point{X: 1, Y: 2} => {}
+        _ => {}
+    }
+    match opt {
+        Some(x) | None => {
+            _ = x
+        }
+        _ => {}
+    }
+    match v {
+        Val{..} => {}
+        Val.Int(x) | Val.Str(x) => {
+            _ = x
+        }
+        Val.Int(a) | Val.Str(b) => {
+            _ = a
+        }
+        _ => {}
+    }
+    match 'a' {
+        'z'..='a' => {}
+        _ => {}
+    }
+}
+
+=== diagnostics ===
+E0206
+
+  × mismatched pattern type: expected `int`, found `string`
+    ╭─[test.mink:27:9]
+ 26 │     match n {
+ 27 │         "str" => {}
+    ·         ──┬──
+    ·           ╰── expected `int`
+ 28 │         (1, 2) => {}
+    ╰────
+E0206
+
+  × mismatched pattern type: expected `int`, found tuple pattern
+    ╭─[test.mink:28:9]
+ 27 │         "str" => {}
+ 28 │         (1, 2) => {}
+    ·         ───┬──
+    ·            ╰── expected `int`
+ 29 │         18446744073709551615 => {}
+    ╰────
+E0412
+
+  × integer literal pattern `18446744073709551615` is out of range for type `int` (-9223372036854775808..=9223372036854775807)
+    ╭─[test.mink:29:9]
+ 28 │         (1, 2) => {}
+ 29 │         18446744073709551615 => {}
+    ·         ──────────┬─────────
+    ·                   ╰── must be in `-9223372036854775808..=9223372036854775807`
+ 30 │         10..5 => {}
+    ╰────
+E0411
+
+  × inverted range pattern: lower bound `10` is greater than upper bound `5`
+    ╭─[test.mink:30:9]
+ 29 │         18446744073709551615 => {}
+ 30 │         10..5 => {}
+    ·         ──┬──
+    ·           ╰── lower bound exceeds upper bound
+ 31 │         5..5 => {}
+    ╰────
+E0411
+
+  × empty range pattern: exclusive range `5..5` matches no values
+    ╭─[test.mink:31:9]
+ 30 │         10..5 => {}
+ 31 │         5..5 => {}
+    ·         ──┬─
+    ·           ╰── empty range
+ 32 │         10..=5 => {}
+    ╰────
+  help: use `5..=5` or `5` to match a single value
+E0411
+
+  × inverted range pattern: lower bound `10` is greater than upper bound `5`
+    ╭─[test.mink:32:9]
+ 31 │         5..5 => {}
+ 32 │         10..=5 => {}
+    ·         ───┬──
+    ·            ╰── lower bound exceeds upper bound
+ 33 │         x if 42 => {
+    ╰────
+E0207
+
+  × `match` guard condition must be `bool`, found `{integer}`
+    ╭─[test.mink:33:14]
+ 32 │         10..=5 => {}
+ 33 │         x if 42 => {
+    ·              ─┬
+    ·               ╰── expected `bool`, found `{integer}`
+ 34 │             _ = x
+    ╰────
+E0412
+
+  × integer literal pattern `300` is out of range for type `u8` (0..=255)
+    ╭─[test.mink:39:9]
+ 38 │     match b {
+ 39 │         300 => {}
+    ·         ─┬─
+    ·          ╰── must be in `0..=255`
+ 40 │         0..256 => {}
+    ╰────
+E0412
+
+  × range pattern bound `256` is out of range for type `u8` (0..=255)
+    ╭─[test.mink:40:12]
+ 39 │         300 => {}
+ 40 │         0..256 => {}
+    ·            ─┬─
+    ·             ╰── must be in `0..=255`
+ 41 │         0..=256 => {}
+    ╰────
+E0412
+
+  × range pattern bound `256` is out of range for type `u8` (0..=255)
+    ╭─[test.mink:41:13]
+ 40 │         0..256 => {}
+ 41 │         0..=256 => {}
+    ·             ─┬─
+    ·              ╰── must be in `0..=255`
+ 42 │         -1..=5 => {}
+    ╰────
+E0412
+
+  × range pattern bound `-1` is out of range for type `u8` (0..=255)
+    ╭─[test.mink:42:9]
+ 41 │         0..=256 => {}
+ 42 │         -1..=5 => {}
+    ·         ─┬
+    ·          ╰── must be in `0..=255`
+ 43 │         'a'..='中' => {}
+    ╰────
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+    ╭─[test.mink:43:15]
+ 42 │         -1..=5 => {}
+ 43 │         'a'..='中' => {}
+    ·               ──┬─
+    ·                 ╰── value 20013 exceeds maximum `255` for `u8`
+ 44 │         _ => {}
+    ╰────
+E0206
+
+  × mismatched pattern type: expected `string`, found `{integer}`
+    ╭─[test.mink:47:9]
+ 46 │     match s {
+ 47 │         0..=10 => {}
+    ·         ───┬──
+    ·            ╰── expected `string`
+ 48 │         _ => {}
+    ╰────
+E0406
+
+  × mismatched tuple pattern arity: expected 2 element(s), found 3
+    ╭─[test.mink:51:9]
+ 50 │     match t {
+ 51 │         (a, b, c) => {
+    ·         ────┬────
+    ·             ╰── expected 2 element(s)
+ 52 │             _ = (a, b, c)
+    ╰────
+E0408
+
+  × identifier `x` is bound more than once in the same pattern
+    ╭─[test.mink:54:13]
+ 53 │         }
+ 54 │         (x, x) => {
+    ·          ┬  ┬
+    ·          │  ╰── bound more than once in this pattern
+    ·          ╰── first binding here
+ 55 │             _ = x
+    ╰────
+E0406
+
+  × mismatched tuple pattern arity: expected 0 element(s), found 1
+    ╭─[test.mink:60:9]
+ 59 │     match u {
+ 60 │         (a,) => {
+    ·         ──┬─
+    ·           ╰── expected 0 element(s)
+ 61 │             _ = a
+    ╰────
+E0407
+
+  × pattern does not mention field(s) of `Point`: `Y`
+    ╭─[test.mink:66:9]
+ 65 │     match p {
+ 66 │         Point{X: 1} => {}
+    ·         ─────┬─────
+    ·              ╰── missing field(s): `Y`
+ 67 │         Point{X: 1, X: 2, Y: 3} => {}
+    ╰────
+  help: add the missing field(s) or `..` to ignore remaining fields
+E0227
+
+  × duplicate field `X` in struct pattern
+    ╭─[test.mink:67:21]
+ 66 │         Point{X: 1} => {}
+ 67 │         Point{X: 1, X: 2, Y: 3} => {}
+    ·               ┬     ┬
+    ·               │     ╰── duplicate field
+    ·               ╰── first mentioned here
+ 68 │         Point{X: 1, Z: 2, ..} => {}
+    ╰────
+E0228
+
+  × struct `Point` has no field named `Z`
+    ╭─[test.mink:68:21]
+ 67 │         Point{X: 1, X: 2, Y: 3} => {}
+ 68 │         Point{X: 1, Z: 2, ..} => {}
+    ·                     ┬
+    ·                     ╰── unknown field
+ 69 │         Point{X, Y: X} => {
+    ╰────
+E0408
+
+  × identifier `X` is bound more than once in the same pattern
+    ╭─[test.mink:69:21]
+ 68 │         Point{X: 1, Z: 2, ..} => {}
+ 69 │         Point{X, Y: X} => {
+    ·               ┬     ┬
+    ·               │     ╰── bound more than once in this pattern
+    ·               ╰── first binding here
+ 70 │             _ = X
+    ╰────
+E0226
+
+  × unknown struct `Unknown`
+    ╭─[test.mink:72:9]
+ 71 │         }
+ 72 │         Unknown{X: 1} => {}
+    ·         ───┬───
+    ·            ╰── struct not found in this scope
+ 73 │         _ => {}
+    ╰────
+E0206
+
+  × mismatched pattern type: expected `MyPoint`, found `Point`
+    ╭─[test.mink:76:9]
+ 75 │     match mp {
+ 76 │         Point{X: 1, Y: 2} => {}
+    ·         ────────┬────────
+    ·                 ╰── expected `MyPoint`
+ 77 │         _ => {}
+    ╰────
+E0409
+
+  × variable `x` is not bound in all OR-pattern alternatives
+    ╭─[test.mink:80:19]
+ 79 │     match opt {
+ 80 │         Some(x) | None => {
+    ·              ┬    ──┬─
+    ·              │      ╰── pattern does not bind `x`
+    ·              ╰── `x` is bound here
+ 81 │             _ = x
+    ╰────
+E0206
+
+  × cannot use struct pattern on enum `Val`
+    ╭─[test.mink:86:9]
+ 85 │     match v {
+ 86 │         Val{..} => {}
+    ·         ─┬─
+    ·          ╰── expected a struct type
+ 87 │         Val.Int(x) | Val.Str(x) => {
+    ╰────
+E0410
+
+  × variable `x` has type `int` in one alternative, but `string` in another
+    ╭─[test.mink:87:30]
+ 86 │         Val{..} => {}
+ 87 │         Val.Int(x) | Val.Str(x) => {
+    ·                 ┬            ┬
+    ·                 │            ╰── expected `int`, found `string`
+    ·                 ╰── first bound with type `int` here
+ 88 │             _ = x
+    ╰────
+E0409
+
+  × variable `a` is not bound in all OR-pattern alternatives
+    ╭─[test.mink:90:22]
+ 89 │         }
+ 90 │         Val.Int(a) | Val.Str(b) => {
+    ·                 ┬    ─────┬────
+    ·                 │         ╰── pattern does not bind `a`
+    ·                 ╰── `a` is bound here
+ 91 │             _ = a
+    ╰────
+E0409
+
+  × variable `b` is not bound in all OR-pattern alternatives
+    ╭─[test.mink:90:30]
+ 89 │         }
+ 90 │         Val.Int(a) | Val.Str(b) => {
+    ·         ─────┬────           ┬
+    ·              │               ╰── `b` is not bound in all alternatives
+    ·              ╰── missing `b` in this alternative
+ 91 │             _ = a
+    ╰────
+E0411
+
+  × inverted range pattern: lower bound `'z'` is greater than upper bound `'a'`
+    ╭─[test.mink:96:9]
+ 95 │     match 'a' {
+ 96 │         'z'..='a' => {}
+    ·         ────┬────
+    ·             ╰── lower bound exceeds upper bound
+ 97 │         _ => {}
+    ╰────

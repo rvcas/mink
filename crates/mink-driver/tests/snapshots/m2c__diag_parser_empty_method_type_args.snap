@@ -1,0 +1,21 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type S struct {}
+fn Bad(s S) {
+    _ = s.Map[](1)
+}
+
+=== diagnostics ===
+E0132
+
+  × expected at least one type argument
+   ╭─[test.mink:4:14]
+ 3 │ fn Bad(s S) {
+ 4 │     _ = s.Map[](1)
+   ·              ─┬
+   ·               ╰── type argument list cannot be empty
+ 5 │ }
+   ╰────

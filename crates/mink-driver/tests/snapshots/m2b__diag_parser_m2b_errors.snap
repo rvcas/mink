@@ -1,0 +1,152 @@
+---
+source: crates/mink-driver/tests/m2b.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X int
+    Y int
+}
+
+fn BadParse(x int, p Point) {
+    match p {
+        Point{.., X: 1} => {}
+        Point{.., ..} => {}
+        Point{...} => {}
+        Point[int] => {}
+    }
+    match x {
+        ..10 => {}
+        10.. => {}
+        1..2..3 => {}
+        "a".."z" => {}
+        true..=false => {}
+        a if => {}
+    }
+}
+
+=== diagnostics ===
+E0132
+
+  × `..` rest pattern must be the final item in a struct pattern
+    ╭─[test.mink:10:15]
+  9 │     match p {
+ 10 │         Point{.., X: 1} => {}
+    ·               ─┬  ┬
+    ·                │  ╰── field pattern follows `..`
+    ·                ╰── `..` must come last
+ 11 │         Point{.., ..} => {}
+    ╰────
+E0132
+
+  × duplicate `..` rest pattern in struct pattern
+    ╭─[test.mink:11:19]
+ 10 │         Point{.., X: 1} => {}
+ 11 │         Point{.., ..} => {}
+    ·               ─┬  ─┬
+    ·                │   ╰── duplicate `..`
+    ·                ╰── first `..` here
+ 12 │         Point{...} => {}
+    ╰────
+E0132
+
+  × expected `..` rest pattern in struct pattern, found `...`
+    ╭─[test.mink:12:15]
+ 11 │         Point{.., ..} => {}
+ 12 │         Point{...} => {}
+    ·               ─┬─
+    ·                ╰── use `..` to ignore remaining fields
+ 13 │         Point[int] => {}
+    ╰────
+E0132
+
+  × expected `{` after type arguments in struct pattern, found `=>`
+    ╭─[test.mink:13:20]
+ 12 │         Point{...} => {}
+ 13 │         Point[int] => {}
+    ·                    ─┬
+    ·                     ╰── expected `{`
+ 14 │     }
+    ╰────
+E0133
+
+  × open-ended range patterns are not supported; specify both lower and upper bounds
+    ╭─[test.mink:16:9]
+ 15 │     match x {
+ 16 │         ..10 => {}
+    ·         ─┬
+    ·          ╰── missing lower bound
+ 17 │         10.. => {}
+    ╰────
+E0133
+
+  × expected upper bound after `..` in range pattern
+    ╭─[test.mink:17:11]
+ 16 │         ..10 => {}
+ 17 │         10.. => {}
+    ·           ─┬
+    ·            ╰── missing upper bound
+ 18 │         1..2..3 => {}
+    ╰────
+E0133
+
+  × chained range patterns are not allowed
+    ╭─[test.mink:18:13]
+ 17 │         10.. => {}
+ 18 │         1..2..3 => {}
+    ·             ─┬
+    ·              ╰── unexpected range operator
+ 19 │         "a".."z" => {}
+    ╰────
+E0133
+
+  × range pattern bounds must be integer or rune literals
+    ╭─[test.mink:19:9]
+ 18 │         1..2..3 => {}
+ 19 │         "a".."z" => {}
+    ·         ─┬─
+    ·          ╰── invalid range lower bound
+ 20 │         true..=false => {}
+    ╰────
+E0133
+
+  × range pattern bounds must be integer or rune literals
+    ╭─[test.mink:19:14]
+ 18 │         1..2..3 => {}
+ 19 │         "a".."z" => {}
+    ·              ─┬─
+    ·               ╰── invalid range upper bound
+ 20 │         true..=false => {}
+    ╰────
+E0133
+
+  × range pattern bounds must be integer or rune literals
+    ╭─[test.mink:20:9]
+ 19 │         "a".."z" => {}
+ 20 │         true..=false => {}
+    ·         ──┬─
+    ·           ╰── invalid range lower bound
+ 21 │         a if => {}
+    ╰────
+E0133
+
+  × range pattern bounds must be integer or rune literals
+    ╭─[test.mink:20:16]
+ 19 │         "a".."z" => {}
+ 20 │         true..=false => {}
+    ·                ──┬──
+    ·                  ╰── invalid range upper bound
+ 21 │         a if => {}
+    ╰────
+E0134
+
+  × expected guard expression after `if` in match arm
+    ╭─[test.mink:21:14]
+ 20 │         true..=false => {}
+ 21 │         a if => {}
+    ·           ─┬ ─┬
+    ·            │  ╰── expected guard expression
+    ·            ╰── guard starts here
+ 22 │     }
+    ╰────

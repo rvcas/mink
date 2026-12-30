@@ -1,0 +1,25 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro BadReturn(item Ast) Ast {
+    return ast_parse_expr("1")
+}
+
+#[BadReturn]
+fn Target() {}
+
+=== diagnostics ===
+E0272
+
+  × attribute macro `#[BadReturn]` must return declarations via `ast_parse_decls` or the input `item`
+   ╭─[test.mink:8:1]
+ 7 │ 
+ 8 │ #[BadReturn]
+   · ──────┬─────
+   ·       ╰── expected declarations AST
+ 9 │ fn Target() {}
+   ╰────

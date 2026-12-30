@@ -1,0 +1,98 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro AddVersion(item Ast) Ast {
+    name := ast_name(item)
+    n := ast_field_count(item)
+    body := ""
+    i := 0
+    for i < n {
+        body = body + "    " + ast_field_name(item, i) + " " + ast_field_type(item, i) + "\n"
+        i = i + 1
+    }
+    body = body + "    Version int\n"
+    return ast_parse_decls("#[derive(Clone, Eq)]\ntype " + name + " struct {\n" + body + "}")
+}
+
+#[AddVersion]
+type Record struct {
+    Id int
+}
+
+fn Main() int {
+    r := Record{Id: 7, Version: 1}
+    c := r.Clone()
+    if r.Eq(&c) {
+        return c.Id + c.Version
+    }
+    return 0
+}
+
+=== expanded_ast ===
+Package main
+  Struct Record
+    Id int
+    Version int
+  Impl Record
+    Func Clone(*self) -> Record
+      Block
+        Return
+          StructLit Record
+            Field Id
+              Field(.Id)
+                Self
+            Field Version
+              Field(.Version)
+                Self
+  Impl Record
+    Func Eq(*self, other *Record) -> bool
+      Block
+        If
+          Binary(!=)
+            Field(.Id)
+              Self
+            Field(.Id)
+              Ident(other)
+          Block
+            Return
+              Bool(false)
+        If
+          Binary(!=)
+            Field(.Version)
+              Self
+            Field(.Version)
+              Ident(other)
+          Block
+            Return
+              Bool(false)
+        Return
+          Bool(true)
+  Func Main() -> int
+    Block
+      ShortVarDecl r
+        StructLit Record
+          Field Id
+            Int(7)
+          Field Version
+            Int(1)
+      ShortVarDecl c
+        MethodCall(.Clone)
+          Ident(r)
+      If
+        MethodCall(.Eq)
+          Ident(r)
+          Unary(&)
+            Ident(c)
+        Block
+          Return
+            Binary(+)
+              Field(.Id)
+                Ident(c)
+              Field(.Version)
+                Ident(c)
+      Return
+        Int(0)

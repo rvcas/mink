@@ -3,3 +3,4 @@
 *.a
 *.snap.new
 .DS_Store
+/.agents/

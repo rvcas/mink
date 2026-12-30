@@ -1,0 +1,24 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+extern "C" fn definitely_missing_mink_c_sym_xyz() i32
+
+fn Run() i32 {
+    return definitely_missing_mink_c_sym_xyz()
+}
+
+=== diagnostics ===
+E0314
+
+  × unresolved extern "C" symbol `definitely_missing_mink_c_sym_xyz` in JIT mode
+   ╭─[test.mink:3:15]
+ 2 │ 
+ 3 │ extern "C" fn definitely_missing_mink_c_sym_xyz() i32
+   ·               ────────────────┬────────────────
+   ·                               ╰── symbol not found in linked libraries or host process
+ 4 │ 
+   ╰────
+  help: add `#[link(name = "...")]` or verify the C symbol name / `#[link_name = "..."]`

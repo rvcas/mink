@@ -209,6 +209,15 @@ impl DiagnosticBag {
         self.diagnostics.push(diagnostic);
     }
 
+    pub fn insert(&mut self, index: usize, diagnostic: Diagnostic) {
+        self.diagnostics.insert(index, diagnostic);
+    }
+
+    pub fn drain_from(&mut self, index: usize) -> Vec<Diagnostic> {
+        let idx = index.min(self.diagnostics.len());
+        self.diagnostics.drain(idx..).collect()
+    }
+
     pub fn extend(&mut self, other: Self) {
         self.diagnostics.extend(other.diagnostics);
     }
@@ -233,6 +242,10 @@ impl DiagnosticBag {
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    pub fn into_diagnostics(self) -> Vec<Diagnostic> {
+        self.diagnostics
     }
 
     /// Renders all diagnostics using miette's deterministic, colorless Unicode theme

@@ -1,0 +1,89 @@
+---
+source: crates/mink-driver/tests/m2a.rs
+---
+=== source ===
+package main
+
+type UserId int
+type AliasId = UserId
+
+fn MakeTailSlice() []string {
+    var big [100]string = ["ok"; 100]
+    return big[70:80]
+}
+
+fn Run(a AliasId) int {
+    u := a + 1
+    arr := [3]int{10, 20, 30}
+    rep := [7; 4]
+    sum := 0
+    for i, v := range arr {
+        sum += i + v
+    }
+    eq := arr == [3]int{10, 20, 30}
+    if eq {
+        sum += len(rep) + cap(arr) + int(u)
+    }
+    return sum
+}
+
+=== mir ===
+fn MakeTailSlice() -> []string {
+  bb0:
+    %0 (big) = heap_alloc(size=1600, align=8, ptr_bits=0x5555555555555555, ext_words=3)
+    %1 (_t1) = str("ok")
+    %2 (_t2) = %1
+    %0 (big) = [%2; 100]
+    %3 (_t3) = slice_sub(%0[70_int:80_int])
+    return %3
+}
+
+fn Run(%0 (a): newtype#0) -> int {
+  bb0:
+    %8 (_t8) = %0 + 1_newtype#0
+    %2 (arr) = {10_int, 20_int, 30_int}
+    %4 (sum) = 0_int
+    %9 (_t9) = %2
+    %11 (_t11) = 0_int
+    goto bb1
+  bb1:
+    %12 (_t12) = %11 < 3_int
+    branch %12 ? bb2 : bb3
+  bb2:
+    %6 (v) = %9[%11]
+    %13 (_t13) = %11 + %6
+    %14 (_t14) = %4 + %13
+    %4 (sum) = %14
+    %15 (_t15) = %11 + 1_int
+    %11 (_t11) = %15
+    goto bb1
+  bb3:
+    %16 (_t16) = {10_int, 20_int, 30_int}
+    %17 (_t17) = %2
+    %18 (_t18) = %16
+    %19 (_t19) = true
+    %20 (_t20) = 0_int
+    goto bb4
+  bb4:
+    %21 (_t21) = %20 < 3_int
+    branch %21 ? bb5 : bb8
+  bb5:
+    %22 (_t22) = %17[%20] == %18[%20]
+    branch %22 ? bb7 : bb6
+  bb6:
+    %19 (_t19) = false
+    goto bb8
+  bb7:
+    %23 (_t23) = %20 + 1_int
+    %20 (_t20) = %23
+    goto bb4
+  bb8:
+    branch %19 ? bb9 : bb10
+  bb9:
+    %27 (_t27) = 7_int + %8
+    %28 (_t28) = %4 + %27
+    %4 (sum) = %28
+    goto bb10
+  bb10:
+    return %4
+}

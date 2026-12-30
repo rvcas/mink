@@ -1,0 +1,41 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+fn Empty[]() {}
+fn MissingPlus[T Eq Clone](x T) {}
+fn TrailingPlus[T Eq +](x T) {}
+
+=== diagnostics ===
+E0136
+
+  × expected at least one type parameter
+   ╭─[test.mink:2:9]
+ 1 │ package main
+ 2 │ fn Empty[]() {}
+   ·         ─┬
+   ·          ╰── type parameter list cannot be empty
+ 3 │ fn MissingPlus[T Eq Clone](x T) {}
+   ╰────
+E0136
+
+  × expected `+`, `,`, or `]` after type parameter bound, found identifier
+   ╭─[test.mink:3:21]
+ 2 │ fn Empty[]() {}
+ 3 │ fn MissingPlus[T Eq Clone](x T) {}
+   ·                     ──┬──
+   ·                       ╰── expected `+`, `,`, or `]`
+ 4 │ fn TrailingPlus[T Eq +](x T) {}
+   ╰────
+  help: combine multiple bounds with `+`, e.g. `T Eq + Clone`
+E0136
+
+  × expected interface bound after `+`
+   ╭─[test.mink:4:22]
+ 3 │ fn MissingPlus[T Eq Clone](x T) {}
+ 4 │ fn TrailingPlus[T Eq +](x T) {}
+   ·                      ┬
+   ·                      ╰── trailing `+` without a bound
+   ╰────
+  help: combine multiple bounds with `+`, e.g. `T Eq + Clone`

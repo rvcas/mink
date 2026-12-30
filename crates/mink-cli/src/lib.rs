@@ -1,13 +1,15 @@
 pub mod cmd;
 
 use std::fs;
-use std::io::Stderr;
+use std::io::{Stderr, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mink_driver::CompileOutput;
+use mink_diagnostics::DiagnosticBag;
+use mink_driver::{CompileOutput, OptLevel};
+use mink_span::SourceMap;
 use mink_status::{ColorMode, Reporter, Verbosity};
 
 /// Color output preference for Mink CLI diagnostics and status reporting.
@@ -27,6 +29,49 @@ impl From<ColorChoice> for ColorMode {
             ColorChoice::Never => Self::Never,
         }
     }
+}
+
+/// CLI optimization level argument (`-O 0|1|2|s`).
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptLevelArg {
+    #[value(name = "0")]
+    O0,
+    #[value(name = "1")]
+    O1,
+    #[value(name = "2")]
+    O2,
+    #[value(name = "s")]
+    Os,
+}
+
+impl From<OptLevelArg> for OptLevel {
+    fn from(value: OptLevelArg) -> Self {
+        match value {
+            OptLevelArg::O0 => Self::O0,
+            OptLevelArg::O1 => Self::O1,
+            OptLevelArg::O2 => Self::O2,
+            OptLevelArg::Os => Self::Os,
+        }
+    }
+}
+
+/// Resolves `--release` and `-O <level>` flags into the effective [`OptLevel`].
+pub fn resolve_opt_level(release: bool, opt_level: Option<OptLevelArg>) -> OptLevel {
+    if release {
+        OptLevel::O2
+    } else {
+        opt_level.map_or(OptLevel::O0, OptLevel::from)
+    }
+}
+
+/// Artifact kind emitted by `mink build --emit <kind>`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmitKind {
+    #[default]
+    Exe,
+    Obj,
+    Clif,
+    Mir,
 }
 
 /// The Mink programming language compiler CLI.
@@ -70,12 +115,43 @@ pub enum Command {
 }
 
 /// Shared execution context passed to every CLI subcommand.
-pub struct Context {
-    pub reporter: Reporter<Stderr>,
+pub struct Context<W: Write = Stderr> {
+    pub reporter: Reporter<W>,
     pub started: Instant,
+    diag_capture: Option<String>,
 }
 
-impl Context {
+impl Context<Stderr> {
+    pub fn stderr(verbosity: Verbosity, color: ColorMode) -> Self {
+        Self {
+            reporter: Reporter::stderr(verbosity, color),
+            started: Instant::now(),
+            diag_capture: None,
+        }
+    }
+}
+
+impl Context<Vec<u8>> {
+    /// Creates an in-memory CLI execution context capturing both status lines
+    /// and rendered `miette` diagnostics for zero-spawn in-process tests.
+    pub fn captured(verbosity: Verbosity) -> Self {
+        Self {
+            reporter: Reporter::new(Vec::new(), verbosity, false),
+            started: Instant::now(),
+            diag_capture: Some(String::new()),
+        }
+    }
+
+    pub fn captured_diagnostics(&self) -> &str {
+        self.diag_capture.as_deref().unwrap_or("")
+    }
+
+    pub fn into_status_string(self) -> String {
+        String::from_utf8(self.reporter.into_inner()).unwrap_or_default()
+    }
+}
+
+impl<W: Write> Context<W> {
     pub fn read_source(&mut self, path: &Path) -> Option<String> {
         match fs::read_to_string(path) {
             Ok(src) => Some(src),
@@ -87,12 +163,21 @@ impl Context {
         }
     }
 
-    pub fn print_diagnostics(&self, out: &CompileOutput) {
-        if self.reporter.is_styled() {
-            eprint!("{}", out.render_diagnostics_fancy());
+    pub fn print_diagnostic_bag(&mut self, bag: &DiagnosticBag, sources: &SourceMap) {
+        let rendered = if self.reporter.is_styled() {
+            bag.render_fancy(sources)
         } else {
-            eprint!("{}", out.render_diagnostics_plain());
+            bag.render_plain(sources)
+        };
+        if let Some(buf) = &mut self.diag_capture {
+            buf.push_str(&rendered);
+        } else {
+            eprint!("{rendered}");
         }
+    }
+
+    pub fn print_diagnostics(&mut self, out: &CompileOutput) {
+        self.print_diagnostic_bag(&out.diagnostics, &out.sources);
     }
 }
 
@@ -105,15 +190,15 @@ impl Cli {
         } else {
             Verbosity::Normal
         };
-        let mut ctx = Context {
-            reporter: Reporter::stderr(verbosity, self.color.into()),
-            started: Instant::now(),
-        };
+        let mut ctx = Context::stderr(verbosity, self.color.into());
+        self.exec_with_context(&mut ctx)
+    }
 
+    pub fn exec_with_context<W: Write>(self, ctx: &mut Context<W>) -> ExitCode {
         match self.command {
-            Command::Check(args) => args.exec(&mut ctx),
-            Command::Build(args) => args.exec(&mut ctx),
-            Command::Run(args) => args.exec(&mut ctx),
+            Command::Check(args) => args.exec(ctx),
+            Command::Build(args) => args.exec(ctx),
+            Command::Run(args) => args.exec(ctx),
         }
     }
 }

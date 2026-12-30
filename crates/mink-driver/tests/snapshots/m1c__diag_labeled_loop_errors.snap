@@ -1,0 +1,127 @@
+---
+source: crates/mink-driver/tests/m1c.rs
+---
+=== source ===
+package main
+
+fn BadLabels() {
+    not_loop: x := 1
+    not_loop2: if x > 0 {
+        x = 2
+    }
+    stacked1: stacked2: for {
+        break stacked2
+    }
+    _: for {
+        break
+    }
+    outer: for {
+        outer: for {
+            break outer
+        }
+        f := fn() {
+            break outer
+            continue outer
+        }
+        f()
+        break unknown_lbl
+        continue missing_lbl
+    }
+}
+
+=== diagnostics ===
+E0295
+
+  × label can only be attached to a `for` loop
+   ╭─[test.mink:4:5]
+ 3 │ fn BadLabels() {
+ 4 │     not_loop: x := 1
+   ·     ────┬───
+   ·         ╰── expected a `for` loop after this label
+ 5 │     not_loop2: if x > 0 {
+   ╰────
+E0295
+
+  × label can only be attached to a `for` loop
+   ╭─[test.mink:5:5]
+ 4 │     not_loop: x := 1
+ 5 │     not_loop2: if x > 0 {
+   ·     ────┬────
+   ·         ╰── expected a `for` loop after this label
+ 6 │         x = 2
+   ╰────
+E0295
+
+  × label can only be attached to a `for` loop
+   ╭─[test.mink:8:5]
+ 7 │     }
+ 8 │     stacked1: stacked2: for {
+   ·     ────┬───
+   ·         ╰── expected a `for` loop after this label
+ 9 │         break stacked2
+   ╰────
+E0295
+
+  × cannot use `_` as a loop label
+    ╭─[test.mink:11:5]
+ 10 │     }
+ 11 │     _: for {
+    ·     ┬
+    ·     ╰── blank identifier is not a valid label
+ 12 │         break
+    ╰────
+E0296
+
+  × duplicate loop label `outer`
+    ╭─[test.mink:15:9]
+ 13 │     }
+ 14 │     outer: for {
+    ·     ──┬──
+    ·       ╰── first defined here
+ 15 │         outer: for {
+    ·         ──┬──
+    ·           ╰── label already in scope
+ 16 │             break outer
+    ╰────
+E0297
+
+  × use of undefined loop label `outer`
+    ╭─[test.mink:19:19]
+ 18 │         f := fn() {
+ 19 │             break outer
+    ·                   ──┬──
+    ·                     ╰── label `outer` is outside this closure
+ 20 │             continue outer
+    ╰────
+  help: cannot `break` across a closure boundary
+E0297
+
+  × use of undefined loop label `outer`
+    ╭─[test.mink:20:22]
+ 19 │             break outer
+ 20 │             continue outer
+    ·                      ──┬──
+    ·                        ╰── label `outer` is outside this closure
+ 21 │         }
+    ╰────
+  help: cannot `continue` across a closure boundary
+E0297
+
+  × use of undefined loop label `unknown_lbl`
+    ╭─[test.mink:23:15]
+ 22 │         f()
+ 23 │         break unknown_lbl
+    ·               ─────┬─────
+    ·                    ╰── no enclosing loop labeled `unknown_lbl`
+ 24 │         continue missing_lbl
+    ╰────
+E0297
+
+  × use of undefined loop label `missing_lbl`
+    ╭─[test.mink:24:18]
+ 23 │         break unknown_lbl
+ 24 │         continue missing_lbl
+    ·                  ─────┬─────
+    ·                       ╰── no enclosing loop labeled `missing_lbl`
+ 25 │     }
+    ╰────

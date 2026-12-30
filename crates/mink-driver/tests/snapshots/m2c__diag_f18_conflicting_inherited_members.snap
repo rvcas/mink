@@ -1,0 +1,81 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type A interface {
+    type Item
+    fn Name(self) string
+}
+type B interface {
+    type Item
+    fn Name(self) string
+}
+type Clash interface {
+    A
+    B
+}
+type Shadow interface {
+    A
+    fn Name(self) string
+}
+
+=== diagnostics ===
+E0415
+
+  × conflicting inherited associated type `Item` in interface `Clash`: defined in both `A` and `B`
+    ╭─[test.mink:10:6]
+  2 │ type A interface {
+  3 │     type Item
+    ·          ──┬─
+    ·            ╰── defined in `A` here
+  4 │     fn Name(self) string
+  5 │ }
+  6 │ type B interface {
+  7 │     type Item
+    ·          ──┬─
+    ·            ╰── defined in `B` here
+  8 │     fn Name(self) string
+  9 │ }
+ 10 │ type Clash interface {
+    ·      ──┬──
+    ·        ╰── conflicting superinterface members
+ 11 │     A
+    ╰────
+E0415
+
+  × conflicting inherited method `Name` in interface `Clash`: defined in both `A` and `B`
+    ╭─[test.mink:10:6]
+  3 │     type Item
+  4 │     fn Name(self) string
+    ·        ──┬─
+    ·          ╰── defined in `A` here
+  5 │ }
+  6 │ type B interface {
+  7 │     type Item
+  8 │     fn Name(self) string
+    ·        ──┬─
+    ·          ╰── defined in `B` here
+  9 │ }
+ 10 │ type Clash interface {
+    ·      ──┬──
+    ·        ╰── conflicting superinterface members
+ 11 │     A
+    ╰────
+E0415
+
+  × method `Name` in interface `Shadow` conflicts with superinterface `A`
+   ╭─[test.mink:4:8]
+ 3 │     type Item
+ 4 │     fn Name(self) string
+   ·        ──┬─
+   ·          ╰── defined in `A` here
+ 5 │ }
+   ╰────
+    ╭─[test.mink:16:8]
+ 15 │     A
+ 16 │     fn Name(self) string
+    ·        ──┬─
+    ·          ╰── conflicts with inherited method
+ 17 │ }
+    ╰────

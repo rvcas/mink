@@ -1,0 +1,191 @@
+---
+source: crates/mink-driver/tests/m2a.rs
+---
+=== source ===
+package main
+
+type CycA = CycB
+type CycB = CycA
+
+type GenCyc[T] = GenCyc[T]
+
+type ValCycA ValCycB
+type ValCycB ValCycA
+
+type BadNode struct {
+    Kids [2]BadNode
+}
+
+type Point struct {
+    X int
+}
+
+impl Point {
+    fn GetX(self) int {
+        return self.X
+    }
+}
+
+type Greeter interface {
+    fn Greet(self) int
+}
+
+impl Greeter for Point {
+    fn Greet(self) int {
+        return self.X
+    }
+}
+
+type MyPoint Point
+type UserId int
+type OrderId int
+type IntAlias = int
+type MyByte byte
+
+impl IntAlias {
+    fn Nope(self) int {
+        return self
+    }
+}
+
+fn TakeGreeter(g Greeter) int {
+    return g.Greet()
+}
+
+fn BadUsage() int {
+    var u UserId = 1
+    var o OrderId = u
+    var raw int = u
+    mp := MyPoint{X: 5}
+    _ = mp.GetX()
+    _ = TakeGreeter(mp)
+    _ = UserId("not-an-int")
+    var b MyByte = 'λ'
+    return int(o) + raw + int(b)
+}
+
+=== diagnostics ===
+E0400
+
+  × cyclic type alias `CycA`
+   ╭─[test.mink:3:13]
+ 2 │ 
+ 3 │ type CycA = CycB
+   ·             ──┬─
+   ·               ╰── type alias expands to itself cyclically
+ 4 │ type CycB = CycA
+   ╰────
+E0400
+
+  × cyclic type alias `GenCyc`
+   ╭─[test.mink:6:18]
+ 5 │ 
+ 6 │ type GenCyc[T] = GenCyc[T]
+   ·                  ────┬────
+   ·                      ╰── type alias expands to itself cyclically
+ 7 │ 
+   ╰────
+E0220
+
+  × recursive struct `BadNode` has infinite size
+    ╭─[test.mink:12:5]
+ 11 │ type BadNode struct {
+ 12 │     Kids [2]BadNode
+    ·     ──┬─
+    ·       ╰── recursive field without indirection
+ 13 │ }
+    ╰────
+  help: use a pointer `*BadNode` to break the cycle
+E0401
+
+  × recursive type `ValCycB` has infinite size
+    ╭─[test.mink:9:14]
+  8 │ type ValCycA ValCycB
+  9 │ type ValCycB ValCycA
+    ·              ───┬───
+    ·                 ╰── recursive underlying type without indirection
+ 10 │ 
+    ╰────
+  help: use a pointer `*ValCycA` to break the cycle
+E0223
+
+  × cannot define inherent `impl` on non-nominal type `int`
+    ╭─[test.mink:41:6]
+ 40 │ 
+ 41 │ impl IntAlias {
+    ·      ────┬───
+    ·          ╰── expected a struct, enum, or defined newtype
+ 42 │     fn Nope(self) int {
+    ╰────
+E0206
+
+  × mismatched types: expected `OrderId`, found `UserId`
+    ╭─[test.mink:53:21]
+ 52 │     var u UserId = 1
+ 53 │     var o OrderId = u
+    ·                     ┬
+    ·                     ╰── expected `OrderId`, found `UserId`
+ 54 │     var raw int = u
+    ╰────
+E0206
+
+  × mismatched types: expected `int`, found `UserId`
+    ╭─[test.mink:54:19]
+ 53 │     var o OrderId = u
+ 54 │     var raw int = u
+    ·                   ┬
+    ·                   ╰── expected `int`, found `UserId`
+ 55 │     mp := MyPoint{X: 5}
+    ╰────
+E0233
+
+  × no method named `GetX` found for type `MyPoint`
+    ╭─[test.mink:56:12]
+ 55 │     mp := MyPoint{X: 5}
+ 56 │     _ = mp.GetX()
+    ·            ──┬─
+    ·              ╰── method not found
+ 57 │     _ = TakeGreeter(mp)
+    ╰────
+E0206
+
+  × mismatched argument type: expected `Greeter`, found `MyPoint`
+    ╭─[test.mink:57:21]
+ 46 │ 
+ 47 │ fn TakeGreeter(g Greeter) int {
+    ·                ┬
+    ·                ╰── parameter expects `Greeter`
+ 48 │     return g.Greet()
+ 49 │ }
+ 50 │ 
+ 51 │ fn BadUsage() int {
+ 52 │     var u UserId = 1
+ 53 │     var o OrderId = u
+ 54 │     var raw int = u
+ 55 │     mp := MyPoint{X: 5}
+ 56 │     _ = mp.GetX()
+ 57 │     _ = TakeGreeter(mp)
+    ·                     ─┬
+    ·                      ╰── expected `Greeter`, found `MyPoint`
+ 58 │     _ = UserId("not-an-int")
+    ╰────
+E0288
+
+  × cannot convert `string` to `UserId`
+    ╭─[test.mink:58:16]
+ 57 │     _ = TakeGreeter(mp)
+ 58 │     _ = UserId("not-an-int")
+    ·                ──────┬─────
+    ·                      ╰── unsupported type conversion
+ 59 │     var b MyByte = 'λ'
+    ╰────
+E0294
+
+  × rune literal U+03BB (955) overflows type `MyByte`
+    ╭─[test.mink:59:20]
+ 58 │     _ = UserId("not-an-int")
+ 59 │     var b MyByte = 'λ'
+    ·                    ─┬─
+    ·                     ╰── value 955 exceeds maximum `255` for `MyByte`
+ 60 │     return int(o) + raw + int(b)
+    ╰────

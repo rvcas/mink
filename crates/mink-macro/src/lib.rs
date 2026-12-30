@@ -12,19 +12,25 @@
 //!    the normal semantic checker and AOT/JIT compiler.
 
 mod clone_ast;
+mod ct_graph;
+mod ct_peel;
+mod ct_solver;
+mod decl_spans;
 mod derive;
 pub mod host;
 
 use std::collections::HashMap;
 
-use mink_ast::{Ast, DeclId, DeclKind, ExprId, ExprKind, IdxRange, StmtId, StmtKind, TypeKind};
+use mink_ast::{
+    Ast, AttrId, AttrKind, DeclId, DeclKind, ExprId, ExprKind, IdxRange, MacroKind, PatternId,
+    PatternKind, StmtId, StmtKind, TypeKind,
+};
 use mink_codegen::JitProgram;
 use mink_diagnostics::{Diagnostic, DiagnosticBag};
-use mink_rt::MinkSlice;
-use mink_span::{Interner, PkgId, SourceMap, Span, Symbol, SyntaxContext};
+use mink_span::{FileId, Interner, PkgId, SourceMap, Span, Symbol, SyntaxContext};
 use mink_types::is_exported;
 
-use crate::clone_ast::{build_macro_jit_ast, decl_uses_ast_type};
+use crate::clone_ast::{build_macro_jit_ast, strip_compile_time_decls, strip_macro_decls_only};
 use crate::host::{HostNode, host_jit_symbols, report_macro_errors, with_host_state};
 
 const MAX_EXPANSION_ROUNDS: usize = 64;
@@ -38,8 +44,12 @@ pub struct ExpandStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamShape {
+    /// `0..=8` scalar `Ast` params (`FuncLike` fixed-arity, `Derive` `Fixed(1)`, 1-arg `Attr` `Fixed(1)`).
     Fixed(usize),
+    /// `macro Name(args []Ast) Ast` (`FuncLike` variadic).
     VariadicSlice,
+    /// `#[attr_macro] macro Name(args []Ast, item Ast) Ast` (2-arg attribute macro).
+    AttrArgsAndItem,
 }
 
 #[derive(Debug, Clone)]
@@ -47,12 +57,19 @@ struct MacroDef {
     name: Symbol,
     name_span: Span,
     link_name: String,
-    is_derive: bool,
+    kind: MacroKind,
     shape: ParamShape,
 }
 
-/// Expands all built-in derives, custom `#[derive_macro]` attributes, and `Macro!(...)`
-/// invocations in `ast` in-place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvokeContext {
+    FuncLike,
+    Derive,
+    Attr,
+}
+
+/// Expands all built-in derives, custom `#[derive_macro]` attributes, custom `#[attr_macro]`
+/// attributes, and `Macro!(...)` invocations in `ast` in-place.
 pub fn expand_macros(
     ast: &mut Ast,
     sources: &mut SourceMap,
@@ -81,14 +98,19 @@ pub fn expand_macros(
             path_to_pkg.insert(p.import_path.clone(), p.id);
         }
     }
-    let mut pkg_imports: Vec<HashMap<Symbol, PkgId>> = vec![HashMap::new(); pkg_count];
+    let mut file_imports: HashMap<FileId, HashMap<Symbol, PkgId>> = HashMap::new();
     for p in &ast.packages {
         for &imp_id in &p.imports {
+            let file = ast.imports.span()[imp_id.index()].file;
             let path_str = interner.resolve(ast.imports.path()[imp_id.index()]);
             if let Some(&target) = path_to_pkg.get(path_str) {
                 let alias = ast.imports.alias()[imp_id.index()]
                     .unwrap_or_else(|| pkg_names[target.index()]);
-                pkg_imports[p.id.index()].insert(alias, target);
+                file_imports
+                    .entry(file)
+                    .or_default()
+                    .entry(alias)
+                    .or_insert(target);
             }
         }
     }
@@ -104,36 +126,36 @@ pub fn expand_macros(
                 name_span,
                 params,
                 return_type,
-                is_derive,
+                kind,
                 ..
             } = ast.decl_kind(did)
             {
                 let name_str = interner.resolve(name).to_owned();
+                if !validate_macro_decl_attrs(ast, did, &name_str, interner, diagnostics) {
+                    continue;
+                }
                 let Some(shape) = validate_macro_sig(
                     ast,
                     name_span,
                     &name_str,
                     params,
                     return_type,
-                    is_derive,
+                    kind,
                     interner,
                     diagnostics,
                 ) else {
                     continue;
                 };
-                let link_name = if pkg_id == PkgId::ROOT {
-                    name_str.clone()
-                } else {
-                    format!(
-                        "{}__{name_str}",
-                        interner.resolve(pkg_names[pkg_id.index()])
-                    )
-                };
+                let link_name = mink_types::qualify_link_name(
+                    pkg_id,
+                    &ast.packages[p_idx].import_path,
+                    &name_str,
+                );
                 let def = MacroDef {
                     name,
                     name_span,
                     link_name,
-                    is_derive,
+                    kind,
                     shape,
                 };
                 if let Some(prev) = macro_defs.insert((pkg_id, name), def) {
@@ -155,7 +177,7 @@ pub fn expand_macros(
     // Compile all user macros once into an isolated pure Cranelift JIT sandbox.
     let jit_macros = macro_defs.len();
     let jit = if !macro_defs.is_empty() {
-        match compile_macro_jit(ast, interner, diagnostics) {
+        match compile_macro_jit(ast, sources, interner, diagnostics) {
             Some(j) => Some(j),
             None => return ExpandStats::default(),
         }
@@ -169,7 +191,7 @@ pub fn expand_macros(
         interner,
         diagnostics,
         pkg_names: &pkg_names,
-        pkg_imports: &pkg_imports,
+        file_imports: &file_imports,
         macro_defs: &macro_defs,
         jit: jit.as_ref(),
         next_ctx: 1,
@@ -185,8 +207,9 @@ pub fn expand_macros(
         if expander.total_expansions == before {
             break;
         }
-        if round + 1 == MAX_EXPANSION_ROUNDS {
-            let span = expander.first_unexpanded_span().unwrap_or(Span::DUMMY);
+        if round + 1 == MAX_EXPANSION_ROUNDS
+            && let Some(span) = expander.first_unexpanded_span()
+        {
             expander.diagnostics.push(
                 Diagnostic::error(format!(
                     "macro expansion recursion limit ({MAX_EXPANSION_ROUNDS}) exceeded"
@@ -198,21 +221,18 @@ pub fn expand_macros(
     }
 
     let total_expansions = expander.total_expansions;
+    let had_errors = expander.diagnostics.has_errors();
 
-    // Strip compile-time macro declarations and Ast-typed compile-time helper functions
-    // so the final runtime sema/codegen pass only sees expanded runtime Mink code.
-    for p_idx in 0..ast.packages.len() {
-        let decls = std::mem::take(&mut ast.packages[p_idx].decls);
-        let kept: Vec<DeclId> = decls
-            .into_iter()
-            .filter(|&did| {
-                !matches!(ast.decl_kind(did), DeclKind::Macro { .. })
-                    && !decl_uses_ast_type(ast, did, interner)
-            })
-            .collect();
-        ast.packages[p_idx].decls = kept;
-    }
-    if let Some(root) = ast.packages.first() {
+    // Strip compile-time macro declarations and Ast-typed compile-time helper declarations
+    // only when user-defined macros exist in the compilation unit (Tier 1 fast path:
+    // built-in `#[derive]`-only files skip stripping completely and preserve `E0276`).
+    if !macro_defs.is_empty() {
+        if had_errors {
+            strip_macro_decls_only(ast);
+        } else {
+            strip_compile_time_decls(ast, interner);
+        }
+    } else if let Some(root) = ast.packages.first() {
         ast.top_level = root.decls.clone();
     }
 
@@ -220,6 +240,14 @@ pub fn expand_macros(
         jit_macros,
         expansions: total_expansions,
     }
+}
+
+fn is_ffi_attr(ast: &Ast, aid: AttrId, interner: &Interner) -> bool {
+    ast.attrs.pkg()[aid.index()].is_none()
+        && matches!(
+            interner.resolve(ast.attrs.name()[aid.index()]),
+            "link" | "link_name"
+        )
 }
 
 fn has_macro_work(ast: &Ast, interner: &Interner) -> bool {
@@ -231,10 +259,17 @@ fn has_macro_work(ast: &Ast, interner: &Interner) -> bool {
             ) {
                 return true;
             }
-            if !ast.decl_attrs(did).is_empty() {
-                for &aid in ast.attr_slice(ast.decl_attrs(did)) {
-                    if interner.resolve(ast.attrs.name()[aid.index()]) == "derive" {
-                        return true;
+            for &aid in ast.attr_slice(ast.decl_attrs(did)) {
+                if !is_ffi_attr(ast, aid, interner) {
+                    return true;
+                }
+            }
+            if let DeclKind::ExternBlock { items, .. } = ast.decl_kind(did) {
+                for &item_id in ast.decl_slice(items) {
+                    for &aid in ast.attr_slice(ast.decl_attrs(item_id)) {
+                        if !is_ffi_attr(ast, aid, interner) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -253,6 +288,75 @@ fn has_macro_work(ast: &Ast, interner: &Interner) -> bool {
     false
 }
 
+fn validate_macro_decl_attrs(
+    ast: &Ast,
+    did: DeclId,
+    name: &str,
+    interner: &Interner,
+    diagnostics: &mut DiagnosticBag,
+) -> bool {
+    let mut ok = true;
+    let mut derive_macro_span: Option<Span> = None;
+    let mut attr_macro_span: Option<Span> = None;
+    for &aid in ast.attr_slice(ast.decl_attrs(did)) {
+        if is_ffi_attr(ast, aid, interner) {
+            continue;
+        }
+        let pkg = ast.attrs.pkg()[aid.index()];
+        let aname = interner.resolve(ast.attrs.name()[aid.index()]);
+        let aspan = ast.attrs.span()[aid.index()];
+        let akind = ast.attrs.kind()[aid.index()];
+        if pkg.is_none() && matches!(aname, "derive_macro" | "attr_macro") {
+            if !matches!(akind, AttrKind::Marker) {
+                diagnostics.push(
+                    Diagnostic::error(format!("`#[{aname}]` does not take arguments"))
+                        .with_code("E0277")
+                        .with_label(aspan, format!("use bare `#[{aname}]`")),
+                );
+                ok = false;
+            }
+            if aname == "derive_macro" && derive_macro_span.is_none() {
+                derive_macro_span = Some(aspan);
+            } else if aname == "attr_macro" && attr_macro_span.is_none() {
+                attr_macro_span = Some(aspan);
+            }
+        } else {
+            let qname = match pkg {
+                Some((ps, _)) => format!("{}.{aname}", interner.resolve(ps)),
+                None => aname.to_owned(),
+            };
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "attribute `#[{qname}]` cannot be applied to a `macro` declaration"
+                ))
+                .with_code("E0277")
+                .with_label(aspan, "invalid attribute on `macro` declaration"),
+            );
+            ok = false;
+        }
+    }
+    if let (Some(d_sp), Some(a_sp)) = (derive_macro_span, attr_macro_span) {
+        diagnostics.push(
+            Diagnostic::error(format!(
+                "macro `{name}` cannot be marked with both `#[derive_macro]` and `#[attr_macro]`"
+            ))
+            .with_code("E0277")
+            .with_label(a_sp, "conflicting `#[attr_macro]` attribute")
+            .with_secondary_label(d_sp, "`#[derive_macro]` specified here"),
+        );
+        ok = false;
+    }
+    ok
+}
+
+fn is_ast_type(ast: &Ast, ty: mink_ast::TypeId, interner: &Interner) -> bool {
+    matches!(ast.type_kind(ty), TypeKind::Named(s) if interner.resolve(s) == "Ast")
+}
+
+fn is_ast_slice_type(ast: &Ast, ty: mink_ast::TypeId, interner: &Interner) -> bool {
+    matches!(ast.type_kind(ty), TypeKind::Slice(elem) if is_ast_type(ast, elem, interner))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_macro_sig(
     ast: &Ast,
@@ -260,13 +364,27 @@ fn validate_macro_sig(
     name: &str,
     params: IdxRange<mink_ast::ParamId>,
     return_type: Option<mink_ast::TypeId>,
-    is_derive: bool,
+    kind: MacroKind,
     interner: &Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> Option<ParamShape> {
-    let ret_ok = return_type.is_some_and(
-        |rt| matches!(ast.type_kind(rt), TypeKind::Named(s) if interner.resolve(s) == "Ast"),
-    );
+    if kind == MacroKind::Attr
+        && matches!(
+            name,
+            "derive" | "derive_macro" | "attr_macro" | "link" | "link_name"
+        )
+    {
+        diagnostics.push(
+            Diagnostic::error(format!(
+                "cannot define `#[attr_macro]` with reserved attribute name `{name}`"
+            ))
+            .with_code("E0271")
+            .with_label(name_span, "reserved compiler attribute name"),
+        );
+        return None;
+    }
+
+    let ret_ok = return_type.is_some_and(|rt| is_ast_type(ast, rt, interner));
     if !ret_ok {
         diagnostics.push(
             Diagnostic::error(format!("macro `{name}` must declare return type `Ast`"))
@@ -277,84 +395,288 @@ fn validate_macro_sig(
     }
 
     let pslice = ast.param_slice(params);
-    if pslice.len() == 1 {
-        let pty = ast.params.ty()[pslice[0].index()];
-        if let TypeKind::Slice(elem) = ast.type_kind(pty)
-            && let TypeKind::Named(esym) = ast.type_kind(elem)
-            && interner.resolve(esym) == "Ast"
-        {
-            if is_derive {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "`#[derive_macro]` `{name}` must take a single `Ast` item parameter, not `[]Ast`"
-                    ))
-                    .with_code("E0271")
-                    .with_label(ast.type_span(pty), "expected `Ast`"),
-                );
-                return None;
-            }
-            return Some(ParamShape::VariadicSlice);
-        }
-    }
-
-    if is_derive && pslice.len() != 1 {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "`#[derive_macro]` `{name}` must take exactly 1 `Ast` parameter, found {}",
-                pslice.len()
-            ))
-            .with_code("E0271")
-            .with_label(name_span, "expected `macro Name(item Ast) Ast`"),
-        );
-        return None;
-    }
-
-    if pslice.len() > 8 {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "macro `{name}` has too many fixed parameters ({}; max 8, or use `args []Ast`)",
-                pslice.len()
-            ))
-            .with_code("E0271")
-            .with_label(name_span, "use `args []Ast` for variadic macros"),
-        );
-        return None;
-    }
-
     for &pid in pslice {
-        let pty = ast.params.ty()[pid.index()];
-        let is_ast =
-            matches!(ast.type_kind(pty), TypeKind::Named(s) if interner.resolve(s) == "Ast");
-        if !is_ast {
-            let got = ast.format_type(pty, interner);
+        if ast.params.is_variadic()[pid.index()] {
             diagnostics.push(
                 Diagnostic::error(format!(
-                    "macro `{name}` parameters must have type `Ast` or `[]Ast`, found `{got}`"
+                    "macro `{name}` cannot use variadic `...` parameters"
                 ))
                 .with_code("E0271")
-                .with_label(ast.type_span(pty), "expected `Ast`"),
+                .with_label(
+                    ast.params.span()[pid.index()],
+                    "use `args []Ast` for variadic macros",
+                ),
             );
             return None;
         }
     }
 
-    Some(ParamShape::Fixed(pslice.len()))
+    match kind {
+        MacroKind::Attr => match pslice.len() {
+            1 => {
+                let pty0 = ast.params.ty()[pslice[0].index()];
+                if is_ast_type(ast, pty0, interner) {
+                    Some(ParamShape::Fixed(1))
+                } else {
+                    let got = ast.format_type(pty0, interner);
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`#[attr_macro]` `{name}` single parameter must have type `Ast`, found `{got}`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty0), "expected `Ast`")
+                        .with_help(
+                            "use `macro Name(item Ast) Ast` or `macro Name(args []Ast, item Ast) Ast`",
+                        ),
+                    );
+                    None
+                }
+            }
+            2 => {
+                let pty0 = ast.params.ty()[pslice[0].index()];
+                let pty1 = ast.params.ty()[pslice[1].index()];
+                let ok0 = is_ast_slice_type(ast, pty0, interner);
+                let ok1 = is_ast_type(ast, pty1, interner);
+                if ok0 && ok1 {
+                    return Some(ParamShape::AttrArgsAndItem);
+                }
+                if !ok0 {
+                    let got = ast.format_type(pty0, interner);
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`#[attr_macro]` `{name}` first parameter must have type `[]Ast`, found `{got}`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty0), "expected `[]Ast` for attribute arguments")
+                        .with_help("use `macro Name(args []Ast, item Ast) Ast`"),
+                    );
+                }
+                if !ok1 {
+                    let got = ast.format_type(pty1, interner);
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`#[attr_macro]` `{name}` second parameter must have type `Ast`, found `{got}`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty1), "expected `Ast` for target item")
+                        .with_help("use `macro Name(args []Ast, item Ast) Ast`"),
+                    );
+                }
+                None
+            }
+            len => {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`#[attr_macro]` `{name}` must take 1 parameter `(item Ast)` or 2 parameters `(args []Ast, item Ast)`, found {len}"
+                    ))
+                    .with_code("E0271")
+                    .with_label(name_span, "invalid `#[attr_macro]` parameter count"),
+                );
+                None
+            }
+        },
+        MacroKind::Derive => {
+            if pslice.len() == 1 {
+                let pty = ast.params.ty()[pslice[0].index()];
+                if is_ast_slice_type(ast, pty, interner) {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`#[derive_macro]` `{name}` must take a single `Ast` item parameter, not `[]Ast`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty), "expected `Ast`"),
+                    );
+                    return None;
+                }
+                if !is_ast_type(ast, pty, interner) {
+                    let got = ast.format_type(pty, interner);
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "macro `{name}` parameters must have type `Ast` or `[]Ast`, found `{got}`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty), "expected `Ast`"),
+                    );
+                    return None;
+                }
+                Some(ParamShape::Fixed(1))
+            } else {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`#[derive_macro]` `{name}` must take exactly 1 `Ast` parameter, found {}",
+                        pslice.len()
+                    ))
+                    .with_code("E0271")
+                    .with_label(name_span, "expected `macro Name(item Ast) Ast`"),
+                );
+                None
+            }
+        }
+        MacroKind::FuncLike => {
+            if pslice.len() == 1 {
+                let pty = ast.params.ty()[pslice[0].index()];
+                if is_ast_slice_type(ast, pty, interner) {
+                    return Some(ParamShape::VariadicSlice);
+                }
+            }
+            if pslice.len() > 8 {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "macro `{name}` has too many fixed parameters ({}; max 8, or use `args []Ast`)",
+                        pslice.len()
+                    ))
+                    .with_code("E0271")
+                    .with_label(name_span, "use `args []Ast` for variadic macros"),
+                );
+                return None;
+            }
+            for &pid in pslice {
+                let pty = ast.params.ty()[pid.index()];
+                if !is_ast_type(ast, pty, interner) {
+                    let got = ast.format_type(pty, interner);
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "macro `{name}` parameters must have type `Ast` or `[]Ast`, found `{got}`"
+                        ))
+                        .with_code("E0271")
+                        .with_label(ast.type_span(pty), "expected `Ast`"),
+                    );
+                    return None;
+                }
+            }
+            Some(ParamShape::Fixed(pslice.len()))
+        }
+    }
 }
 
 fn compile_macro_jit(
     ast: &Ast,
+    sources: &SourceMap,
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
 ) -> Option<JitProgram> {
-    let jit_ast = build_macro_jit_ast(ast);
-    let mut typed = mink_sema::check_package_with_mode(&jit_ast, interner, diagnostics, true);
+    let (jit_ast, macro_roots) = build_macro_jit_ast(ast);
+    let mut typed = mink_sema::check_macro_package(&jit_ast, &macro_roots, interner, diagnostics);
     if diagnostics.has_errors() {
         return None;
     }
-    let plan = mink_mono::monomorphize(&jit_ast, &mut typed, interner);
+    let plan = mink_mono::monomorphize_roots(&jit_ast, &mut typed, interner, &macro_roots);
+    if !plan.assoc_overflows.is_empty() {
+        for &span in &plan.assoc_overflows {
+            diagnostics.push(
+                Diagnostic::error(
+                    "associated type exceeded substitution limit during monomorphization",
+                )
+                .with_code("E0257")
+                .with_label(span, "cyclic or excessively deep associated type"),
+            );
+        }
+        return None;
+    }
+    if !plan.inst_overflows.is_empty() {
+        for (name, span) in &plan.inst_overflows {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "monomorphization instantiation limit exceeded for `{name}`"
+                ))
+                .with_code("E0417")
+                .with_label(*span, "polymorphic recursion or excessive generic nesting"),
+            );
+        }
+        return None;
+    }
     let mut mir = mink_mir::lower_package(&jit_ast, &typed, &plan, interner);
+    if !mir.assoc_overflows.is_empty() {
+        for &span in &mir.assoc_overflows {
+            diagnostics.push(
+                Diagnostic::error("associated type exceeded substitution limit during lowering")
+                    .with_code("E0257")
+                    .with_label(span, "cyclic or excessively deep associated type"),
+            );
+        }
+        return None;
+    }
+    if !mir.array_size_overflows.is_empty() {
+        for ov in &mir.array_size_overflows {
+            let (msg, label) = if ov.layout_aborted {
+                match ov.kind {
+                    mink_mir::LayoutOverflowKind::GoPack => (
+                        format!(
+                            "goroutine argument pack `{}` exceeds maximum layout recursion depth",
+                            ov.ty_name
+                        ),
+                        "layout recursion limit exceeded",
+                    ),
+                    mink_mir::LayoutOverflowKind::Array | mink_mir::LayoutOverflowKind::Type => (
+                        format!(
+                            "type `{}` exceeds maximum layout recursion depth",
+                            ov.ty_name
+                        ),
+                        "layout recursion limit exceeded",
+                    ),
+                }
+            } else {
+                match (ov.kind, ov.gc_limit) {
+                    (mink_mir::LayoutOverflowKind::Array, true) => (
+                        format!(
+                            "pointer-bearing array type `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_types::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Array, false) => (
+                        format!(
+                            "array type `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "array byte size overflow",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Type, true) => (
+                        format!(
+                            "pointer-bearing type `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_types::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Type, false) => (
+                        format!(
+                            "type `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "type byte size overflow",
+                    ),
+                    (mink_mir::LayoutOverflowKind::GoPack, true) => (
+                        format!(
+                            "pointer-bearing goroutine argument pack `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_types::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::GoPack, false) => (
+                        format!(
+                            "goroutine argument pack `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "goroutine argument pack byte size overflow",
+                    ),
+                }
+            };
+            diagnostics.push(
+                Diagnostic::error(msg)
+                    .with_code("E0403")
+                    .with_label(ov.span, label),
+            );
+        }
+        return None;
+    }
     let symbols = host_jit_symbols();
-    JitProgram::compile_with_symbols(&mut mir, &symbols, diagnostics)
+    JitProgram::compile_with_symbols_and_sources(&mut mir, &symbols, Some(sources), diagnostics)
 }
 
 struct Expander<'a> {
@@ -363,7 +685,7 @@ struct Expander<'a> {
     interner: &'a mut Interner,
     diagnostics: &'a mut DiagnosticBag,
     pkg_names: &'a [Symbol],
-    pkg_imports: &'a [HashMap<Symbol, PkgId>],
+    file_imports: &'a HashMap<FileId, HashMap<Symbol, PkgId>>,
     macro_defs: &'a HashMap<(PkgId, Symbol), MacroDef>,
     jit: Option<&'a JitProgram>,
     next_ctx: u32,
@@ -377,15 +699,52 @@ impl<'a> Expander<'a> {
         ctx
     }
 
+    fn is_ffi_attr(&self, aid: AttrId) -> bool {
+        is_ffi_attr(self.ast, aid, self.interner)
+    }
+
+    /// Returns `(index_in_decl_attrs, AttrId)` of the FIRST (outermost) non-FFI attribute on `did`.
+    fn first_expandable_attr(&self, did: DeclId) -> Option<(usize, AttrId)> {
+        let slice = self.ast.attr_slice(self.ast.decl_attrs(did));
+        slice
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, aid)| !self.is_ffi_attr(aid))
+    }
+
+    /// Removes ONLY the attribute at `remove_idx` from `did.attrs`, preserving all other
+    /// attributes (remaining `#[Attr]`, `#[derive(...)]`, `#[link]`, `#[link_name]`) in order.
+    fn strip_attr_at(&mut self, did: DeclId, remove_idx: usize) {
+        let slice = self.ast.attr_slice(self.ast.decl_attrs(did));
+        let kept: Vec<AttrId> = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &aid)| (i != remove_idx).then_some(aid))
+            .collect();
+        let new_range = if kept.is_empty() {
+            IdxRange::EMPTY
+        } else {
+            self.ast.push_attr_list(&kept)
+        };
+        self.ast.decls.attrs_mut()[did.index()] = new_range;
+    }
+
     fn resolve_macro(
         &mut self,
         from_pkg: PkgId,
         pkg_alias: Option<(Symbol, Span)>,
         name: Symbol,
         name_span: Span,
+        ctx: InvokeContext,
     ) -> Option<MacroDef> {
         let target_pkg = if let Some((alias, alias_span)) = pkg_alias {
-            match self.pkg_imports[from_pkg.index()].get(&alias).copied() {
+            let origin = self.ast.resolve_origin_file(alias_span.file);
+            match self
+                .file_imports
+                .get(&origin)
+                .and_then(|m| m.get(&alias).copied())
+            {
                 Some(p) => p,
                 None => {
                     let alias_s = self.interner.resolve(alias);
@@ -403,10 +762,24 @@ impl<'a> Expander<'a> {
 
         let Some(def) = self.macro_defs.get(&(target_pkg, name)).cloned() else {
             let mname = self.interner.resolve(name);
+            let (msg, label) = match ctx {
+                InvokeContext::FuncLike => (
+                    format!("cannot find macro `{mname}!` in this scope"),
+                    "unknown macro",
+                ),
+                InvokeContext::Derive => (
+                    format!("cannot find derive macro `{mname}` in this scope"),
+                    "unknown derive macro",
+                ),
+                InvokeContext::Attr => (
+                    format!("cannot find attribute macro `#[{mname}]` in this scope"),
+                    "unknown attribute macro",
+                ),
+            };
             self.diagnostics.push(
-                Diagnostic::error(format!("cannot find macro `{mname}!` in this scope"))
+                Diagnostic::error(msg)
                     .with_code("E0270")
-                    .with_label(name_span, "unknown macro"),
+                    .with_label(name_span, label),
             );
             return None;
         };
@@ -431,6 +804,36 @@ impl<'a> Expander<'a> {
         Some(def)
     }
 
+    fn check_funclike_kind(&mut self, def: &MacroDef, name_span: Span) -> bool {
+        match def.kind {
+            MacroKind::FuncLike => true,
+            MacroKind::Derive => {
+                let mname = self.interner.resolve(def.name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "derive macro `{mname}` cannot be invoked as `{mname}!(...)`; use `#[derive({mname})]`"
+                    ))
+                    .with_code("E0275")
+                    .with_label(name_span, "derive macros must be invoked via `#[derive(...)]`")
+                    .with_secondary_label(def.name_span, "derive macro defined here"),
+                );
+                false
+            }
+            MacroKind::Attr => {
+                let mname = self.interner.resolve(def.name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "attribute macro `{mname}` cannot be invoked as `{mname}!(...)`; use `#[{mname}]`"
+                    ))
+                    .with_code("E0277")
+                    .with_label(name_span, "attribute macros must be invoked via `#[...]`")
+                    .with_secondary_label(def.name_span, "attribute macro defined here"),
+                );
+                false
+            }
+        }
+    }
+
     fn expand_round(&mut self) {
         let pkg_count = self.ast.packages.len();
         for p_idx in 0..pkg_count {
@@ -444,7 +847,7 @@ impl<'a> Expander<'a> {
                     continue;
                 }
 
-                // 1. Expand top-level `MacroCall` declarations.
+                // 1. Expand top-level `MacroCall` declarations (reject non-FFI attrs on macro calls).
                 if let DeclKind::MacroCall {
                     pkg,
                     name,
@@ -452,6 +855,16 @@ impl<'a> Expander<'a> {
                     args,
                 } = self.ast.decl_kind(did)
                 {
+                    if let Some((_, aid)) = self.first_expandable_attr(did) {
+                        let aspan = self.ast.attrs.span()[aid.index()];
+                        self.diagnostics.push(
+                            Diagnostic::error("attributes cannot be applied to macro invocations")
+                                .with_code("E0277")
+                                .with_label(aspan, "unexpected attribute on macro call"),
+                        );
+                        new_decls.push(did);
+                        continue;
+                    }
                     let call_span = self.ast.decl_span(did);
                     let call_ctx = self.ast.decl_context(did);
                     let arg_ids = self.ast.expr_slice(args).to_vec();
@@ -464,104 +877,376 @@ impl<'a> Expander<'a> {
                     continue;
                 }
 
-                new_decls.push(did);
-
-                // 2. Expand `#[derive(...)]` attributes on this declaration.
-                let attrs = self.ast.decl_attrs(did);
-                if !attrs.is_empty() && !matches!(self.ast.decl_kind(did), DeclKind::Macro { .. }) {
-                    let attr_ids = self.ast.attr_slice(attrs).to_vec();
-                    let mut had_derive = false;
-                    for aid in attr_ids {
-                        let aname = self
-                            .interner
-                            .resolve(self.ast.attrs.name()[aid.index()])
-                            .to_owned();
-                        if aname != "derive" {
-                            continue;
-                        }
-                        had_derive = true;
-                        let attr_span = self.ast.attrs.span()[aid.index()];
-                        let arg_ids = self
-                            .ast
-                            .attr_arg_slice(self.ast.attrs.args()[aid.index()])
-                            .to_vec();
-                        for arg_id in arg_ids {
-                            let dpkg = self.ast.attr_args.pkg()[arg_id.index()];
-                            let dname_sym = self.ast.attr_args.name()[arg_id.index()];
-                            let dname_span = self.ast.attr_args.name_span()[arg_id.index()];
-                            let dname = self.interner.resolve(dname_sym).to_owned();
-
-                            // Built-in `#[derive(Clone)]` / `#[derive(Eq)]` when unqualified and not shadowed.
-                            if dpkg.is_none()
-                                && matches!(dname.as_str(), "Clone" | "Eq")
-                                && !self.macro_defs.contains_key(&(pkg_id, dname_sym))
-                            {
-                                let ctx = self.fresh_ctx();
-                                if let Some(gen_decls) = derive::expand_builtin_derive(
-                                    &dname,
-                                    did,
-                                    attr_span,
-                                    ctx,
-                                    self.ast,
-                                    self.sources,
-                                    self.interner,
-                                    self.diagnostics,
-                                ) {
-                                    new_decls.extend(gen_decls);
-                                    self.total_expansions += 1;
-                                }
-                                continue;
-                            }
-
-                            // Custom JIT-compiled `#[derive_macro]`.
-                            if let Some(gen_decls) = self.expand_custom_derive(
-                                pkg_id, did, dpkg, dname_sym, dname_span, attr_span,
-                            ) {
-                                new_decls.extend(gen_decls);
-                                self.total_expansions += 1;
-                            }
-                        }
-                    }
-                    if had_derive {
-                        // Clear attributes once derives have expanded so subsequent rounds skip them.
-                        self.ast.decls.attrs_mut()[did.index()] = IdxRange::EMPTY;
-                    }
+                // 2. Skip `DeclKind::Macro` (validated during collection; stripped after loop)
+                //    and `DeclKind::Error` (parser already reported syntax error).
+                if matches!(
+                    self.ast.decl_kind(did),
+                    DeclKind::Macro { .. } | DeclKind::Error
+                ) {
+                    new_decls.push(did);
+                    continue;
                 }
+
+                // 3. Outer-to-inner expansion of the FIRST (outermost) non-FFI attribute on `did`.
+                if let Some((attr_pos, aid)) = self.first_expandable_attr(did) {
+                    let attr_pkg = self.ast.attrs.pkg()[aid.index()];
+                    let attr_name_sym = self.ast.attrs.name()[aid.index()];
+                    let attr_name = self.interner.resolve(attr_name_sym).to_owned();
+                    let attr_span = self.ast.attrs.span()[aid.index()];
+
+                    // Strip ONLY `aid` before invoking so remaining inner attributes stay on `did`.
+                    self.strip_attr_at(did, attr_pos);
+
+                    if attr_pkg.is_none() && attr_name == "derive" {
+                        // Additive semantics: keep `did` (with remaining attrs intact) + append generated impls.
+                        new_decls.push(did);
+                        self.expand_derive_attr(pkg_id, did, aid, attr_span, &mut new_decls);
+                        continue;
+                    }
+
+                    if attr_pkg.is_none()
+                        && matches!(attr_name.as_str(), "derive_macro" | "attr_macro")
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`#[{attr_name}]` can only be applied to a `macro` declaration"
+                            ))
+                            .with_code("E0277")
+                            .with_label(attr_span, "expected a `macro` declaration"),
+                        );
+                        new_decls.push(did);
+                        continue;
+                    }
+
+                    // Transforming semantics for custom `#[Attr]` / `#[pkg.Attr]`:
+                    // replaces `did` with 0, 1, or N returned declarations.
+                    if let Some(replacement) = self.expand_attr_macro(pkg_id, did, aid) {
+                        new_decls.extend(replacement);
+                        self.total_expansions += 1;
+                    } else {
+                        // Retain original on error so diagnostics don't cascade into missing-item errors.
+                        new_decls.push(did);
+                    }
+                    continue;
+                }
+
+                new_decls.push(did);
             }
 
             self.ast.packages[p_idx].decls = new_decls;
 
-            // 3. Expand statement and expression macro calls inside all function and impl bodies.
+            // 4. Validate `extern "C" { ... }` item attributes (covering declarations emitted
+            //    on any round, including round 64) and expand statement/expression/type-level
+            //    macro calls inside declarations with no pending outer attributes (strict
+            //    outer-to-inner ordering).
             let cur_decls = self.ast.packages[p_idx].decls.clone();
             for did in cur_decls {
-                match self.ast.decl_kind(did) {
-                    DeclKind::Func { body: Some(b), .. } => {
-                        self.expand_stmt(pkg_id, b);
-                    }
-                    DeclKind::Impl { methods, .. } => {
-                        let mids = self.ast.decl_slice(methods).to_vec();
-                        for mid in mids {
-                            if let DeclKind::Func { body: Some(b), .. } = self.ast.decl_kind(mid) {
-                                self.expand_stmt(pkg_id, b);
-                            }
-                        }
-                    }
-                    DeclKind::Const { value, .. } => {
-                        self.expand_expr(pkg_id, value);
-                    }
-                    _ => {}
+                if self.first_expandable_attr(did).is_none() {
+                    self.validate_extern_block_item_attrs(did);
+                    self.expand_decl_contents(pkg_id, did);
                 }
             }
         }
     }
 
+    /// Rejects non-FFI attributes inside `extern "C" { ... }` items.
+    fn validate_extern_block_item_attrs(&mut self, did: DeclId) {
+        if let DeclKind::ExternBlock { items, .. } = self.ast.decl_kind(did) {
+            let item_ids = self.ast.decl_slice(items).to_vec();
+            for item_id in item_ids {
+                if let Some((_, aid)) = self.first_expandable_attr(item_id) {
+                    let aname = match self.ast.attrs.pkg()[aid.index()] {
+                        Some((pkg_sym, _)) => format!(
+                            "{}.{}",
+                            self.interner.resolve(pkg_sym),
+                            self.interner.resolve(self.ast.attrs.name()[aid.index()])
+                        ),
+                        None => self
+                            .interner
+                            .resolve(self.ast.attrs.name()[aid.index()])
+                            .to_owned(),
+                    };
+                    let aspan = self.ast.attrs.span()[aid.index()];
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "attribute `#[{aname}]` cannot be applied to an `extern \"C\"` declaration"
+                        ))
+                        .with_code("E0277")
+                        .with_label(aspan, "invalid attribute inside `extern` block"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn expand_derive_attr(
+        &mut self,
+        pkg_id: PkgId,
+        did: DeclId,
+        aid: AttrId,
+        attr_span: Span,
+        new_decls: &mut Vec<DeclId>,
+    ) {
+        let AttrKind::List(arg_range) = self.ast.attrs.kind()[aid.index()] else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "`#[derive]` requires a parenthesized list of derive macros, e.g. `#[derive(Clone)]`",
+                )
+                .with_code("E0275")
+                .with_label(attr_span, "expected `#[derive(...)]`"),
+            );
+            return;
+        };
+        if arg_range.is_empty() {
+            self.total_expansions += 1;
+            return;
+        }
+        let arg_ids = self.ast.attr_arg_slice(arg_range).to_vec();
+        for arg_id in arg_ids {
+            let Some((dpkg, dname_sym, dname_span)) = self.ast.attr_arg_as_path(arg_id) else {
+                let arg_span = self.ast.attr_args.span()[arg_id.index()];
+                self.diagnostics.push(
+                    Diagnostic::error("expected identifier or `pkg.Name` in `#[derive(...)]`")
+                        .with_code("E0275")
+                        .with_label(arg_span, "expected derive macro name"),
+                );
+                continue;
+            };
+            let dname = self.interner.resolve(dname_sym).to_owned();
+
+            // Built-in `#[derive(Clone)]` / `#[derive(Eq)]` when unqualified and not shadowed.
+            if dpkg.is_none()
+                && matches!(dname.as_str(), "Clone" | "Eq")
+                && !self.macro_defs.contains_key(&(pkg_id, dname_sym))
+            {
+                let ctx = self.fresh_ctx();
+                if let Some(gen_decls) = derive::expand_builtin_derive(
+                    &dname,
+                    did,
+                    attr_span,
+                    ctx,
+                    self.ast,
+                    self.sources,
+                    self.interner,
+                    self.diagnostics,
+                ) {
+                    new_decls.extend(gen_decls);
+                    self.total_expansions += 1;
+                }
+                continue;
+            }
+
+            // Custom JIT-compiled `#[derive_macro]`.
+            if let Some(gen_decls) =
+                self.expand_custom_derive(pkg_id, did, dpkg, dname_sym, dname_span, attr_span)
+            {
+                new_decls.extend(gen_decls);
+                self.total_expansions += 1;
+            }
+        }
+    }
+
+    fn expand_type_params(&mut self, pkg_id: PkgId, type_params: IdxRange<mink_ast::TypeParamId>) {
+        let tp_ids = self.ast.type_param_slice(type_params).to_vec();
+        for tpid in tp_ids {
+            let bounds = self.ast.type_params.bounds()[tpid.index()];
+            let b_ids = self.ast.type_slice(bounds).to_vec();
+            for b in b_ids {
+                self.expand_type(pkg_id, b);
+            }
+        }
+    }
+
+    fn expand_decl_contents(&mut self, pkg_id: PkgId, did: DeclId) {
+        match self.ast.decl_kind(did) {
+            DeclKind::Func {
+                type_params,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                let pids = self.ast.param_slice(params).to_vec();
+                for pid in pids {
+                    let pty = self.ast.params.ty()[pid.index()];
+                    self.expand_type(pkg_id, pty);
+                }
+                if let Some(rt) = return_type {
+                    self.expand_type(pkg_id, rt);
+                }
+                if let Some(b) = body {
+                    self.expand_stmt(pkg_id, b);
+                }
+            }
+            DeclKind::ExternFunc {
+                params,
+                return_type,
+                ..
+            } => {
+                let pids = self.ast.param_slice(params).to_vec();
+                for pid in pids {
+                    let pty = self.ast.params.ty()[pid.index()];
+                    self.expand_type(pkg_id, pty);
+                }
+                if let Some(rt) = return_type {
+                    self.expand_type(pkg_id, rt);
+                }
+            }
+            DeclKind::ExternBlock { items, .. } => {
+                let item_ids = self.ast.decl_slice(items).to_vec();
+                for item_id in item_ids {
+                    self.expand_decl_contents(pkg_id, item_id);
+                }
+            }
+            DeclKind::Struct {
+                type_params,
+                fields,
+                ..
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                let fids = self.ast.field_slice(fields).to_vec();
+                for fid in fids {
+                    let fty = self.ast.fields.ty()[fid.index()];
+                    self.expand_type(pkg_id, fty);
+                }
+            }
+            DeclKind::Enum {
+                type_params,
+                variants,
+                ..
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                let vids = self.ast.variant_slice(variants).to_vec();
+                for vid in vids {
+                    let fields = self.ast.variants.fields()[vid.index()];
+                    let ftys = self.ast.type_slice(fields).to_vec();
+                    for t in ftys {
+                        self.expand_type(pkg_id, t);
+                    }
+                }
+            }
+            DeclKind::TypeAlias {
+                type_params,
+                target,
+                ..
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                self.expand_type(pkg_id, target);
+            }
+            DeclKind::Newtype {
+                type_params,
+                underlying,
+                ..
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                self.expand_type(pkg_id, underlying);
+            }
+            DeclKind::Impl {
+                type_params,
+                interface,
+                target_type,
+                assoc_bindings,
+                methods,
+            } => {
+                self.expand_type_params(pkg_id, type_params);
+                if let Some(iface) = interface {
+                    self.expand_type(pkg_id, iface);
+                }
+                self.expand_type(pkg_id, target_type);
+                let bids = self.ast.assoc_type_bind_slice(assoc_bindings).to_vec();
+                for bid in bids {
+                    let bty = self.ast.assoc_type_binds.ty()[bid.index()];
+                    self.expand_type(pkg_id, bty);
+                }
+                let mids = self.ast.decl_slice(methods).to_vec();
+                for mid in mids {
+                    self.expand_decl_contents(pkg_id, mid);
+                }
+            }
+            DeclKind::Interface {
+                embedded, methods, ..
+            } => {
+                let eids = self.ast.type_slice(embedded).to_vec();
+                for eid in eids {
+                    self.expand_type(pkg_id, eid);
+                }
+                let mids = self.ast.decl_slice(methods).to_vec();
+                for mid in mids {
+                    self.expand_decl_contents(pkg_id, mid);
+                }
+            }
+            DeclKind::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.expand_type(pkg_id, t);
+                }
+                self.expand_expr(pkg_id, value);
+            }
+            DeclKind::Var { ty, init, .. } => {
+                if let Some(t) = ty {
+                    self.expand_type(pkg_id, t);
+                }
+                if let Some(e) = init {
+                    self.expand_expr(pkg_id, e);
+                }
+            }
+            DeclKind::Macro { .. } | DeclKind::MacroCall { .. } | DeclKind::Error => {}
+        }
+    }
+
+    fn expand_type(&mut self, pkg_id: PkgId, ty_id: mink_ast::TypeId) {
+        match self.ast.type_kind(ty_id) {
+            mink_ast::TypeKind::Array { len, elem } => {
+                self.expand_expr(pkg_id, len);
+                self.expand_type(pkg_id, elem);
+            }
+            mink_ast::TypeKind::Slice(inner)
+            | mink_ast::TypeKind::Chan(inner)
+            | mink_ast::TypeKind::Ptr(inner)
+            | mink_ast::TypeKind::Assoc { base: inner, .. } => {
+                self.expand_type(pkg_id, inner);
+            }
+            mink_ast::TypeKind::Map { key, val } => {
+                self.expand_type(pkg_id, key);
+                self.expand_type(pkg_id, val);
+            }
+            mink_ast::TypeKind::Generic { args, .. }
+            | mink_ast::TypeKind::Qualified { args, .. }
+            | mink_ast::TypeKind::Tuple(args) => {
+                let tids = self.ast.type_slice(args).to_vec();
+                for t in tids {
+                    self.expand_type(pkg_id, t);
+                }
+            }
+            mink_ast::TypeKind::Func {
+                params,
+                return_type,
+                ..
+            } => {
+                let tids = self.ast.type_slice(params).to_vec();
+                for t in tids {
+                    self.expand_type(pkg_id, t);
+                }
+                if let Some(rt) = return_type {
+                    self.expand_type(pkg_id, rt);
+                }
+            }
+            mink_ast::TypeKind::Named(_)
+            | mink_ast::TypeKind::SelfType
+            | mink_ast::TypeKind::Error => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn invoke_macro_jit(
         &mut self,
         def: &MacroDef,
         call_span: Span,
         call_ctx: SyntaxContext,
+        current_attr_item: Option<DeclId>,
         initial_nodes: Vec<HostNode>,
         arg_handles: &[i64],
+        item_handle: Option<i64>,
     ) -> Option<HostNode> {
         let jit = self.jit?;
         let exp_ctx = self.fresh_ctx();
@@ -574,22 +1259,16 @@ impl<'a> Expander<'a> {
             call_span,
             call_ctx,
             exp_ctx,
+            current_attr_item,
             initial_nodes,
             || match def.shape {
                 ParamShape::Fixed(_) => jit.call_i64_args(&def.link_name, arg_handles),
-                ParamShape::VariadicSlice => {
-                    let mut buf: Vec<i64> = arg_handles.to_vec();
-                    let slice = MinkSlice {
-                        ptr: if buf.is_empty() {
-                            std::ptr::null_mut()
-                        } else {
-                            buf.as_mut_ptr() as *mut u8
-                        },
-                        len: buf.len() as i64,
-                        cap: buf.capacity() as i64,
-                    };
-                    jit.call_i64_slice_1(&def.link_name, &slice)
-                }
+                ParamShape::VariadicSlice => jit.call_i64_slice_elems(&def.link_name, arg_handles),
+                ParamShape::AttrArgsAndItem => jit.call_i64_slice_i64(
+                    &def.link_name,
+                    arg_handles,
+                    item_handle.expect("AttrArgsAndItem requires item_handle"),
+                ),
             },
         );
 
@@ -602,8 +1281,17 @@ impl<'a> Expander<'a> {
         }
         if result_handle <= 0 || (result_handle as usize) > nodes.len() {
             let mname = self.interner.resolve(def.name);
+            let msg = match def.kind {
+                MacroKind::FuncLike => format!("macro `{mname}!` returned an invalid `Ast` handle"),
+                MacroKind::Derive => {
+                    format!("derive macro `{mname}` returned an invalid `Ast` handle")
+                }
+                MacroKind::Attr => {
+                    format!("attribute macro `#[{mname}]` returned an invalid `Ast` handle")
+                }
+            };
             self.diagnostics.push(
-                Diagnostic::error(format!("macro `{mname}!` returned an invalid `Ast` handle"))
+                Diagnostic::error(msg)
                     .with_code("E0272")
                     .with_label(call_span, "macro failed to produce a valid AST node"),
             );
@@ -626,6 +1314,178 @@ impl<'a> Expander<'a> {
                 false
             }
             _ => true,
+        }
+    }
+
+    fn expand_attr_macro(
+        &mut self,
+        from_pkg: PkgId,
+        item_decl: DeclId,
+        aid: AttrId,
+    ) -> Option<Vec<DeclId>> {
+        let attr_pkg = self.ast.attrs.pkg()[aid.index()];
+        let attr_name = self.ast.attrs.name()[aid.index()];
+        let attr_name_span = self.ast.attrs.name_span()[aid.index()];
+        let attr_span = self.ast.attrs.span()[aid.index()];
+        let attr_kind = self.ast.attrs.kind()[aid.index()];
+
+        let def = self.resolve_macro(
+            from_pkg,
+            attr_pkg,
+            attr_name,
+            attr_name_span,
+            InvokeContext::Attr,
+        )?;
+
+        match def.kind {
+            MacroKind::Attr => {}
+            MacroKind::FuncLike => {
+                let name_s = self.interner.resolve(attr_name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "macro `{name_s}` is not marked with `#[attr_macro]`"
+                    ))
+                    .with_code("E0277")
+                    .with_label(attr_name_span, "cannot be used as an attribute macro")
+                    .with_secondary_label(
+                        def.name_span,
+                        "macro defined here without `#[attr_macro]`",
+                    ),
+                );
+                return None;
+            }
+            MacroKind::Derive => {
+                let name_s = self.interner.resolve(attr_name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "macro `{name_s}` is marked with `#[derive_macro]`, not `#[attr_macro]`"
+                    ))
+                    .with_code("E0277")
+                    .with_label(
+                        attr_name_span,
+                        "cannot be used as a standalone attribute macro",
+                    )
+                    .with_secondary_label(def.name_span, "derive macro defined here")
+                    .with_help(format!("use `#[derive({name_s})]`")),
+                );
+                return None;
+            }
+        }
+
+        if !matches!(
+            self.ast.decl_kind(item_decl),
+            DeclKind::Func { .. } | DeclKind::Struct { .. } | DeclKind::Enum { .. }
+        ) {
+            let name_s = self.interner.resolve(attr_name);
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "attribute macro `#[{name_s}]` can only be applied to a `fn`, `struct`, or `enum` declaration"
+                ))
+                .with_code("E0277")
+                .with_label(attr_span, "expected `fn`, `struct`, or `enum` declaration"),
+            );
+            return None;
+        }
+
+        let call_ctx = self.ast.attrs.context()[aid.index()];
+        let node = match def.shape {
+            ParamShape::Fixed(1) => {
+                match attr_kind {
+                    AttrKind::Marker => {}
+                    AttrKind::List(r) if r.is_empty() => {}
+                    AttrKind::List(r) => {
+                        let name_s = self.interner.resolve(attr_name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "attribute macro `#[{name_s}]` does not accept arguments, found {}",
+                                r.len()
+                            ))
+                            .with_code("E0271")
+                            .with_label(attr_span, "unexpected attribute arguments")
+                            .with_help(format!(
+                                "declare `macro {name_s}(args []Ast, item Ast) Ast` to accept attribute arguments"
+                            )),
+                        );
+                        return None;
+                    }
+                    AttrKind::NameValue(_) => {
+                        let name_s = self.interner.resolve(attr_name);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "attribute macro `#[{name_s}]` does not accept a value argument"
+                            ))
+                            .with_code("E0271")
+                            .with_label(attr_span, "unexpected attribute value")
+                            .with_help(format!(
+                                "declare `macro {name_s}(args []Ast, item Ast) Ast` to accept attribute arguments"
+                            )),
+                        );
+                        return None;
+                    }
+                }
+                self.invoke_macro_jit(
+                    &def,
+                    attr_span,
+                    call_ctx,
+                    Some(item_decl),
+                    vec![HostNode::Decl(item_decl)],
+                    &[1],
+                    None,
+                )?
+            }
+            ParamShape::AttrArgsAndItem => {
+                let mut initial_nodes = Vec::new();
+                match attr_kind {
+                    AttrKind::Marker => {}
+                    AttrKind::NameValue(expr_id) => {
+                        initial_nodes.push(HostNode::Expr(expr_id));
+                    }
+                    AttrKind::List(r) => {
+                        let arg_ids = self.ast.attr_arg_slice(r).to_vec();
+                        for arg_id in arg_ids {
+                            let val_expr = self.ast.attr_args.value()[arg_id.index()];
+                            if let Some((key, _)) = self.ast.attr_args.key()[arg_id.index()] {
+                                initial_nodes.push(HostNode::AttrKv {
+                                    key,
+                                    value: val_expr,
+                                });
+                            } else {
+                                initial_nodes.push(HostNode::Expr(val_expr));
+                            }
+                        }
+                    }
+                }
+                let arg_count = initial_nodes.len();
+                initial_nodes.push(HostNode::Decl(item_decl));
+                let item_handle = (arg_count + 1) as i64;
+                let arg_handles: Vec<i64> = (1..=arg_count as i64).collect();
+                self.invoke_macro_jit(
+                    &def,
+                    attr_span,
+                    call_ctx,
+                    Some(item_decl),
+                    initial_nodes,
+                    &arg_handles,
+                    Some(item_handle),
+                )?
+            }
+            _ => unreachable!("validated #[attr_macro] must have Fixed(1) or AttrArgsAndItem"),
+        };
+
+        match node {
+            HostNode::Decls(decls) => Some(decls),
+            HostNode::Decl(d) => Some(vec![d]),
+            _ => {
+                let name_s = self.interner.resolve(attr_name);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "attribute macro `#[{name_s}]` must return declarations via `ast_parse_decls` or the input `item`"
+                    ))
+                    .with_code("E0272")
+                    .with_label(attr_span, "expected declarations AST"),
+                );
+                None
+            }
         }
     }
 
@@ -653,8 +1513,9 @@ impl<'a> Expander<'a> {
             return None;
         }
 
-        let def = self.resolve_macro(from_pkg, pkg_alias, name, name_span)?;
-        if !def.is_derive {
+        let def =
+            self.resolve_macro(from_pkg, pkg_alias, name, name_span, InvokeContext::Derive)?;
+        if def.kind != MacroKind::Derive {
             let dname = self.interner.resolve(name);
             self.diagnostics.push(
                 Diagnostic::error(format!(
@@ -675,8 +1536,10 @@ impl<'a> Expander<'a> {
             &def,
             attr_span,
             call_ctx,
+            None,
             vec![HostNode::Decl(item_decl)],
             &[1],
+            None,
         )?;
         match node {
             HostNode::Decls(decls) => Some(decls),
@@ -706,13 +1569,23 @@ impl<'a> Expander<'a> {
         call_ctx: SyntaxContext,
         args: &[ExprId],
     ) -> Option<Vec<DeclId>> {
-        let def = self.resolve_macro(from_pkg, pkg_alias, name, name_span)?;
+        let def = self.resolve_macro(
+            from_pkg,
+            pkg_alias,
+            name,
+            name_span,
+            InvokeContext::FuncLike,
+        )?;
+        if !self.check_funclike_kind(&def, name_span) {
+            return None;
+        }
         if !self.check_arity(&def, args.len(), call_span) {
             return None;
         }
         let initial: Vec<HostNode> = args.iter().map(|&e| HostNode::Expr(e)).collect();
         let handles: Vec<i64> = (1..=args.len() as i64).collect();
-        let node = self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)?;
+        let node =
+            self.invoke_macro_jit(&def, call_span, call_ctx, None, initial, &handles, None)?;
         match node {
             HostNode::Decls(decls) => Some(decls),
             HostNode::Decl(d) => Some(vec![d]),
@@ -741,16 +1614,21 @@ impl<'a> Expander<'a> {
                 let call_span = self.ast.stmt_span(stmt_id);
                 let call_ctx = self.ast.stmt_context(stmt_id);
                 let arg_ids = self.ast.expr_slice(args).to_vec();
-                let Some(def) = self.resolve_macro(pkg_id, pkg, name, name_span) else {
+                let Some(def) =
+                    self.resolve_macro(pkg_id, pkg, name, name_span, InvokeContext::FuncLike)
+                else {
                     return;
                 };
+                if !self.check_funclike_kind(&def, name_span) {
+                    return;
+                }
                 if !self.check_arity(&def, arg_ids.len(), call_span) {
                     return;
                 }
                 let initial: Vec<HostNode> = arg_ids.iter().map(|&e| HostNode::Expr(e)).collect();
                 let handles: Vec<i64> = (1..=arg_ids.len() as i64).collect();
                 let Some(node) =
-                    self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
+                    self.invoke_macro_jit(&def, call_span, call_ctx, None, initial, &handles, None)
                 else {
                     return;
                 };
@@ -791,15 +1669,37 @@ impl<'a> Expander<'a> {
                 }
             }
             StmtKind::ShortVarDecl { init, .. } => self.expand_expr(pkg_id, init),
-            StmtKind::VarDecl { init, .. } => {
+            StmtKind::MultiShortVarDecl { values, .. } => {
+                let ids = self.ast.expr_slice(values).to_vec();
+                for v in ids {
+                    self.expand_expr(pkg_id, v);
+                }
+            }
+            StmtKind::VarDecl { ty, init, .. } => {
+                self.expand_type(pkg_id, ty);
                 if let Some(e) = init {
                     self.expand_expr(pkg_id, e);
                 }
             }
-            StmtKind::Const { value, .. } => self.expand_expr(pkg_id, value),
+            StmtKind::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.expand_type(pkg_id, t);
+                }
+                self.expand_expr(pkg_id, value);
+            }
             StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
                 self.expand_expr(pkg_id, target);
                 self.expand_expr(pkg_id, value);
+            }
+            StmtKind::MultiAssign { targets, values } => {
+                let tids = self.ast.expr_slice(targets).to_vec();
+                for t in tids {
+                    self.expand_expr(pkg_id, t);
+                }
+                let vids = self.ast.expr_slice(values).to_vec();
+                for v in vids {
+                    self.expand_expr(pkg_id, v);
+                }
             }
             StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
                 self.expand_expr(pkg_id, e)
@@ -840,6 +1740,11 @@ impl<'a> Expander<'a> {
                 self.expand_expr(pkg_id, scrutinee);
                 let arm_ids = self.ast.match_arm_slice(arms).to_vec();
                 for aid in arm_ids {
+                    let pat = self.ast.match_arms.pattern()[aid.index()];
+                    self.expand_pattern(pkg_id, pat);
+                    if let Some(guard) = self.ast.match_arms.guard()[aid.index()] {
+                        self.expand_expr(pkg_id, guard);
+                    }
                     let body = self.ast.match_arms.body()[aid.index()];
                     self.expand_stmt(pkg_id, body);
                 }
@@ -865,12 +1770,50 @@ impl<'a> Expander<'a> {
                 self.expand_expr(pkg_id, iter);
                 self.expand_stmt(pkg_id, body);
             }
+            StmtKind::Labeled { body, .. } => self.expand_stmt(pkg_id, body),
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
                     self.expand_expr(pkg_id, e);
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Error => {}
+        }
+    }
+
+    fn expand_pattern(&mut self, pkg_id: PkgId, pat_id: PatternId) {
+        match self.ast.pattern_kind(pat_id) {
+            PatternKind::Variant { args, .. }
+            | PatternKind::Tuple(args)
+            | PatternKind::Or(args) => {
+                let subs = self.ast.pattern_slice(args).to_vec();
+                for sub in subs {
+                    self.expand_pattern(pkg_id, sub);
+                }
+            }
+            PatternKind::Range { lo, hi, .. } => {
+                self.expand_pattern(pkg_id, lo);
+                self.expand_pattern(pkg_id, hi);
+            }
+            PatternKind::Struct {
+                type_args, fields, ..
+            } => {
+                let targs = self.ast.type_slice(type_args).to_vec();
+                for t in targs {
+                    self.expand_type(pkg_id, t);
+                }
+                let fids = self.ast.field_pat_slice(fields).to_vec();
+                for fid in fids {
+                    let sub = self.ast.field_pats.pat()[fid.index()];
+                    self.expand_pattern(pkg_id, sub);
+                }
+            }
+            PatternKind::Wildcard
+            | PatternKind::IntLit { .. }
+            | PatternKind::RuneLit(_)
+            | PatternKind::BoolLit(_)
+            | PatternKind::StrLit(_)
+            | PatternKind::Ident(_)
+            | PatternKind::Error => {}
         }
     }
 
@@ -885,16 +1828,21 @@ impl<'a> Expander<'a> {
                 let call_span = self.ast.expr_span(expr_id);
                 let call_ctx = self.ast.expr_context(expr_id);
                 let arg_ids = self.ast.expr_slice(args).to_vec();
-                let Some(def) = self.resolve_macro(pkg_id, pkg, name, name_span) else {
+                let Some(def) =
+                    self.resolve_macro(pkg_id, pkg, name, name_span, InvokeContext::FuncLike)
+                else {
                     return;
                 };
+                if !self.check_funclike_kind(&def, name_span) {
+                    return;
+                }
                 if !self.check_arity(&def, arg_ids.len(), call_span) {
                     return;
                 }
                 let initial: Vec<HostNode> = arg_ids.iter().map(|&e| HostNode::Expr(e)).collect();
                 let handles: Vec<i64> = (1..=arg_ids.len() as i64).collect();
                 let Some(node) =
-                    self.invoke_macro_jit(&def, call_span, call_ctx, initial, &handles)
+                    self.invoke_macro_jit(&def, call_span, call_ctx, None, initial, &handles, None)
                 else {
                     return;
                 };
@@ -920,26 +1868,77 @@ impl<'a> Expander<'a> {
                     }
                 }
             }
-            ExprKind::GenericInst { base, .. }
-            | ExprKind::Field { base, .. }
+            ExprKind::GenericInst { base, args } => {
+                self.expand_expr(pkg_id, base);
+                let tids = self.ast.type_slice(args).to_vec();
+                for t in tids {
+                    self.expand_type(pkg_id, t);
+                }
+            }
+            ExprKind::Field { base, .. }
             | ExprKind::TupleIndex { base, .. }
             | ExprKind::Unary { operand: base, .. }
             | ExprKind::Recv(base)
-            | ExprKind::Try(base) => self.expand_expr(pkg_id, base),
-            ExprKind::Tuple(range) | ExprKind::SliceLit { elems: range, .. } => {
+            | ExprKind::Try(base)
+            | ExprKind::Spread(base) => self.expand_expr(pkg_id, base),
+            ExprKind::Tuple(range) => {
                 let ids = self.ast.expr_slice(range).to_vec();
                 for e in ids {
                     self.expand_expr(pkg_id, e);
                 }
             }
-            ExprKind::StructLit { fields, .. } => {
+            ExprKind::SliceLit { elem_ty, elems } => {
+                self.expand_type(pkg_id, elem_ty);
+                let ids = self.ast.expr_slice(elems).to_vec();
+                for e in ids {
+                    self.expand_expr(pkg_id, e);
+                }
+            }
+            ExprKind::ArrayLit {
+                len,
+                elem_ty,
+                elems,
+            } => {
+                if let Some(n) = len {
+                    self.expand_expr(pkg_id, n);
+                }
+                self.expand_type(pkg_id, elem_ty);
+                let ids = self.ast.expr_slice(elems).to_vec();
+                for e in ids {
+                    self.expand_expr(pkg_id, e);
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                self.expand_expr(pkg_id, value);
+                self.expand_expr(pkg_id, len);
+            }
+            ExprKind::TypeConv { ty, args } => {
+                self.expand_type(pkg_id, ty);
+                let ids = self.ast.expr_slice(args).to_vec();
+                for e in ids {
+                    self.expand_expr(pkg_id, e);
+                }
+            }
+            ExprKind::StructLit {
+                type_args, fields, ..
+            } => {
+                let tids = self.ast.type_slice(type_args).to_vec();
+                for t in tids {
+                    self.expand_type(pkg_id, t);
+                }
                 let fids = self.ast.field_init_slice(fields).to_vec();
                 for fid in fids {
                     let val = self.ast.field_inits.value()[fid.index()];
                     self.expand_expr(pkg_id, val);
                 }
             }
-            ExprKind::MapLit { entries, .. } => {
+            ExprKind::MapLit {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                self.expand_type(pkg_id, key_ty);
+                self.expand_type(pkg_id, val_ty);
                 let eids = self.ast.map_entry_slice(entries).to_vec();
                 for eid in eids {
                     let k = self.ast.map_entries.key()[eid.index()];
@@ -948,7 +1947,8 @@ impl<'a> Expander<'a> {
                     self.expand_expr(pkg_id, v);
                 }
             }
-            ExprKind::Make { cap, .. } => {
+            ExprKind::Make { ty, cap } => {
+                self.expand_type(pkg_id, ty);
                 if let Some(c) = cap {
                     self.expand_expr(pkg_id, c);
                 }
@@ -966,8 +1966,17 @@ impl<'a> Expander<'a> {
                     self.expand_expr(pkg_id, h);
                 }
             }
-            ExprKind::MethodCall { receiver, args, .. } => {
+            ExprKind::MethodCall {
+                receiver,
+                type_args,
+                args,
+                ..
+            } => {
                 self.expand_expr(pkg_id, receiver);
+                let tids = self.ast.type_slice(type_args).to_vec();
+                for t in tids {
+                    self.expand_type(pkg_id, t);
+                }
                 let aids = self.ast.expr_slice(args).to_vec();
                 for a in aids {
                     self.expand_expr(pkg_id, a);
@@ -984,15 +1993,29 @@ impl<'a> Expander<'a> {
                     self.expand_expr(pkg_id, a);
                 }
             }
-            ExprKind::Closure { body, .. } => {
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => {
+                let pids = self.ast.param_slice(params).to_vec();
+                for pid in pids {
+                    let pty = self.ast.params.ty()[pid.index()];
+                    self.expand_type(pkg_id, pty);
+                }
+                if let Some(rt) = return_type {
+                    self.expand_type(pkg_id, rt);
+                }
                 self.expand_stmt(pkg_id, body);
             }
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::RuneLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::Ident(_)
             | ExprKind::SelfValue
+            | ExprKind::SelfType
             | ExprKind::Error => {}
         }
     }
@@ -1003,18 +2026,473 @@ impl<'a> Expander<'a> {
                 if matches!(self.ast.decl_kind(did), DeclKind::MacroCall { .. }) {
                     return Some(self.ast.decl_span(did));
                 }
-            }
-        }
-        for i in 0..self.ast.stmts.len() {
-            if matches!(self.ast.stmts.kind()[i], StmtKind::MacroCall { .. }) {
-                return Some(self.ast.stmts.span()[i]);
-            }
-        }
-        for i in 0..self.ast.exprs.len() {
-            if matches!(self.ast.exprs.kind()[i], ExprKind::MacroCall { .. }) {
-                return Some(self.ast.exprs.span()[i]);
+                if matches!(
+                    self.ast.decl_kind(did),
+                    DeclKind::Macro { .. } | DeclKind::Error
+                ) {
+                    continue;
+                }
+                if let Some((_, aid)) = self.first_expandable_attr(did) {
+                    return Some(self.ast.attrs.span()[aid.index()]);
+                }
+                if let Some(sp) = self.first_unexpanded_in_decl(did) {
+                    return Some(sp);
+                }
             }
         }
         None
+    }
+
+    fn first_unexpanded_in_decl(&self, did: DeclId) -> Option<Span> {
+        match self.ast.decl_kind(did) {
+            DeclKind::Func {
+                type_params,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                if let Some(sp) = self.first_unexpanded_in_type_params(type_params) {
+                    return Some(sp);
+                }
+                for &pid in self.ast.param_slice(params) {
+                    if let Some(sp) =
+                        self.first_unexpanded_in_type(self.ast.params.ty()[pid.index()])
+                    {
+                        return Some(sp);
+                    }
+                }
+                if let Some(rt) = return_type
+                    && let Some(sp) = self.first_unexpanded_in_type(rt)
+                {
+                    return Some(sp);
+                }
+                body.and_then(|b| self.first_unexpanded_in_stmt(b))
+            }
+            DeclKind::ExternFunc {
+                params,
+                return_type,
+                ..
+            } => {
+                for &pid in self.ast.param_slice(params) {
+                    if let Some(sp) =
+                        self.first_unexpanded_in_type(self.ast.params.ty()[pid.index()])
+                    {
+                        return Some(sp);
+                    }
+                }
+                return_type.and_then(|rt| self.first_unexpanded_in_type(rt))
+            }
+            DeclKind::ExternBlock { items, .. } => {
+                self.ast.decl_slice(items).iter().find_map(|&item| {
+                    self.first_expandable_attr(item)
+                        .map(|(_, aid)| self.ast.attrs.span()[aid.index()])
+                        .or_else(|| self.first_unexpanded_in_decl(item))
+                })
+            }
+            DeclKind::Struct {
+                type_params,
+                fields,
+                ..
+            } => self
+                .first_unexpanded_in_type_params(type_params)
+                .or_else(|| {
+                    self.ast.field_slice(fields).iter().find_map(|&fid| {
+                        self.first_unexpanded_in_type(self.ast.fields.ty()[fid.index()])
+                    })
+                }),
+            DeclKind::Enum {
+                type_params,
+                variants,
+                ..
+            } => self
+                .first_unexpanded_in_type_params(type_params)
+                .or_else(|| {
+                    self.ast.variant_slice(variants).iter().find_map(|&vid| {
+                        self.ast
+                            .type_slice(self.ast.variants.fields()[vid.index()])
+                            .iter()
+                            .find_map(|&tid| self.first_unexpanded_in_type(tid))
+                    })
+                }),
+            DeclKind::TypeAlias {
+                type_params,
+                target,
+                ..
+            }
+            | DeclKind::Newtype {
+                type_params,
+                underlying: target,
+                ..
+            } => self
+                .first_unexpanded_in_type_params(type_params)
+                .or_else(|| self.first_unexpanded_in_type(target)),
+            DeclKind::Interface {
+                embedded, methods, ..
+            } => self
+                .ast
+                .type_slice(embedded)
+                .iter()
+                .find_map(|&tid| self.first_unexpanded_in_type(tid))
+                .or_else(|| {
+                    self.ast
+                        .decl_slice(methods)
+                        .iter()
+                        .find_map(|&mid| self.first_unexpanded_in_decl(mid))
+                }),
+            DeclKind::Impl {
+                type_params,
+                interface,
+                target_type,
+                assoc_bindings,
+                methods,
+            } => self
+                .first_unexpanded_in_type_params(type_params)
+                .or_else(|| interface.and_then(|i| self.first_unexpanded_in_type(i)))
+                .or_else(|| self.first_unexpanded_in_type(target_type))
+                .or_else(|| {
+                    self.ast
+                        .assoc_type_bind_slice(assoc_bindings)
+                        .iter()
+                        .find_map(|&bid| {
+                            self.first_unexpanded_in_type(
+                                self.ast.assoc_type_binds.ty()[bid.index()],
+                            )
+                        })
+                })
+                .or_else(|| {
+                    self.ast
+                        .decl_slice(methods)
+                        .iter()
+                        .find_map(|&mid| self.first_unexpanded_in_decl(mid))
+                }),
+            DeclKind::Const { ty, value, .. } => ty
+                .and_then(|t| self.first_unexpanded_in_type(t))
+                .or_else(|| self.first_unexpanded_in_expr(value)),
+            DeclKind::Var { ty, init, .. } => ty
+                .and_then(|t| self.first_unexpanded_in_type(t))
+                .or_else(|| init.and_then(|e| self.first_unexpanded_in_expr(e))),
+            DeclKind::MacroCall { .. } => Some(self.ast.decl_span(did)),
+            DeclKind::Macro { .. } | DeclKind::Error => None,
+        }
+    }
+
+    fn first_unexpanded_in_type_params(
+        &self,
+        type_params: IdxRange<mink_ast::TypeParamId>,
+    ) -> Option<Span> {
+        self.ast
+            .type_param_slice(type_params)
+            .iter()
+            .find_map(|&tp| {
+                self.ast
+                    .type_slice(self.ast.type_params.bounds()[tp.index()])
+                    .iter()
+                    .find_map(|&b| self.first_unexpanded_in_type(b))
+            })
+    }
+
+    fn first_unexpanded_in_type(&self, tid: mink_ast::TypeId) -> Option<Span> {
+        match self.ast.type_kind(tid) {
+            TypeKind::Ptr(inner) | TypeKind::Slice(inner) | TypeKind::Chan(inner) => {
+                self.first_unexpanded_in_type(inner)
+            }
+            TypeKind::Array { len, elem } => self
+                .first_unexpanded_in_expr(len)
+                .or_else(|| self.first_unexpanded_in_type(elem)),
+            TypeKind::Map { key, val } => self
+                .first_unexpanded_in_type(key)
+                .or_else(|| self.first_unexpanded_in_type(val)),
+            TypeKind::Generic { args, .. }
+            | TypeKind::Qualified { args, .. }
+            | TypeKind::Tuple(args) => self
+                .ast
+                .type_slice(args)
+                .iter()
+                .find_map(|&t| self.first_unexpanded_in_type(t)),
+            TypeKind::Func {
+                params,
+                return_type,
+                ..
+            } => self
+                .ast
+                .type_slice(params)
+                .iter()
+                .find_map(|&t| self.first_unexpanded_in_type(t))
+                .or_else(|| return_type.and_then(|rt| self.first_unexpanded_in_type(rt))),
+            TypeKind::Assoc { base, .. } => self.first_unexpanded_in_type(base),
+            TypeKind::Named(_) | TypeKind::SelfType | TypeKind::Error => None,
+        }
+    }
+
+    fn first_unexpanded_in_stmt(&self, sid: StmtId) -> Option<Span> {
+        match self.ast.stmt_kind(sid) {
+            StmtKind::MacroCall { .. } => Some(self.ast.stmt_span(sid)),
+            StmtKind::Block(stmts) => self
+                .ast
+                .stmt_slice(stmts)
+                .iter()
+                .find_map(|&s| self.first_unexpanded_in_stmt(s)),
+            StmtKind::ShortVarDecl { init, .. } => self.first_unexpanded_in_expr(init),
+            StmtKind::MultiShortVarDecl { values, .. } => self
+                .ast
+                .expr_slice(values)
+                .iter()
+                .find_map(|&e| self.first_unexpanded_in_expr(e)),
+            StmtKind::VarDecl { ty, init, .. } => self
+                .first_unexpanded_in_type(ty)
+                .or_else(|| init.and_then(|e| self.first_unexpanded_in_expr(e))),
+            StmtKind::Const { ty, value, .. } => ty
+                .and_then(|t| self.first_unexpanded_in_type(t))
+                .or_else(|| self.first_unexpanded_in_expr(value)),
+            StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
+                self.first_unexpanded_in_expr(target)
+                    .or_else(|| self.first_unexpanded_in_expr(value))
+            }
+            StmtKind::MultiAssign { targets, values } => self
+                .ast
+                .expr_slice(targets)
+                .iter()
+                .chain(self.ast.expr_slice(values).iter())
+                .find_map(|&e| self.first_unexpanded_in_expr(e)),
+            StmtKind::Expr(e) | StmtKind::Go { expr: e } | StmtKind::Defer { expr: e } => {
+                self.first_unexpanded_in_expr(e)
+            }
+            StmtKind::Send { chan, value } => self
+                .first_unexpanded_in_expr(chan)
+                .or_else(|| self.first_unexpanded_in_expr(value)),
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self
+                .first_unexpanded_in_expr(cond)
+                .or_else(|| self.first_unexpanded_in_stmt(then_block))
+                .or_else(|| else_branch.and_then(|eb| self.first_unexpanded_in_stmt(eb))),
+            StmtKind::Match { scrutinee, arms } => {
+                self.first_unexpanded_in_expr(scrutinee).or_else(|| {
+                    self.ast.match_arm_slice(arms).iter().find_map(|&aid| {
+                        self.first_unexpanded_in_pattern(self.ast.match_arms.pattern()[aid.index()])
+                            .or_else(|| {
+                                self.ast.match_arms.guard()[aid.index()]
+                                    .and_then(|g| self.first_unexpanded_in_expr(g))
+                            })
+                            .or_else(|| {
+                                self.first_unexpanded_in_stmt(
+                                    self.ast.match_arms.body()[aid.index()],
+                                )
+                            })
+                    })
+                })
+            }
+            StmtKind::Select { arms } => self.ast.select_arm_slice(arms).iter().find_map(|&aid| {
+                let arm_expr = match self.ast.select_arms.kind()[aid.index()] {
+                    mink_ast::SelectArmKind::Recv { chan, .. } => {
+                        self.first_unexpanded_in_expr(chan)
+                    }
+                    mink_ast::SelectArmKind::Send { chan, value } => self
+                        .first_unexpanded_in_expr(chan)
+                        .or_else(|| self.first_unexpanded_in_expr(value)),
+                    mink_ast::SelectArmKind::Default => None,
+                };
+                arm_expr.or_else(|| {
+                    self.first_unexpanded_in_stmt(self.ast.select_arms.body()[aid.index()])
+                })
+            }),
+            StmtKind::For {
+                init,
+                cond,
+                post,
+                body,
+            } => init
+                .and_then(|i| self.first_unexpanded_in_stmt(i))
+                .or_else(|| cond.and_then(|c| self.first_unexpanded_in_expr(c)))
+                .or_else(|| post.and_then(|p| self.first_unexpanded_in_stmt(p)))
+                .or_else(|| self.first_unexpanded_in_stmt(body)),
+            StmtKind::ForRange { iter, body, .. } => self
+                .first_unexpanded_in_expr(iter)
+                .or_else(|| self.first_unexpanded_in_stmt(body)),
+            StmtKind::Labeled { body, .. } => self.first_unexpanded_in_stmt(body),
+            StmtKind::Return(opt) => opt.and_then(|e| self.first_unexpanded_in_expr(e)),
+            StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Error => None,
+        }
+    }
+
+    fn first_unexpanded_in_pattern(&self, pat_id: PatternId) -> Option<Span> {
+        match self.ast.pattern_kind(pat_id) {
+            PatternKind::Variant { args, .. }
+            | PatternKind::Tuple(args)
+            | PatternKind::Or(args) => self
+                .ast
+                .pattern_slice(args)
+                .iter()
+                .find_map(|&p| self.first_unexpanded_in_pattern(p)),
+            PatternKind::Range { lo, hi, .. } => self
+                .first_unexpanded_in_pattern(lo)
+                .or_else(|| self.first_unexpanded_in_pattern(hi)),
+            PatternKind::Struct {
+                type_args, fields, ..
+            } => self
+                .ast
+                .type_slice(type_args)
+                .iter()
+                .find_map(|&t| self.first_unexpanded_in_type(t))
+                .or_else(|| {
+                    self.ast.field_pat_slice(fields).iter().find_map(|&fid| {
+                        self.first_unexpanded_in_pattern(self.ast.field_pats.pat()[fid.index()])
+                    })
+                }),
+            PatternKind::Wildcard
+            | PatternKind::IntLit { .. }
+            | PatternKind::RuneLit(_)
+            | PatternKind::BoolLit(_)
+            | PatternKind::StrLit(_)
+            | PatternKind::Ident(_)
+            | PatternKind::Error => None,
+        }
+    }
+
+    fn first_unexpanded_in_expr(&self, eid: ExprId) -> Option<Span> {
+        match self.ast.expr_kind(eid) {
+            ExprKind::MacroCall { .. } => Some(self.ast.expr_span(eid)),
+            ExprKind::GenericInst { base, args } => {
+                self.first_unexpanded_in_expr(base).or_else(|| {
+                    self.ast
+                        .type_slice(args)
+                        .iter()
+                        .find_map(|&t| self.first_unexpanded_in_type(t))
+                })
+            }
+            ExprKind::Tuple(elems) => self
+                .ast
+                .expr_slice(elems)
+                .iter()
+                .find_map(|&e| self.first_unexpanded_in_expr(e)),
+            ExprKind::StructLit {
+                type_args, fields, ..
+            } => self
+                .ast
+                .type_slice(type_args)
+                .iter()
+                .find_map(|&t| self.first_unexpanded_in_type(t))
+                .or_else(|| {
+                    self.ast.field_init_slice(fields).iter().find_map(|&fid| {
+                        self.first_unexpanded_in_expr(self.ast.field_inits.value()[fid.index()])
+                    })
+                }),
+            ExprKind::SliceLit { elem_ty, elems } => {
+                self.first_unexpanded_in_type(elem_ty).or_else(|| {
+                    self.ast
+                        .expr_slice(elems)
+                        .iter()
+                        .find_map(|&e| self.first_unexpanded_in_expr(e))
+                })
+            }
+            ExprKind::ArrayLit {
+                len,
+                elem_ty,
+                elems,
+            } => len
+                .and_then(|n| self.first_unexpanded_in_expr(n))
+                .or_else(|| self.first_unexpanded_in_type(elem_ty))
+                .or_else(|| {
+                    self.ast
+                        .expr_slice(elems)
+                        .iter()
+                        .find_map(|&e| self.first_unexpanded_in_expr(e))
+                }),
+            ExprKind::ArrayRepeat { value, len } => self
+                .first_unexpanded_in_expr(value)
+                .or_else(|| self.first_unexpanded_in_expr(len)),
+            ExprKind::MapLit {
+                key_ty,
+                val_ty,
+                entries,
+            } => self
+                .first_unexpanded_in_type(key_ty)
+                .or_else(|| self.first_unexpanded_in_type(val_ty))
+                .or_else(|| {
+                    self.ast.map_entry_slice(entries).iter().find_map(|&mid| {
+                        self.first_unexpanded_in_expr(self.ast.map_entries.key()[mid.index()])
+                            .or_else(|| {
+                                self.first_unexpanded_in_expr(
+                                    self.ast.map_entries.value()[mid.index()],
+                                )
+                            })
+                    })
+                }),
+            ExprKind::Make { ty, cap } => self
+                .first_unexpanded_in_type(ty)
+                .or_else(|| cap.and_then(|c| self.first_unexpanded_in_expr(c))),
+            ExprKind::Index { base, index } => self
+                .first_unexpanded_in_expr(base)
+                .or_else(|| self.first_unexpanded_in_expr(index)),
+            ExprKind::Slice { base, low, high } => self
+                .first_unexpanded_in_expr(base)
+                .or_else(|| low.and_then(|e| self.first_unexpanded_in_expr(e)))
+                .or_else(|| high.and_then(|e| self.first_unexpanded_in_expr(e))),
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Recv(base)
+            | ExprKind::Try(base)
+            | ExprKind::Spread(base) => self.first_unexpanded_in_expr(base),
+            ExprKind::MethodCall {
+                receiver,
+                type_args,
+                args,
+                ..
+            } => self
+                .first_unexpanded_in_expr(receiver)
+                .or_else(|| {
+                    self.ast
+                        .type_slice(type_args)
+                        .iter()
+                        .find_map(|&t| self.first_unexpanded_in_type(t))
+                })
+                .or_else(|| {
+                    self.ast
+                        .expr_slice(args)
+                        .iter()
+                        .find_map(|&a| self.first_unexpanded_in_expr(a))
+                }),
+            ExprKind::Binary { lhs, rhs, .. } => self
+                .first_unexpanded_in_expr(lhs)
+                .or_else(|| self.first_unexpanded_in_expr(rhs)),
+            ExprKind::Call { callee, args } => {
+                self.first_unexpanded_in_expr(callee).or_else(|| {
+                    self.ast
+                        .expr_slice(args)
+                        .iter()
+                        .find_map(|&a| self.first_unexpanded_in_expr(a))
+                })
+            }
+            ExprKind::TypeConv { ty, args } => self.first_unexpanded_in_type(ty).or_else(|| {
+                self.ast
+                    .expr_slice(args)
+                    .iter()
+                    .find_map(|&a| self.first_unexpanded_in_expr(a))
+            }),
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => self
+                .ast
+                .param_slice(params)
+                .iter()
+                .find_map(|&pid| self.first_unexpanded_in_type(self.ast.params.ty()[pid.index()]))
+                .or_else(|| return_type.and_then(|rt| self.first_unexpanded_in_type(rt)))
+                .or_else(|| self.first_unexpanded_in_stmt(body)),
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::RuneLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::Ident(_)
+            | ExprKind::SelfValue
+            | ExprKind::SelfType
+            | ExprKind::Error => None,
+        }
     }
 }

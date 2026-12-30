@@ -1,0 +1,37 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+#[link(name = "m")]
+extern "C" fn sqrt(x f64) f64
+
+#[link(name = "definitely_unused_lib")]
+extern "C" fn unused_fn(x i32) i32
+
+#[link(name = "c")]
+extern "C" {
+    #[link_name = "abs"]
+    fn CAbs(x i32) i32
+}
+
+fn Compute(v f64, n i32) f64 {
+    a := CAbs(n)
+    return sqrt(v) + f64(a)
+}
+
+=== mir ===
+extern "C" fn abs(i32) -> i32 [link=c]
+extern "C" fn sqrt(f64) -> f64 [link=m]
+
+fn Compute(%0 (v): f64, %1 (n): i32) -> f64 {
+  bb0:
+    %3 = call_extern abs(%1) -> bb1
+  bb1:
+    %4 = call_extern sqrt(%0) -> bb2
+  bb2:
+    %5 (_t5) = cast<f64>(%3)
+    %6 (_t6) = %4 + %5
+    return %6
+}

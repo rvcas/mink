@@ -11,5 +11,10 @@ path = "src/main.rs"
 [dependencies]
 mink-driver.workspace = true
 mink-codegen.workspace = true
+mink-diagnostics.workspace = true
+mink-span.workspace = true
 mink-status.workspace = true
 clap.workspace = true
+
+[dev-dependencies]
+object.workspace = true

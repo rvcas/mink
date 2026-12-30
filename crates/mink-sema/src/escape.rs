@@ -5,6 +5,8 @@
 //! - [`Storage::Stack`] — aggregate or address-taken local that does not escape its frame
 //! - [`Storage::Heap`] — local whose address may outlive the frame (allocated via `mink_rt_alloc`)
 
+use std::collections::{HashMap, HashSet};
+
 use mink_ast::{Ast, ExprId, ExprKind, PatternId, StmtId, StmtKind, UnaryOp};
 use mink_types::{LocalId, Storage, TyId, TyKind};
 
@@ -16,11 +18,28 @@ use crate::{
 /// Runs escape analysis across all functions in `typed` and fills `local.storage`
 /// for every local variable.
 pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
+    analyze_escapes_filtered(ast, typed, None);
+}
+
+/// Runs escape analysis over either all functions (`checked_funcs == None`) or
+/// strictly the subset marked `true` in `checked_funcs` (used by macro JIT mode
+/// where unreachable runtime function bodies are not checked).
+pub(crate) fn analyze_escapes_filtered(
+    ast: &Ast,
+    typed: &mut TypedPackage,
+    checked_funcs: Option<&[bool]>,
+) {
     let fn_count = typed.functions.len();
     let mut param_escapes: Vec<Vec<bool>> = typed
         .functions
         .iter()
-        .map(|f| vec![false; f.total_param_count()])
+        .map(|f| {
+            if f.is_extern() {
+                vec![true; f.total_param_count()]
+            } else {
+                vec![false; f.total_param_count()]
+            }
+        })
         .collect();
     let mut param_returns: Vec<Vec<bool>> = typed
         .functions
@@ -28,12 +47,38 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
         .map(|f| vec![false; f.total_param_count()])
         .collect();
 
+    let mut ptr_cache: HashMap<TyId, bool> = HashMap::new();
+    let initial_ty_len = typed.types.len();
+    let is_array_ty: Vec<bool> = (0..initial_ty_len)
+        .map(|i| {
+            let peeled = typed
+                .types
+                .peel_newtypes(TyId(i as u32), &typed.newtypes, &typed.impls);
+            matches!(typed.types.kind(peeled), TyKind::Array(_, _))
+        })
+        .collect();
+
     loop {
         let mut changed = false;
         for f_idx in 0..fn_count {
+            if checked_funcs.is_some_and(|cf| !cf.get(f_idx).copied().unwrap_or(false)) {
+                continue;
+            }
             let sig = &typed.functions[f_idx];
+            if sig.body.is_none() {
+                continue;
+            }
             let locals = &typed.func_locals[f_idx];
-            let analysis = analyze_fn(ast, typed, sig, locals, &param_escapes, &param_returns);
+            let analysis = analyze_fn(
+                ast,
+                typed,
+                sig,
+                locals,
+                &param_escapes,
+                &param_returns,
+                &is_array_ty,
+                &mut ptr_cache,
+            );
             let p_count = sig.total_param_count();
             for p in 0..p_count {
                 if analysis.escaped[p] && !param_escapes[f_idx][p] {
@@ -52,7 +97,13 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
     }
 
     for f_idx in 0..fn_count {
+        if checked_funcs.is_some_and(|cf| !cf.get(f_idx).copied().unwrap_or(false)) {
+            continue;
+        }
         let sig = &typed.functions[f_idx];
+        if sig.body.is_none() {
+            continue;
+        }
         let analysis = analyze_fn(
             ast,
             typed,
@@ -60,10 +111,15 @@ pub fn analyze_escapes(ast: &Ast, typed: &mut TypedPackage) {
             &typed.func_locals[f_idx],
             &param_escapes,
             &param_returns,
+            &is_array_ty,
+            &mut ptr_cache,
         );
         for (l_idx, local) in typed.func_locals[f_idx].iter_mut().enumerate() {
-            let is_agg = typed.types.is_aggregate(local.ty);
+            let is_agg = typed
+                .types
+                .is_aggregate_resolved(local.ty, &typed.newtypes, &typed.impls);
             let outlives_frame = analysis.escaped[l_idx] || analysis.returned[l_idx];
+            local.addr_taken = analysis.addr_taken[l_idx];
             if analysis.addr_taken[l_idx] && outlives_frame {
                 local.storage = Storage::Heap;
             } else if is_agg || analysis.addr_taken[l_idx] {
@@ -93,6 +149,7 @@ fn propagate_flags(points_to: &[Vec<usize>], flags: &mut [bool]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_fn(
     ast: &Ast,
     typed: &TypedPackage,
@@ -100,6 +157,8 @@ fn analyze_fn(
     locals: &[LocalInfo],
     param_escapes: &[Vec<bool>],
     param_returns: &[Vec<bool>],
+    is_array_ty: &[bool],
+    ptr_cache: &mut HashMap<TyId, bool>,
 ) -> FnEscapeResult {
     let n = locals.len();
     let mut addr_taken = vec![false; n];
@@ -112,12 +171,16 @@ fn analyze_fn(
         typed,
         param_escapes,
         param_returns,
+        is_array_ty,
+        ptr_cache,
         addr_taken: &mut addr_taken,
         points_to: &mut points_to,
         escaped: &mut escaped,
         returned: &mut returned,
     };
-    ctx.walk_stmt(sig.body);
+    if let Some(body) = sig.body {
+        ctx.walk_stmt(body);
+    }
 
     propagate_flags(&points_to, &mut escaped);
     propagate_flags(&points_to, &mut returned);
@@ -134,6 +197,8 @@ struct FnEscapeCtx<'a> {
     typed: &'a TypedPackage,
     param_escapes: &'a [Vec<bool>],
     param_returns: &'a [Vec<bool>],
+    is_array_ty: &'a [bool],
+    ptr_cache: &'a mut HashMap<TyId, bool>,
     addr_taken: &'a mut [bool],
     points_to: &'a mut [Vec<usize>],
     escaped: &'a mut [bool],
@@ -154,6 +219,23 @@ impl<'a> FnEscapeCtx<'a> {
                     self.points_to[dst.index()].extend(srcs);
                 }
             }
+            StmtKind::MultiShortVarDecl { values, .. } => {
+                let inits = self.ast.expr_slice(values);
+                let locals = self.typed.stmt_multi_locals[id.index()].as_deref();
+                if inits.len() == 1 {
+                    let srcs = self.walk_expr(inits[0]);
+                    for b in locals.unwrap_or(&[]).iter().flatten() {
+                        self.points_to[b.local.index()].extend_from_slice(&srcs);
+                    }
+                } else {
+                    for (i, &init_expr) in inits.iter().enumerate() {
+                        let srcs = self.walk_expr(init_expr);
+                        if let Some(Some(b)) = locals.and_then(|ls| ls.get(i)) {
+                            self.points_to[b.local.index()].extend(srcs);
+                        }
+                    }
+                }
+            }
             StmtKind::VarDecl { init, .. } => {
                 if let Some(init_expr) = init {
                     let srcs = self.walk_expr(init_expr);
@@ -165,16 +247,25 @@ impl<'a> FnEscapeCtx<'a> {
             StmtKind::Const { .. } => {}
             StmtKind::Assign { target, value } => {
                 let srcs = self.walk_expr(value);
-                if let Some(dst_local) = self.direct_local(target) {
-                    self.points_to[dst_local.index()].extend(srcs);
+                self.assign_srcs_to_target(target, &srcs);
+            }
+            StmtKind::MultiAssign { targets, values } => {
+                let target_slice = self.ast.expr_slice(targets);
+                let value_slice = self.ast.expr_slice(values);
+                if value_slice.len() == 1 {
+                    let srcs = self.walk_expr(value_slice[0]);
+                    for &t in target_slice {
+                        self.assign_srcs_to_target(t, &srcs);
+                    }
                 } else {
-                    let _ = self.walk_expr(target);
-                    if self.place_involves_deref(target) {
-                        for s in srcs {
-                            self.escaped[s] = true;
+                    for (i, &v) in value_slice.iter().enumerate() {
+                        let srcs = self.walk_expr(v);
+                        if let Some(&t) = target_slice.get(i) {
+                            self.assign_srcs_to_target(t, &srcs);
                         }
-                    } else if let Some(base_local) = self.root_local(target) {
-                        self.points_to[base_local.index()].extend(srcs);
+                    }
+                    for &t in target_slice.iter().skip(value_slice.len()) {
+                        self.assign_srcs_to_target(t, &[]);
                     }
                 }
             }
@@ -201,6 +292,9 @@ impl<'a> FnEscapeCtx<'a> {
                 for &aid in self.ast.match_arm_slice(arms) {
                     let pat = self.ast.match_arms.pattern()[aid.index()];
                     self.bind_pattern_sources(pat, &srcs);
+                    if let Some(guard) = self.ast.match_arms.guard()[aid.index()] {
+                        let _ = self.walk_expr(guard);
+                    }
                     let body = self.ast.match_arms.body()[aid.index()];
                     self.walk_stmt(body);
                 }
@@ -250,10 +344,8 @@ impl<'a> FnEscapeCtx<'a> {
                         if matches!(
                             self.typed.expr_method_calls[expr.index()].map(|m| m.receiver_mode),
                             Some(ReceiverMode::AutoAddrOf)
-                        ) && let Some(root) = self.root_local(receiver)
-                        {
-                            self.addr_taken[root.index()] = true;
-                            rsrcs.push(root.index());
+                        ) {
+                            rsrcs.extend(self.place_backing_srcs(receiver));
                         }
                         for s in rsrcs {
                             self.escaped[s] = true;
@@ -295,6 +387,7 @@ impl<'a> FnEscapeCtx<'a> {
                     self.walk_stmt(body);
                 }
             }
+            StmtKind::Labeled { body, .. } => self.walk_stmt(body),
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
                     let srcs = self.walk_expr(e);
@@ -303,7 +396,29 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall { .. } | StmtKind::Error => {
+            StmtKind::Break(_)
+            | StmtKind::Continue(_)
+            | StmtKind::MacroCall { .. }
+            | StmtKind::Error => {}
+        }
+    }
+
+    fn assign_srcs_to_target(&mut self, target: ExprId, srcs: &[usize]) {
+        if matches!(self.ast.expr_kind(target), ExprKind::Ident(_))
+            && self.typed.expr_resolutions[target.index()].is_none()
+        {
+            return;
+        }
+        if let Some(dst_local) = self.direct_local(target) {
+            self.points_to[dst_local.index()].extend_from_slice(srcs);
+        } else {
+            let _ = self.walk_expr(target);
+            if self.place_escapes_rhs(target) {
+                for &s in srcs {
+                    self.escaped[s] = true;
+                }
+            } else if let Some(base_local) = self.root_local(target) {
+                self.points_to[base_local.index()].extend_from_slice(srcs);
             }
         }
     }
@@ -316,12 +431,29 @@ impl<'a> FnEscapeCtx<'a> {
             ResolvedPattern::Binding(lid) => {
                 self.points_to[lid.index()].extend_from_slice(srcs);
             }
-            ResolvedPattern::Variant { sub_patterns, .. } => {
+            ResolvedPattern::Variant { sub_patterns, .. }
+            | ResolvedPattern::Tuple(sub_patterns) => {
                 for &sub in sub_patterns {
                     self.bind_pattern_sources(sub, srcs);
                 }
             }
-            _ => {}
+            ResolvedPattern::Struct { fields, .. } => {
+                for &(_, sub) in fields {
+                    self.bind_pattern_sources(sub, srcs);
+                }
+            }
+            ResolvedPattern::Or { alts, .. } => {
+                // Escape analysis runs only when `!diagnostics.has_errors()`, so all
+                // alternatives bind the exact same canonical `LocalId`s.
+                if let Some(&first) = alts.first() {
+                    self.bind_pattern_sources(first, srcs);
+                }
+            }
+            ResolvedPattern::Wildcard
+            | ResolvedPattern::IntLit(_)
+            | ResolvedPattern::BoolLit(_)
+            | ResolvedPattern::StrLit(_)
+            | ResolvedPattern::Range { .. } => {}
         }
     }
 
@@ -334,7 +466,9 @@ impl<'a> FnEscapeCtx<'a> {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::RuneLit(_)
             | ExprKind::StrLit(_)
+            | ExprKind::SelfType
             | ExprKind::Error => Vec::new(),
             ExprKind::GenericInst { base, .. } => self.walk_expr(base),
             ExprKind::Ident(_) | ExprKind::SelfValue => {
@@ -349,10 +483,7 @@ impl<'a> FnEscapeCtx<'a> {
                 operand,
             } => {
                 let mut srcs = self.walk_expr(operand);
-                if let Some(root) = self.root_local(operand) {
-                    self.addr_taken[root.index()] = true;
-                    srcs.push(root.index());
-                }
+                srcs.extend(self.place_backing_srcs(operand));
                 srcs
             }
             ExprKind::Unary { operand, .. } => self.walk_expr(operand),
@@ -365,6 +496,7 @@ impl<'a> FnEscapeCtx<'a> {
                 }
                 srcs
             }
+            ExprKind::Spread(inner) => self.walk_expr(inner),
             ExprKind::Binary { lhs, rhs, .. } => {
                 let _ = self.walk_expr(lhs);
                 let _ = self.walk_expr(rhs);
@@ -382,6 +514,14 @@ impl<'a> FnEscapeCtx<'a> {
                 }
                 Vec::new()
             }
+            ExprKind::ArrayLit { elems, .. } => {
+                let mut out = Vec::new();
+                for &e in self.ast.expr_slice(elems) {
+                    out.extend(self.walk_expr(e));
+                }
+                out
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.walk_expr(value),
             ExprKind::MapLit { entries, .. } => {
                 for &eid in self.ast.map_entry_slice(entries) {
                     let k = self.ast.map_entries.key()[eid.index()];
@@ -407,7 +547,11 @@ impl<'a> FnEscapeCtx<'a> {
                 srcs
             }
             ExprKind::Slice { base, low, high } => {
-                let srcs = self.walk_expr(base);
+                let mut srcs = self.walk_expr(base);
+                let base_ty = self.typed.expr_types[base.index()];
+                if self.is_array_ty(base_ty) {
+                    srcs.extend(self.place_backing_srcs(base));
+                }
                 if let Some(lo) = low {
                     let _ = self.walk_expr(lo);
                 }
@@ -455,6 +599,36 @@ impl<'a> FnEscapeCtx<'a> {
                                 Vec::new()
                             }
                         }
+                        BuiltinCall::IdentityCast(_) => {
+                            let arg_slice = self.ast.expr_slice(args);
+                            if arg_slice.len() == 1 {
+                                self.walk_expr(arg_slice[0])
+                            } else {
+                                for &arg in arg_slice {
+                                    let _ = self.walk_expr(arg);
+                                }
+                                Vec::new()
+                            }
+                        }
+                        BuiltinCall::Cast(dst_ty) => {
+                            let arg_slice = self.ast.expr_slice(args);
+                            if arg_slice.len() == 1 {
+                                let srcs = self.walk_expr(arg_slice[0]);
+                                if self.ty_can_hold_ptr(dst_ty) {
+                                    srcs
+                                } else {
+                                    for s in srcs {
+                                        self.escaped[s] = true;
+                                    }
+                                    Vec::new()
+                                }
+                            } else {
+                                for &arg in arg_slice {
+                                    let _ = self.walk_expr(arg);
+                                }
+                                Vec::new()
+                            }
+                        }
                         BuiltinCall::Len
                         | BuiltinCall::Cap
                         | BuiltinCall::Delete
@@ -462,7 +636,11 @@ impl<'a> FnEscapeCtx<'a> {
                         | BuiltinCall::Gc
                         | BuiltinCall::Panic
                         | BuiltinCall::Recover
-                        | BuiltinCall::Cast(_)
+                        | BuiltinCall::StrToBytes
+                        | BuiltinCall::StrToRunes
+                        | BuiltinCall::BytesToStr
+                        | BuiltinCall::RunesToStr
+                        | BuiltinCall::RuneToStr
                         | BuiltinCall::MacroIntrinsic(_)
                         | BuiltinCall::StdIntrinsic(_) => {
                             for &arg in self.ast.expr_slice(args) {
@@ -476,9 +654,18 @@ impl<'a> FnEscapeCtx<'a> {
                         Some(Resolution::Func(fid)) => Some(fid),
                         _ => None,
                     };
+                    let variadic_pack_start = self.typed.expr_variadic_calls[id.index()]
+                        .filter(|v| !v.is_spread)
+                        .map(|v| v.fixed_arg_count as usize);
                     let mut ret_srcs = Vec::new();
                     for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
                         let srcs = self.walk_expr(arg);
+                        if variadic_pack_start.is_some_and(|start| i >= start) {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
+                            continue;
+                        }
                         let escapes = callee_id
                             .and_then(|fid| self.param_escapes[fid.index()].get(i).copied())
                             .unwrap_or(true);
@@ -496,6 +683,31 @@ impl<'a> FnEscapeCtx<'a> {
                     ret_srcs
                 }
             }
+            ExprKind::TypeConv { args, .. } => {
+                let arg_slice = self.ast.expr_slice(args);
+                match self.typed.expr_builtins[id.index()] {
+                    Some(BuiltinCall::IdentityCast(_)) if arg_slice.len() == 1 => {
+                        self.walk_expr(arg_slice[0])
+                    }
+                    Some(BuiltinCall::Cast(dst_ty)) if arg_slice.len() == 1 => {
+                        let srcs = self.walk_expr(arg_slice[0]);
+                        if self.ty_can_hold_ptr(dst_ty) {
+                            srcs
+                        } else {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
+                            Vec::new()
+                        }
+                    }
+                    _ => {
+                        for &arg in arg_slice {
+                            let _ = self.walk_expr(arg);
+                        }
+                        Vec::new()
+                    }
+                }
+            }
             ExprKind::Closure { .. } => {
                 // Every outer local captured by a closure lives in a shared GC-heap cell
                 // so the closure (and any nested closures / goroutines) can read & mutate it.
@@ -510,7 +722,39 @@ impl<'a> FnEscapeCtx<'a> {
                 Vec::new()
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                if self.typed.expr_enum_inits[id.index()].is_some() {
+                if let Some(builtin) = self.typed.expr_builtins[id.index()] {
+                    let arg_slice = self.ast.expr_slice(args);
+                    match builtin {
+                        BuiltinCall::IdentityCast(_) if arg_slice.len() == 1 => {
+                            self.walk_expr(arg_slice[0])
+                        }
+                        BuiltinCall::Cast(dst_ty) if arg_slice.len() == 1 => {
+                            let srcs = self.walk_expr(arg_slice[0]);
+                            if self.ty_can_hold_ptr(dst_ty) {
+                                srcs
+                            } else {
+                                for s in srcs {
+                                    self.escaped[s] = true;
+                                }
+                                Vec::new()
+                            }
+                        }
+                        _ => {
+                            for &arg in arg_slice {
+                                let _ = self.walk_expr(arg);
+                            }
+                            Vec::new()
+                        }
+                    }
+                } else if self.typed.expr_field_index_calls[id.index()].is_some() {
+                    let _ = self.walk_expr(receiver);
+                    for &arg in self.ast.expr_slice(args) {
+                        for s in self.walk_expr(arg) {
+                            self.escaped[s] = true;
+                        }
+                    }
+                    Vec::new()
+                } else if self.typed.expr_enum_inits[id.index()].is_some() {
                     let mut out = Vec::new();
                     for &arg in self.ast.expr_slice(args) {
                         out.extend(self.walk_expr(arg));
@@ -582,10 +826,7 @@ impl<'a> FnEscapeCtx<'a> {
                                 }
                                 ReceiverMode::AutoAddrOf => {
                                     let mut srcs = self.walk_expr(receiver);
-                                    if let Some(root) = self.root_local(receiver) {
-                                        self.addr_taken[root.index()] = true;
-                                        srcs.push(root.index());
-                                    }
+                                    srcs.extend(self.place_backing_srcs(receiver));
                                     if recv_escapes {
                                         for s in srcs {
                                             self.escaped[s] = true;
@@ -601,8 +842,17 @@ impl<'a> FnEscapeCtx<'a> {
                         None => (None, 0),
                     };
 
+                    let variadic_pack_start = self.typed.expr_variadic_calls[id.index()]
+                        .filter(|v| !v.is_spread)
+                        .map(|v| v.fixed_arg_count as usize);
                     for (i, &arg) in self.ast.expr_slice(args).iter().enumerate() {
                         let srcs = self.walk_expr(arg);
+                        if variadic_pack_start.is_some_and(|start| i >= start) {
+                            for s in srcs {
+                                self.escaped[s] = true;
+                            }
+                            continue;
+                        }
                         let escapes = callee_id
                             .and_then(|fid| {
                                 self.param_escapes[fid.index()]
@@ -636,10 +886,12 @@ impl<'a> FnEscapeCtx<'a> {
         };
 
         // Boxing a value into an interface allocates a heap copy; passing a pointer into an
-        // interface fat pointer retains that pointer inside the fat pointer.
-        if let Some(coercion) = self.typed.expr_interface_coercions[id.index()]
-            && !coercion.via_ptr
-        {
+        // interface fat pointer or O(1) upcasting an existing fat pointer retains the pointer
+        // provenance without forcing a spurious heap copy.
+        if matches!(
+            self.typed.expr_interface_coercions[id.index()],
+            Some(crate::InterfaceCoercion::Box { via_ptr: false, .. })
+        ) {
             for &s in &srcs {
                 self.escaped[s] = true;
             }
@@ -648,34 +900,12 @@ impl<'a> FnEscapeCtx<'a> {
         if can_hold_ptr { srcs } else { Vec::new() }
     }
 
-    fn ty_can_hold_ptr(&self, ty: TyId) -> bool {
-        match self.typed.types.kind(ty) {
-            TyKind::Ptr(_)
-            | TyKind::Slice(_)
-            | TyKind::Map(_, _)
-            | TyKind::Chan(_)
-            | TyKind::Interface(_)
-            | TyKind::Param(_, _)
-            | TyKind::Assoc { .. } => true,
-            TyKind::Struct(sid, args) => {
-                args.iter().any(|&a| self.ty_can_hold_ptr(a))
-                    || self.typed.structs[sid.index()]
-                        .fields
-                        .iter()
-                        .any(|f| self.ty_can_hold_ptr(f.ty))
-            }
-            TyKind::Enum(eid, args) => {
-                args.iter().any(|&a| self.ty_can_hold_ptr(a))
-                    || self.typed.enums[eid.index()]
-                        .variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|&f| self.ty_can_hold_ptr(f)))
-            }
-            TyKind::Option(inner) => self.ty_can_hold_ptr(*inner),
-            TyKind::Result(ok, err) => self.ty_can_hold_ptr(*ok) || self.ty_can_hold_ptr(*err),
-            TyKind::Tuple(elems) => elems.iter().any(|&e| self.ty_can_hold_ptr(e)),
-            _ => false,
+    fn ty_can_hold_ptr(&mut self, ty: TyId) -> bool {
+        if let Some(&cached) = self.ptr_cache.get(&ty) {
+            return cached;
         }
+        let mut visiting = HashSet::new();
+        ty_can_hold_ptr_inner(self.typed, ty, self.ptr_cache, &mut visiting)
     }
 
     fn direct_local(&self, id: ExprId) -> Option<LocalId> {
@@ -690,8 +920,19 @@ impl<'a> FnEscapeCtx<'a> {
         }
     }
 
+    #[inline]
+    fn is_array_ty(&self, ty: TyId) -> bool {
+        self.is_array_ty.get(ty.index()).copied().unwrap_or(false)
+    }
+
     fn root_local(&self, mut id: ExprId) -> Option<LocalId> {
         loop {
+            if matches!(
+                self.typed.expr_resolutions[id.index()],
+                Some(Resolution::Global(_))
+            ) {
+                return None;
+            }
             match self.ast.expr_kind(id) {
                 ExprKind::Ident(_) | ExprKind::SelfValue => {
                     return match self.typed.expr_resolutions[id.index()] {
@@ -713,24 +954,133 @@ impl<'a> FnEscapeCtx<'a> {
                     }
                     id = base;
                 }
+                ExprKind::Index { base, .. } => {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return None;
+                    }
+                }
+                ExprKind::GenericInst { base, .. }
+                    if self.typed.expr_index_insts[id.index()].is_some() =>
+                {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
     }
 
-    fn place_involves_deref(&self, mut id: ExprId) -> bool {
+    /// Collects the backing local / pointer sources whose storage address is derived when taking
+    /// the address of (or slicing an array at) place expression `id`.
+    ///
+    /// Unlike `walk_expr(id)` (which drops provenance when `id`'s value type cannot hold a
+    /// pointer, e.g. `int` or `[10]int`), this walks through non-deref projections and recovers
+    /// the underlying pointer/slice sources at dereferences, auto-deref field/tuple projections,
+    /// and slice indexing.
+    fn place_backing_srcs(&mut self, mut id: ExprId) -> Vec<usize> {
         loop {
+            if matches!(
+                self.typed.expr_resolutions[id.index()],
+                Some(Resolution::Global(_))
+            ) {
+                return Vec::new();
+            }
+            match self.ast.expr_kind(id) {
+                ExprKind::Ident(_) | ExprKind::SelfValue => {
+                    return match self.typed.expr_resolutions[id.index()] {
+                        Some(Resolution::Local(lid)) => {
+                            self.addr_taken[lid.index()] = true;
+                            vec![lid.index()]
+                        }
+                        _ => Vec::new(),
+                    };
+                }
+                ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand,
+                } => {
+                    return self.walk_expr(operand);
+                }
+                ExprKind::Field { base, .. } => {
+                    if self.typed.expr_fields[id.index()].is_some_and(|f| f.auto_deref_count > 0) {
+                        return self.walk_expr(base);
+                    }
+                    id = base;
+                }
+                ExprKind::TupleIndex { base, .. } => {
+                    if self.typed.expr_tuple_indices[id.index()]
+                        .is_some_and(|t| t.auto_deref_count > 0)
+                    {
+                        return self.walk_expr(base);
+                    }
+                    id = base;
+                }
+                ExprKind::Index { base, .. } => {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return self.walk_expr(base);
+                    }
+                }
+                ExprKind::GenericInst { base, .. }
+                    if self.typed.expr_index_insts[id.index()].is_some() =>
+                {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return self.walk_expr(base);
+                    }
+                }
+                _ => return Vec::new(),
+            }
+        }
+    }
+
+    fn place_escapes_rhs(&self, mut id: ExprId) -> bool {
+        loop {
+            if matches!(
+                self.typed.expr_resolutions[id.index()],
+                Some(Resolution::Global(_))
+            ) {
+                return true;
+            }
             match self.ast.expr_kind(id) {
                 ExprKind::Ident(_) => {
                     return matches!(
                         self.typed.expr_resolutions[id.index()],
-                        Some(Resolution::Capture { .. })
+                        Some(Resolution::Capture { .. } | Resolution::Global(_))
                     );
                 }
                 ExprKind::Unary {
                     op: UnaryOp::Deref, ..
+                } => return true,
+                ExprKind::Index { base, .. } => {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return true;
+                    }
                 }
-                | ExprKind::Index { .. } => return true,
+                ExprKind::GenericInst { base, .. }
+                    if self.typed.expr_index_insts[id.index()].is_some() =>
+                {
+                    let base_ty = self.typed.expr_types[base.index()];
+                    if self.is_array_ty(base_ty) {
+                        id = base;
+                    } else {
+                        return true;
+                    }
+                }
                 ExprKind::Field { base, .. } => {
                     if self.typed.expr_fields[id.index()].is_some_and(|f| f.auto_deref_count > 0) {
                         return true;
@@ -749,4 +1099,67 @@ impl<'a> FnEscapeCtx<'a> {
             }
         }
     }
+}
+
+fn ty_can_hold_ptr_inner(
+    typed: &TypedPackage,
+    ty: TyId,
+    cache: &mut HashMap<TyId, bool>,
+    visiting: &mut HashSet<TyId>,
+) -> bool {
+    if let Some(&cached) = cache.get(&ty) {
+        return cached;
+    }
+    if !visiting.insert(ty) {
+        return false;
+    }
+    let res = match typed.types.kind(ty) {
+        TyKind::Ptr(_)
+        | TyKind::Slice(_)
+        | TyKind::Map(_, _)
+        | TyKind::Chan(_)
+        | TyKind::Interface(_)
+        | TyKind::Param(_, _)
+        | TyKind::Assoc { .. } => true,
+        TyKind::Array(elem, _) => ty_can_hold_ptr_inner(typed, *elem, cache, visiting),
+        TyKind::Newtype(nid, args) => {
+            args.iter()
+                .any(|&a| ty_can_hold_ptr_inner(typed, a, cache, visiting))
+                || ty_can_hold_ptr_inner(
+                    typed,
+                    typed.newtypes[nid.index()].underlying,
+                    cache,
+                    visiting,
+                )
+        }
+        TyKind::Struct(sid, args) => {
+            args.iter()
+                .any(|&a| ty_can_hold_ptr_inner(typed, a, cache, visiting))
+                || typed.structs[sid.index()]
+                    .fields
+                    .iter()
+                    .any(|f| ty_can_hold_ptr_inner(typed, f.ty, cache, visiting))
+        }
+        TyKind::Enum(eid, args) => {
+            args.iter()
+                .any(|&a| ty_can_hold_ptr_inner(typed, a, cache, visiting))
+                || typed.enums[eid.index()].variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|&f| ty_can_hold_ptr_inner(typed, f, cache, visiting))
+                })
+        }
+        TyKind::Option(inner) => ty_can_hold_ptr_inner(typed, *inner, cache, visiting),
+        TyKind::Result(ok, err) => {
+            ty_can_hold_ptr_inner(typed, *ok, cache, visiting)
+                || ty_can_hold_ptr_inner(typed, *err, cache, visiting)
+        }
+        TyKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| ty_can_hold_ptr_inner(typed, e, cache, visiting)),
+        _ => false,
+    };
+    visiting.remove(&ty);
+    cache.insert(ty, res);
+    res
 }

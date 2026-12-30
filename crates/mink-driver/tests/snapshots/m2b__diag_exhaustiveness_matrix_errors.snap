@@ -1,0 +1,209 @@
+---
+source: crates/mink-driver/tests/m2b.rs
+---
+=== source ===
+package main
+
+type Wrap struct {
+    Flag bool
+    Opt Option[int]
+}
+
+fn MissingCases(
+    b bool,
+    p (bool, bool),
+    po (Option[int], bool),
+    w Wrap,
+    u u8,
+    ub (u8, bool),
+    r rune,
+    cond bool,
+) int {
+    match b {
+        true if cond => {}
+        false => {}
+    }
+    match p {
+        (true, true) => {}
+        (false, _) => {}
+    }
+    match po {
+        (Some(_), true) => {}
+        (Some(_), false) => {}
+        (None, true) => {}
+    }
+    match w {
+        Wrap{Flag: true, ..} => {}
+        Wrap{Flag: false, Opt: None} => {}
+    }
+    match u {
+        0..100 => {}
+        101..=255 => {}
+    }
+    match ub {
+        (0..=100, true) => {}
+        (102..=255, true) => {}
+        (0..=200, false) => {}
+        (201..=255, false) => {}
+    }
+    match r {
+        'a'..='z' => {}
+    }
+    match b {
+        _ if cond => {
+            return 1
+        }
+    }
+}
+
+=== diagnostics ===
+E0248
+
+  × non-exhaustive `match` on `bool`: missing true
+    ╭─[test.mink:18:5]
+ 17 │     ) int {
+ 18 │ ╭─▶     match b {
+ 19 │ │           true if cond => {}
+ 20 │ │           false => {}
+ 21 │ ├─▶     }
+    · ╰──── not covered: true
+ 22 │         match p {
+    ╰────
+E0248
+
+  × non-exhaustive `match`: missing (true, false)
+    ╭─[test.mink:22:5]
+ 21 │         }
+ 22 │ ╭─▶     match p {
+ 23 │ │           (true, true) => {}
+ 24 │ │           (false, _) => {}
+ 25 │ ├─▶     }
+    · ╰──── not covered: (true, false)
+ 26 │         match po {
+    ╰────
+  help: handle the missing pattern(s) or add a wildcard arm `_ => { ... }`
+E0248
+
+  × non-exhaustive `match`: missing (None, false)
+    ╭─[test.mink:26:5]
+ 25 │         }
+ 26 │ ╭─▶     match po {
+ 27 │ │           (Some(_), true) => {}
+ 28 │ │           (Some(_), false) => {}
+ 29 │ │           (None, true) => {}
+ 30 │ ├─▶     }
+    · ╰──── not covered: (None, false)
+ 31 │         match w {
+    ╰────
+  help: handle the missing pattern(s) or add a wildcard arm `_ => { ... }`
+E0248
+
+  × non-exhaustive `match`: missing Wrap{Flag: false, Opt: Some(_)}
+    ╭─[test.mink:31:5]
+ 30 │         }
+ 31 │ ╭─▶     match w {
+ 32 │ │           Wrap{Flag: true, ..} => {}
+ 33 │ │           Wrap{Flag: false, Opt: None} => {}
+ 34 │ ├─▶     }
+    · ╰──── not covered: Wrap{Flag: false, Opt: Some(_)}
+ 35 │         match u {
+    ╰────
+  help: handle the missing pattern(s) or add a wildcard arm `_ => { ... }`
+E0248
+
+  × non-exhaustive `match`: wildcard arm `_ => { ... }` required
+    ╭─[test.mink:35:5]
+ 34 │         }
+ 35 │ ╭─▶     match u {
+ 36 │ │           0..100 => {}
+ 37 │ │           101..=255 => {}
+ 38 │ ├─▶     }
+    · ╰──── missing catch-all arm
+ 39 │         match ub {
+    ╰────
+E0248
+
+  × non-exhaustive `match`: missing (_, true)
+    ╭─[test.mink:39:5]
+ 38 │         }
+ 39 │ ╭─▶     match ub {
+ 40 │ │           (0..=100, true) => {}
+ 41 │ │           (102..=255, true) => {}
+ 42 │ │           (0..=200, false) => {}
+ 43 │ │           (201..=255, false) => {}
+ 44 │ ├─▶     }
+    · ╰──── not covered: (_, true)
+ 45 │         match r {
+    ╰────
+  help: handle the missing pattern(s) or add a wildcard arm `_ => { ... }`
+E0248
+
+  × non-exhaustive `match`: wildcard arm `_ => { ... }` required
+    ╭─[test.mink:45:5]
+ 44 │         }
+ 45 │ ╭─▶     match r {
+ 46 │ │           'a'..='z' => {}
+ 47 │ ├─▶     }
+    · ╰──── missing catch-all arm
+ 48 │         match b {
+    ╰────
+E0248
+
+  × non-exhaustive `match` on `bool`: missing true, false
+    ╭─[test.mink:48:5]
+ 47 │         }
+ 48 │ ╭─▶     match b {
+ 49 │ │           _ if cond => {
+ 50 │ │               return 1
+ 51 │ │           }
+ 52 │ ├─▶     }
+    · ╰──── not covered: true, false
+ 53 │     }
+    ╰────
+E0210
+
+  × function `MissingCases` does not return a value on all paths
+    ╭─[test.mink:17:3]
+ 16 │         cond bool,
+ 17 │ ╭─▶ ) int {
+    · │     ─┬─
+    · │      ╰── expected return type `int`
+ 18 │ │       match b {
+ 19 │ │           true if cond => {}
+ 20 │ │           false => {}
+ 21 │ │       }
+ 22 │ │       match p {
+ 23 │ │           (true, true) => {}
+ 24 │ │           (false, _) => {}
+ 25 │ │       }
+ 26 │ │       match po {
+ 27 │ │           (Some(_), true) => {}
+ 28 │ │           (Some(_), false) => {}
+ 29 │ │           (None, true) => {}
+ 30 │ │       }
+ 31 │ │       match w {
+ 32 │ │           Wrap{Flag: true, ..} => {}
+ 33 │ │           Wrap{Flag: false, Opt: None} => {}
+ 34 │ │       }
+ 35 │ │       match u {
+ 36 │ │           0..100 => {}
+ 37 │ │           101..=255 => {}
+ 38 │ │       }
+ 39 │ │       match ub {
+ 40 │ │           (0..=100, true) => {}
+ 41 │ │           (102..=255, true) => {}
+ 42 │ │           (0..=200, false) => {}
+ 43 │ │           (201..=255, false) => {}
+ 44 │ │       }
+ 45 │ │       match r {
+ 46 │ │           'a'..='z' => {}
+ 47 │ │       }
+ 48 │ │       match b {
+ 49 │ │           _ if cond => {
+ 50 │ │               return 1
+ 51 │ │           }
+ 52 │ │       }
+ 53 │ ├─▶ }
+    · ╰──── control flow can reach end of function body
+    ╰────
+  help: add an explicit `return` statement (Mink has no implicit returns)

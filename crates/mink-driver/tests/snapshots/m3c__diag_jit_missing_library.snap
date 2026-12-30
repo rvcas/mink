@@ -1,0 +1,25 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+#[link(name = "nonexistent_mink_ffi_lib_xyz")]
+extern "C" fn ghost_fn() i32
+
+fn Run() i32 {
+    return ghost_fn()
+}
+
+=== diagnostics ===
+E0315
+
+  × failed to load dynamic library `nonexistent_mink_ffi_lib_xyz` for JIT execution
+   ╭─[test.mink:4:15]
+ 3 │ #[link(name = "nonexistent_mink_ffi_lib_xyz")]
+ 4 │ extern "C" fn ghost_fn() i32
+   ·               ────┬───
+   ·                   ╰── library could not be loaded
+ 5 │ 
+   ╰────
+  help: verify the shared library is installed and available on the system library search path

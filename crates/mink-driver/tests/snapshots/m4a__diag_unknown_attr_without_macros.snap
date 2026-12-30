@@ -1,0 +1,20 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[NonExistent]
+fn Foo() {}
+
+=== diagnostics ===
+E0270
+
+  × cannot find attribute macro `#[NonExistent]` in this scope
+   ╭─[test.mink:3:3]
+ 2 │ 
+ 3 │ #[NonExistent]
+   ·   ─────┬─────
+   ·        ╰── unknown attribute macro
+ 4 │ fn Foo() {}
+   ╰────

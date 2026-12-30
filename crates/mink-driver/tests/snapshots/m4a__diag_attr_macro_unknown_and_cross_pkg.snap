@@ -1,0 +1,32 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+// --- attrs/attrs.mink ---
+package attrs
+
+#[attr_macro]
+macro secret(item Ast) Ast {
+    return item
+}
+
+// --- main.mink ---
+package main
+
+import "attrs"
+
+#[attrs.secret]
+fn PrivateErr() {}
+
+=== diagnostics ===
+E0261
+
+  × macro `secret` is private to package `attrs`
+   ╭─[main.mink:5:9]
+ 4 │ 
+ 5 │ #[attrs.secret]
+   ·         ───┬──
+   ·            ╰── unexported item cannot be accessed from another package
+ 6 │ fn PrivateErr() {}
+   ╰────
+  help: in Mink, exported symbols begin with an uppercase letter

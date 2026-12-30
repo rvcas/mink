@@ -1,0 +1,128 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var Uninit int
+var (
+    Good = 1
+    Missing string
+)
+var VoidVar = noop()
+var UninferredNone = None
+var Mismatch int = "nope"
+var Dup = 1
+var Dup = 2
+const C = 10
+var C = 20
+var BadConst = 5
+const FromVar = BadConst
+
+fn noop() {}
+
+fn MutateConst() {
+    C = 99
+}
+
+=== diagnostics ===
+E0291
+
+  × `BadConst` is not a compile-time constant
+    ╭─[test.mink:16:17]
+ 15 │ var BadConst = 5
+ 16 │ const FromVar = BadConst
+    ·                 ────┬───
+    ·                     ╰── expected a constant expression
+ 17 │ 
+    ╰────
+E0201
+
+  × duplicate global variable `Dup`
+    ╭─[test.mink:12:5]
+ 10 │ var Mismatch int = "nope"
+ 11 │ var Dup = 1
+    ·     ─┬─
+    ·      ╰── previous definition here
+ 12 │ var Dup = 2
+    ·     ─┬─
+    ·      ╰── `Dup` redefined here
+ 13 │ const C = 10
+    ╰────
+E0201
+
+  × global variable `C` conflicts with constant `C`
+    ╭─[test.mink:14:5]
+ 12 │ var Dup = 2
+ 13 │ const C = 10
+    ·       ┬
+    ·       ╰── previous definition here
+ 14 │ var C = 20
+    ·     ┬
+    ·     ╰── `C` redefined here
+ 15 │ var BadConst = 5
+    ╰────
+E0290
+
+  × global variable `Uninit` must be initialized at declaration
+   ╭─[test.mink:3:1]
+ 2 │ 
+ 3 │ var Uninit int
+   · ───────┬──────
+   ·        ╰── missing `= <expr>` initializer
+ 4 │ var (
+   ╰────
+  help: Mink has no zero initialization; use `Option[T]` with `None` if empty
+E0290
+
+  × global variable `Missing` must be initialized at declaration
+   ╭─[test.mink:6:5]
+ 5 │     Good = 1
+ 6 │     Missing string
+   ·     ───────┬──────
+   ·            ╰── missing `= <expr>` initializer
+ 7 │ )
+   ╰────
+  help: Mink has no zero initialization; use `Option[T]` with `None` if empty
+E0203
+
+  × cannot bind a void expression to a variable
+   ╭─[test.mink:8:15]
+ 7 │ )
+ 8 │ var VoidVar = noop()
+   ·               ───┬──
+   ·                  ╰── expression has no value
+ 9 │ var UninferredNone = None
+   ╰────
+E0245
+
+  × cannot infer type
+    ╭─[test.mink:9:22]
+  8 │ var VoidVar = noop()
+  9 │ var UninferredNone = None
+    ·                      ──┬─
+    ·                        ╰── type cannot be determined without more context
+ 10 │ var Mismatch int = "nope"
+    ╰────
+  help: use this value in a typed return, parameter, or annotated context
+E0206
+
+  × mismatched types: expected `int`, found `string`
+    ╭─[test.mink:10:20]
+  9 │ var UninferredNone = None
+ 10 │ var Mismatch int = "nope"
+    ·              ─┬─   ───┬──
+    ·               │       ╰── expected `int`, found `string`
+    ·               ╰── expected `int` due to this
+ 11 │ var Dup = 1
+    ╰────
+E0224
+
+  × invalid assignment target
+    ╭─[test.mink:21:5]
+ 20 │ fn MutateConst() {
+ 21 │     C = 99
+    ·     ┬
+    ·     ╰── cannot assign to this expression
+ 22 │ }
+    ╰────

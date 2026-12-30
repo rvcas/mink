@@ -1,0 +1,36 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+type Point struct {
+    X i32
+    Y i32
+}
+
+extern "C" fn take_point(p Point) i32
+extern "C" fn make_point() Point
+
+=== diagnostics ===
+E0420
+
+  × struct type `Point` cannot be passed by value across `extern "C"` boundary
+   ╭─[test.mink:8:28]
+ 7 │ 
+ 8 │ extern "C" fn take_point(p Point) i32
+   ·                            ──┬──
+   ·                              ╰── by-value struct is not FFI-safe
+ 9 │ extern "C" fn make_point() Point
+   ╰────
+  help: pass struct by pointer `*Point` across `extern "C"` boundary
+E0420
+
+  × struct type `Point` cannot be returned by value across `extern "C"` boundary
+   ╭─[test.mink:9:28]
+ 8 │ extern "C" fn take_point(p Point) i32
+ 9 │ extern "C" fn make_point() Point
+   ·                            ──┬──
+   ·                              ╰── by-value struct is not FFI-safe
+   ╰────
+  help: pass struct by pointer `*Point` across `extern "C"` boundary

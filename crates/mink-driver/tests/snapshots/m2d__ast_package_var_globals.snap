@@ -1,0 +1,49 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var Counter int = 0
+var Inferred = 42
+var _ = Counter + Inferred
+
+var (
+    Name string = "mink"
+    Items = []int{1, 2, 3}
+    Opt Option[int] = None
+)
+
+var ()
+
+fn Bump() int {
+    Counter += 1
+    return Counter
+}
+
+=== ast ===
+Package main
+  Var Counter int
+    Int(0)
+  Var Inferred
+    Int(42)
+  Var _
+    Binary(+)
+      Ident(Counter)
+      Ident(Inferred)
+  Var Name string
+    Str("mink")
+  Var Items
+    SliceLit []int
+      Int(1)
+      Int(2)
+      Int(3)
+  Var Opt Option[int]
+    Ident(None)
+  Func Bump() -> int
+    Block
+      CompoundAssign(+=)
+        Ident(Counter)
+        Int(1)
+      Return
+        Ident(Counter)

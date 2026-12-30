@@ -1,0 +1,142 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+fn BadCasts(s string, bs []byte, rs []rune) {
+    c1 := string()
+    c2 := string(bs, rs)
+    c3 := string(true)
+    c4 := string(3.14)
+    c5 := string([]int{1, 2})
+    c6 := []int(s)
+    c7 := []byte(42)
+    c8 := []byte(rs)
+    c9 := []rune(bs)
+    c10 := []byte()
+    c11 := []byte(s, s)
+    c12 := rune("a")
+}
+
+=== diagnostics ===
+E0288
+
+  × conversion `string(...)` expects 1 argument, found 0
+   ╭─[test.mink:4:11]
+ 3 │ fn BadCasts(s string, bs []byte, rs []rune) {
+ 4 │     c1 := string()
+   ·           ────┬───
+   ·               ╰── expected `string(x)`
+ 5 │     c2 := string(bs, rs)
+   ╰────
+E0288
+
+  × conversion `string(...)` expects 1 argument, found 2
+   ╭─[test.mink:5:11]
+ 4 │     c1 := string()
+ 5 │     c2 := string(bs, rs)
+   ·           ───────┬──────
+   ·                  ╰── expected `string(x)`
+ 6 │     c3 := string(true)
+   ╰────
+E0288
+
+  × cannot convert `bool` to `string`
+   ╭─[test.mink:6:18]
+ 5 │     c2 := string(bs, rs)
+ 6 │     c3 := string(true)
+   ·                  ──┬─
+   ·                    ╰── expected `[]byte`, `[]rune`, an integer/`rune`, or `string`
+ 7 │     c4 := string(3.14)
+   ╰────
+E0288
+
+  × cannot convert `{float}` to `string`
+   ╭─[test.mink:7:18]
+ 6 │     c3 := string(true)
+ 7 │     c4 := string(3.14)
+   ·                  ──┬─
+   ·                    ╰── expected `[]byte`, `[]rune`, an integer/`rune`, or `string`
+ 8 │     c5 := string([]int{1, 2})
+   ╰────
+E0288
+
+  × cannot convert `[]int` to `string`
+   ╭─[test.mink:8:18]
+ 7 │     c4 := string(3.14)
+ 8 │     c5 := string([]int{1, 2})
+   ·                  ─────┬─────
+   ·                       ╰── expected `[]byte`, `[]rune`, an integer/`rune`, or `string`
+ 9 │     c6 := []int(s)
+   ╰────
+E0288
+
+  × cannot convert `string` to `[]int`
+    ╭─[test.mink:9:17]
+  8 │     c5 := string([]int{1, 2})
+  9 │     c6 := []int(s)
+    ·                 ┬
+    ·                 ╰── only `[]byte` and `[]rune` can be converted from `string`
+ 10 │     c7 := []byte(42)
+    ╰────
+E0288
+
+  × cannot convert `{integer}` to `[]u8`
+    ╭─[test.mink:10:18]
+  9 │     c6 := []int(s)
+ 10 │     c7 := []byte(42)
+    ·                  ─┬
+    ·                   ╰── expected `string` or `[]u8`
+ 11 │     c8 := []byte(rs)
+    ╰────
+E0288
+
+  × cannot convert `[]i32` to `[]u8`
+    ╭─[test.mink:11:18]
+ 10 │     c7 := []byte(42)
+ 11 │     c8 := []byte(rs)
+    ·                  ─┬
+    ·                   ╰── expected `string` or `[]u8`
+ 12 │     c9 := []rune(bs)
+    ╰────
+E0288
+
+  × cannot convert `[]u8` to `[]i32`
+    ╭─[test.mink:12:18]
+ 11 │     c8 := []byte(rs)
+ 12 │     c9 := []rune(bs)
+    ·                  ─┬
+    ·                   ╰── expected `string` or `[]i32`
+ 13 │     c10 := []byte()
+    ╰────
+E0288
+
+  × conversion `[]u8(...)` expects 1 argument, found 0
+    ╭─[test.mink:13:12]
+ 12 │     c9 := []rune(bs)
+ 13 │     c10 := []byte()
+    ·            ────┬───
+    ·                ╰── expected `[]u8(x)`
+ 14 │     c11 := []byte(s, s)
+    ╰────
+E0288
+
+  × conversion `[]u8(...)` expects 1 argument, found 2
+    ╭─[test.mink:14:12]
+ 13 │     c10 := []byte()
+ 14 │     c11 := []byte(s, s)
+    ·            ──────┬─────
+    ·                  ╰── expected `[]u8(x)`
+ 15 │     c12 := rune("a")
+    ╰────
+E0288
+
+  × cannot convert `string` to `rune`
+    ╭─[test.mink:15:17]
+ 14 │     c11 := []byte(s, s)
+ 15 │     c12 := rune("a")
+    ·                 ─┬─
+    ·                  ╰── expected a numeric expression
+ 16 │ }
+    ╰────

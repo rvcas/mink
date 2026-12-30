@@ -1,0 +1,40 @@
+---
+source: crates/mink-driver/tests/m2d.rs
+---
+=== source ===
+package main
+
+var Scalar int = 10
+var Doubled = Scalar * 2
+var Label string = "hi"
+
+fn Read() int {
+    Scalar += 1
+    return Scalar + Doubled + len(Label)
+}
+
+=== mir ===
+global @0 (__global_root__Scalar): int [size=8, align=8, ptr_bits=0x0]
+global @1 (__global_root__Doubled): int [size=8, align=8, ptr_bits=0x0]
+global @2 (__global_root__Label): string [size=16, align=8, ptr_bits=0x1]
+
+fn Read() -> int {
+  bb0:
+    %0 (_t0) = @0 + 1_int
+    @0 (__global_root__Scalar) = %0
+    %1 (_t1) = @0 + @1
+    %2 (_t2) = len(@2)
+    %3 (_t3) = %1 + %2
+    return %3
+}
+
+fn __mink_pkg_init(%0 (owner_tag): u64) -> () {
+  bb0:
+    register_global(@2 (__global_root__Label), %0)
+    @0 (__global_root__Scalar) = 10_int
+    %1 (_t1) = @0 * 2_int
+    @1 (__global_root__Doubled) = %1
+    %2 (_t2) = str("hi")
+    @2 (__global_root__Label) = %2
+    return
+}

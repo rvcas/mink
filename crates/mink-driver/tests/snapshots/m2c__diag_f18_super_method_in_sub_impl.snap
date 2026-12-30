@@ -1,0 +1,40 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Reader interface {
+    fn Read(self) int
+}
+type ReadWriter interface {
+    Reader
+    fn Write(self, v int) int
+}
+type File struct { V int }
+impl Reader for File {
+    fn Read(self) int { return self.V }
+}
+impl ReadWriter for File {
+    fn Read(self) int { return self.V }
+    fn Write(self, v int) int { return v }
+}
+
+=== diagnostics ===
+E0252
+
+  × method `Read` is not a member of interface `ReadWriter`
+   ╭─[test.mink:5:6]
+ 4 │ }
+ 5 │ type ReadWriter interface {
+   ·      ─────┬────
+   ·           ╰── interface defined here
+ 6 │     Reader
+   ╰────
+    ╭─[test.mink:14:8]
+ 13 │ impl ReadWriter for File {
+ 14 │     fn Read(self) int { return self.V }
+    ·        ──┬─
+    ·          ╰── not declared in interface
+ 15 │     fn Write(self, v int) int { return v }
+    ╰────
+  help: method `Read` belongs to superinterface `Reader`; implement it in `impl Reader for File` instead

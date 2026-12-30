@@ -1,15 +1,34 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mink_ast::{Ast, PackageUnit};
 use mink_codegen::JitProgram;
+pub use mink_codegen::{
+    CacheStats, CguArtifact, CodegenOptions, LinkOptions, OptLevel, Triple, parse_target_triple,
+    validate_target_triple,
+};
 use mink_diagnostics::{Diagnostic, DiagnosticBag, Severity};
 use mink_mir::MirPackage;
 use mink_sema::TypedPackage;
 use mink_span::{Interner, PkgId, SourceMap, Span};
 use mink_status::{NullObserver, StatusKind, StatusObserver};
+
+struct ProgramArgsGuard;
+
+impl Drop for ProgramArgsGuard {
+    fn drop(&mut self) {
+        mink_rt::clear_program_args();
+    }
+}
+
+fn format_codegen_detail(opts: &CodegenOptions) -> String {
+    match &opts.target {
+        Some(triple) => format!("(cranelift, -O{}, {triple})", opts.opt_level.as_flag_str()),
+        None => format!("(cranelift, -O{})", opts.opt_level.as_flag_str()),
+    }
+}
 
 /// Artifacts produced by running the Mink compiler frontend & middle-end.
 pub struct CompileOutput {
@@ -18,6 +37,8 @@ pub struct CompileOutput {
     pub ast: Ast,
     pub typed: Option<TypedPackage>,
     pub mir: Option<MirPackage>,
+    unoptimized_mir: Option<MirPackage>,
+    mir_opt_level: OptLevel,
     pub diagnostics: DiagnosticBag,
 }
 
@@ -56,9 +77,40 @@ impl CompileOutput {
         self.mir.as_ref().map(mink_mir::format_package)
     }
 
+    /// Returns a fresh [`MirPackage`] prepared for `opt_level` without mutating `self.mir`.
+    ///
+    /// - `O0`: raw lowered MIR (no MIR optimization passes).
+    /// - `O1`: constant folding, copy propagation, and DCE (no inlining).
+    /// - `O2`: full intra-package MIR optimization.
+    /// - `Os`: size-oriented MIR optimization (tiny 1-block/<=4-stmt intra-package inlining).
+    pub fn mir_for_opt_level(&self, opt_level: OptLevel) -> Option<MirPackage> {
+        let cur_mir = self.mir.as_ref()?;
+        if opt_level == self.mir_opt_level {
+            return Some(cur_mir.clone());
+        }
+        let base = self.unoptimized_mir.as_ref().unwrap_or(cur_mir);
+        let mut mir = base.clone();
+        if opt_level != OptLevel::O0 {
+            let _ = mink_mir::optimize_package_with_level(&mut mir, opt_level);
+        }
+        Some(mir)
+    }
+
+    /// Formats the package MIR at the requested [`OptLevel`] (returns `None` if frontend failed).
+    pub fn emit_mir_text(&self, opt_level: OptLevel) -> Option<String> {
+        let mir = self.mir_for_opt_level(opt_level)?;
+        Some(mink_mir::format_package(&mir))
+    }
+
     pub fn emit_clif_text(&mut self) -> Option<String> {
         let mir = self.mir.as_mut()?;
         mink_codegen::emit_clif_text(mir, &mut self.diagnostics)
+    }
+
+    /// Lowers and optionally Cranelift-optimizes CLIF IR text using `opts`.
+    pub fn emit_clif_with_options(&mut self, opts: &CodegenOptions) -> Option<String> {
+        let mut mir = self.mir_for_opt_level(opts.opt_level)?;
+        mink_codegen::emit_clif_text_with_options(&mut mir, opts, &mut self.diagnostics)
     }
 
     pub fn compile_to_object(&mut self) -> Option<Vec<u8>> {
@@ -72,15 +124,121 @@ impl CompileOutput {
         let pkg = self.package_name().to_owned();
         let mir = self.mir.as_mut()?;
         status.on_status(StatusKind::Active, "Codegen", &pkg, Some("(cranelift)"));
-        let bytes = mink_codegen::compile_to_object(mir, &mut self.diagnostics)?;
+        let bytes = mink_codegen::compile_to_object_with_sources(
+            mir,
+            Some(&self.sources),
+            &mut self.diagnostics,
+        )?;
         let size_detail = format!("{} bytes (.o)", bytes.len());
         status.on_status(StatusKind::Detail, "Object", &pkg, Some(&size_detail));
         Some(bytes)
     }
 
+    /// Compiles to a single relocatable `.o` using `opts` (`opt_level`, `target`, `debug_info`).
+    pub fn compile_to_object_with_options(&mut self, opts: &CodegenOptions) -> Option<Vec<u8>> {
+        self.compile_to_object_with_options_and_status(opts, &mut NullObserver)
+    }
+
+    /// Status-reporting variant of [`Self::compile_to_object_with_options`].
+    pub fn compile_to_object_with_options_and_status(
+        &mut self,
+        opts: &CodegenOptions,
+        status: &mut dyn StatusObserver,
+    ) -> Option<Vec<u8>> {
+        let pkg = self.package_name().to_owned();
+        let mut mir = self.mir_for_opt_level(opts.opt_level)?;
+        let detail = format_codegen_detail(opts);
+        status.on_status(StatusKind::Active, "Codegen", &pkg, Some(&detail));
+        let bytes = mink_codegen::compile_to_object_with_options(
+            &mut mir,
+            Some(&self.sources),
+            opts,
+            &mut self.diagnostics,
+        )?;
+        let size_detail = format!("{} bytes (.o)", bytes.len());
+        status.on_status(StatusKind::Detail, "Object", &pkg, Some(&size_detail));
+        Some(bytes)
+    }
+
+    /// Compiles per-package CGUs incrementally into `opts.cache_dir`, reusing cached `.o` files
+    /// on content-hash hits. Emits `E0320` if `opts.cache_dir` is `None`.
+    pub fn compile_cached_objects(&mut self, opts: &CodegenOptions) -> Option<CacheStats> {
+        self.compile_cached_objects_with_status(opts, &mut NullObserver)
+    }
+
+    /// Status-reporting variant of [`Self::compile_cached_objects`].
+    pub fn compile_cached_objects_with_status(
+        &mut self,
+        opts: &CodegenOptions,
+        status: &mut dyn StatusObserver,
+    ) -> Option<CacheStats> {
+        let pkg = self.package_name().to_owned();
+        let mut mir = self.mir_for_opt_level(opts.opt_level)?;
+        let detail = format_codegen_detail(opts);
+        status.on_status(StatusKind::Active, "Codegen", &pkg, Some(&detail));
+        let stats = mink_codegen::compile_cached_objects(
+            &mut mir,
+            Some(&self.sources),
+            opts,
+            &mut self.diagnostics,
+        )?;
+        let cache_detail = format!(
+            "{} hit(s), {} miss(es) ({} CGUs)",
+            stats.hits, stats.misses, stats.cgu_count
+        );
+        status.on_status(StatusKind::Detail, "Cache", &pkg, Some(&cache_detail));
+        Some(stats)
+    }
+
     pub fn compile_jit(&mut self) -> Option<JitProgram> {
         let mir = self.mir.as_mut()?;
-        JitProgram::compile(mir, &mut self.diagnostics)
+        JitProgram::compile_with_sources(mir, &self.sources, &mut self.diagnostics)
+    }
+
+    /// JIT-compiles the package using `opts` (`opt_level`, `debug_info`, extra `link_libs`/`link_search_dirs`).
+    pub fn compile_jit_with_options(&mut self, opts: &CodegenOptions) -> Option<JitProgram> {
+        let mut mir = self.mir_for_opt_level(opts.opt_level)?;
+        JitProgram::compile_with_options(
+            &mut mir,
+            &[],
+            Some(&self.sources),
+            opts,
+            &mut self.diagnostics,
+        )
+    }
+
+    /// Returns deduplicated native library names requested via `#[link(name = "...")]`.
+    pub fn link_libs(&self) -> &[String] {
+        self.mir.as_ref().map_or(&[], |m| m.link_libs.as_slice())
+    }
+
+    /// Builds [`LinkOptions`] containing all `#[link(name = "...")]`
+    /// libraries collected from the compiled MIR package.
+    pub fn link_options(&self) -> LinkOptions {
+        LinkOptions {
+            libs: self.link_libs().to_vec(),
+            search_dirs: Vec::new(),
+        }
+    }
+
+    /// Builds [`LinkOptions`] merging `#[link(name = "...")]` attributes from MIR with
+    /// `opts.link_libs` and `opts.link_search_dirs` (deduplicated, preserving order).
+    pub fn link_options_with_codegen(&self, opts: &CodegenOptions) -> LinkOptions {
+        let mut libs = Vec::new();
+        let mut seen_libs = HashSet::new();
+        for lib in self.link_libs().iter().chain(opts.link_libs.iter()) {
+            if seen_libs.insert(lib.as_str()) {
+                libs.push(lib.clone());
+            }
+        }
+        let mut search_dirs = Vec::new();
+        let mut seen_dirs = HashSet::new();
+        for dir in &opts.link_search_dirs {
+            if seen_dirs.insert(dir.as_path()) {
+                search_dirs.push(dir.clone());
+            }
+        }
+        LinkOptions { libs, search_dirs }
     }
 
     /// JIT-compiles the package and runs its 0-arg `main` entry point with `program_args`.
@@ -95,35 +253,75 @@ impl CompileOutput {
         status: &mut dyn StatusObserver,
     ) -> Result<i32, String> {
         let pkg = self.package_name().to_owned();
-        let ret_kind = {
-            let mir = self
-                .mir
-                .as_ref()
-                .ok_or_else(|| "cannot run program with compilation errors".to_owned())?;
-            let main_fn = mir
-                .functions
-                .iter()
-                .find(|f| f.name == "main")
-                .ok_or_else(|| format!("package `{pkg}` has no `main` function"))?;
-            if !main_fn.params.is_empty() {
-                return Err("`main` must take no parameters".to_owned());
-            }
-            if mir.types.is_aggregate(main_fn.return_ty) {
-                return Err(
-                    "`main` must return unit or an integer exit code, not an aggregate type"
-                        .to_owned(),
-                );
-            }
-            mir.types.kind(main_fn.return_ty).clone()
-        };
+        let ret_kind = self.validate_main_entry(&pkg)?;
 
         status.on_status(StatusKind::Active, "Codegen", &pkg, Some("(jit)"));
         let jit = self
             .compile_jit()
             .ok_or_else(|| "Cranelift JIT compilation failed".to_owned())?;
 
-        status.on_status(StatusKind::Active, "Running", &pkg, None);
+        Self::invoke_jit_main(&jit, &pkg, ret_kind, program_args, status)
+    }
+
+    /// JIT-compiles the package with `opts` and runs its 0-arg `main` entry point.
+    pub fn run_main_with_options(
+        &mut self,
+        program_args: Vec<String>,
+        opts: &CodegenOptions,
+    ) -> Result<i32, String> {
+        self.run_main_with_options_and_status(program_args, opts, &mut NullObserver)
+    }
+
+    /// Status-reporting variant of [`Self::run_main_with_options`].
+    pub fn run_main_with_options_and_status(
+        &mut self,
+        program_args: Vec<String>,
+        opts: &CodegenOptions,
+        status: &mut dyn StatusObserver,
+    ) -> Result<i32, String> {
+        let pkg = self.package_name().to_owned();
+        let ret_kind = self.validate_main_entry(&pkg)?;
+
+        let detail = format!("(jit, -O{})", opts.opt_level.as_flag_str());
+        status.on_status(StatusKind::Active, "Codegen", &pkg, Some(&detail));
+        let jit = self
+            .compile_jit_with_options(opts)
+            .ok_or_else(|| "Cranelift JIT compilation failed".to_owned())?;
+
+        Self::invoke_jit_main(&jit, &pkg, ret_kind, program_args, status)
+    }
+
+    fn validate_main_entry(&self, pkg: &str) -> Result<mink_sema::TyKind, String> {
+        let mir = self
+            .mir
+            .as_ref()
+            .ok_or_else(|| "cannot run program with compilation errors".to_owned())?;
+        let main_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .ok_or_else(|| format!("package `{pkg}` has no `main` function"))?;
+        if !main_fn.params.is_empty() {
+            return Err("`main` must take no parameters".to_owned());
+        }
+        if mir.types.is_aggregate(main_fn.return_ty) {
+            return Err(
+                "`main` must return unit or an integer exit code, not an aggregate type".to_owned(),
+            );
+        }
+        Ok(mir.types.underlying_kind(main_fn.return_ty).clone())
+    }
+
+    fn invoke_jit_main(
+        jit: &JitProgram,
+        pkg: &str,
+        ret_kind: mink_sema::TyKind,
+        program_args: Vec<String>,
+        status: &mut dyn StatusObserver,
+    ) -> Result<i32, String> {
+        status.on_status(StatusKind::Active, "Running", pkg, None);
         mink_rt::set_program_args(program_args);
+        let _args_guard = ProgramArgsGuard;
         let exit_code = match ret_kind {
             mink_sema::TyKind::Unit => {
                 jit.call_void("main");
@@ -134,13 +332,9 @@ impl CompileOutput {
             | mink_sema::TyKind::Uint
             | mink_sema::TyKind::I64
             | mink_sema::TyKind::U64 => jit.call_i64("main") as i32,
-            _ => {
-                mink_rt::clear_program_args();
-                return Err("`main` must return unit or an integer exit code".to_owned());
-            }
+            _ => return Err("`main` must return unit or an integer exit code".to_owned()),
         };
         mink_rt::mink_rt_flush_stdio();
-        mink_rt::clear_program_args();
         Ok(exit_code)
     }
 }
@@ -159,6 +353,8 @@ pub fn parse_source(filename: &str, source: &str) -> CompileOutput {
         ast,
         typed: None,
         mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
         diagnostics,
     }
 }
@@ -224,6 +420,8 @@ pub fn parse_packages(files: &[(&str, &str)]) -> CompileOutput {
         ast,
         typed: None,
         mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
         diagnostics,
     }
 }
@@ -248,10 +446,25 @@ pub fn check_source_with_status(
     source: &str,
     status: &mut dyn StatusObserver,
 ) -> CompileOutput {
+    check_source_with_opt_and_status(filename, source, OptLevel::O2, status)
+}
+
+/// Runs the full frontend + middle-end pipeline preparing `out.mir` at `opt_level`.
+pub fn check_source_with_opt(filename: &str, source: &str, opt_level: OptLevel) -> CompileOutput {
+    check_source_with_opt_and_status(filename, source, opt_level, &mut NullObserver)
+}
+
+/// Status-reporting variant of [`check_source_with_opt`].
+pub fn check_source_with_opt_and_status(
+    filename: &str,
+    source: &str,
+    opt_level: OptLevel,
+    status: &mut dyn StatusObserver,
+) -> CompileOutput {
     let started = Instant::now();
     status.on_status(StatusKind::Active, "Parsing", filename, None);
     let out = parse_source(filename, source);
-    finish_pipeline(out, started, status)
+    finish_pipeline(out, started, status, opt_level)
 }
 
 /// Compiles an in-memory multi-file / multi-package project through MIR.
@@ -264,15 +477,49 @@ pub fn check_packages_with_status(
     files: &[(&str, &str)],
     status: &mut dyn StatusObserver,
 ) -> CompileOutput {
+    check_packages_with_opt_and_status(files, OptLevel::O2, status)
+}
+
+/// Compiles an in-memory multi-file / multi-package project preparing `out.mir` at `opt_level`.
+pub fn check_packages_with_opt(files: &[(&str, &str)], opt_level: OptLevel) -> CompileOutput {
+    check_packages_with_opt_and_status(files, opt_level, &mut NullObserver)
+}
+
+/// Status-reporting variant of [`check_packages_with_opt`].
+pub fn check_packages_with_opt_and_status(
+    files: &[(&str, &str)],
+    opt_level: OptLevel,
+    status: &mut dyn StatusObserver,
+) -> CompileOutput {
     let started = Instant::now();
     status.on_status(StatusKind::Active, "Parsing", "workspace", None);
     let out = parse_packages(files);
-    finish_pipeline(out, started, status)
+    finish_pipeline(out, started, status, opt_level)
+}
+
+/// Loads a Mink file or package directory from disk, excluding `*_test.mink` files when
+/// loading directories, transitively resolves local imports, and compiles to MIR.
+pub fn check_path(path: &Path) -> CompileOutput {
+    check_path_with_status(path, &mut NullObserver)
 }
 
 /// Loads a Mink file or package directory from disk, transitively resolves local
 /// `import "<dir>"` subdirectories relative to the root directory, and compiles to MIR.
 pub fn check_path_with_status(path: &Path, status: &mut dyn StatusObserver) -> CompileOutput {
+    check_path_with_opt_and_status(path, OptLevel::O2, status)
+}
+
+/// Loads a Mink file or package directory from disk and compiles to MIR at `opt_level`.
+pub fn check_path_with_opt(path: &Path, opt_level: OptLevel) -> CompileOutput {
+    check_path_with_opt_and_status(path, opt_level, &mut NullObserver)
+}
+
+/// Status-reporting variant of [`check_path_with_opt`].
+pub fn check_path_with_opt_and_status(
+    path: &Path,
+    opt_level: OptLevel,
+    status: &mut dyn StatusObserver,
+) -> CompileOutput {
     let started = Instant::now();
     let label = path.display().to_string();
     status.on_status(StatusKind::Active, "Parsing", &label, None);
@@ -283,22 +530,35 @@ pub fn check_path_with_status(path: &Path, status: &mut dyn StatusObserver) -> C
     let mut ast = Ast::new();
 
     let (root_dir, root_files) = if path.is_dir() {
-        match collect_mink_files(path) {
+        match collect_mink_files(path, false) {
             Ok(files) if !files.is_empty() => (path.to_path_buf(), files),
             Ok(_) => {
-                diagnostics.push(
+                let diag = if collect_mink_files(path, true).is_ok_and(|all| !all.is_empty()) {
+                    Diagnostic::error(format!(
+                        "directory `{}` contains no non-test `.mink` source files (only `*_test.mink` files were found)",
+                        path.display()
+                    ))
+                    .with_code("E0001")
+                    .with_help(
+                        "pass a specific `*_test.mink` file directly, or run tests with `mink test`",
+                    )
+                } else {
                     Diagnostic::error(format!(
                         "directory `{}` contains no `.mink` source files",
                         path.display()
                     ))
-                    .with_code("E0001"),
-                );
+                    .with_code("E0001")
+                };
+                diagnostics.push(diag);
+                status.on_failed(&label, started.elapsed(), 1);
                 return CompileOutput {
                     sources,
                     interner,
                     ast,
                     typed: None,
                     mir: None,
+                    unoptimized_mir: None,
+                    mir_opt_level: OptLevel::O0,
                     diagnostics,
                 };
             }
@@ -307,12 +567,15 @@ pub fn check_path_with_status(path: &Path, status: &mut dyn StatusObserver) -> C
                     Diagnostic::error(format!("failed to read `{}`: {err}", path.display()))
                         .with_code("E0001"),
                 );
+                status.on_failed(&label, started.elapsed(), 1);
                 return CompileOutput {
                     sources,
                     interner,
                     ast,
                     typed: None,
                     mir: None,
+                    unoptimized_mir: None,
+                    mir_opt_level: OptLevel::O0,
                     diagnostics,
                 };
             }
@@ -361,7 +624,7 @@ pub fn check_path_with_status(path: &Path, status: &mut dyn StatusObserver) -> C
                 continue;
             }
             let dir = root_dir.join(&imp_path);
-            let Ok(files) = collect_mink_files(&dir) else {
+            let Ok(files) = collect_mink_files(&dir, false) else {
                 continue;
             };
             if files.is_empty() {
@@ -398,17 +661,34 @@ pub fn check_path_with_status(path: &Path, status: &mut dyn StatusObserver) -> C
         ast,
         typed: None,
         mir: None,
+        unoptimized_mir: None,
+        mir_opt_level: OptLevel::O0,
         diagnostics,
     };
-    finish_pipeline(out, started, status)
+    finish_pipeline(out, started, status, opt_level)
 }
 
-fn collect_mink_files(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+/// Returns `true` if `path`'s file name ends with `_test.mink`
+/// (matching Go's `*_test.go` convention, including `_test.mink` and `foo_test.mink`,
+/// while NOT matching `test.mink` or parent directory names).
+pub fn is_test_mink_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b"_test.mink"))
+}
+
+/// Collects all `.mink` files directly inside `dir`, sorted deterministically by path.
+///
+/// When `include_tests` is `false`, test files matching [`is_test_mink_file`] (`*_test.mink`)
+/// are excluded.
+pub fn collect_mink_files(dir: &Path, include_tests: bool) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let p = entry.path();
-        if p.is_file() && p.extension().is_some_and(|e| e == "mink") {
+        if p.is_file()
+            && p.extension().is_some_and(|e| e == "mink")
+            && (include_tests || !is_test_mink_file(&p))
+        {
             files.push(p);
         }
     }
@@ -443,6 +723,7 @@ fn finish_pipeline(
     mut out: CompileOutput,
     started: Instant,
     status: &mut dyn StatusObserver,
+    mir_opt: OptLevel,
 ) -> CompileOutput {
     let pkg = out.package_name().to_owned();
     let ast_stats = format!(
@@ -503,19 +784,147 @@ fn finish_pipeline(
     }
 
     let plan = mink_mono::monomorphize(&out.ast, &mut typed, &out.interner);
+    if !plan.assoc_overflows.is_empty() {
+        for &span in &plan.assoc_overflows {
+            out.diagnostics.push(
+                Diagnostic::error(
+                    "associated type exceeded substitution limit during monomorphization",
+                )
+                .with_code("E0257")
+                .with_label(span, "cyclic or excessively deep associated type"),
+            );
+        }
+        out.typed = Some(typed);
+        out.mir = None;
+        status.on_failed(&pkg, started.elapsed(), out.error_count());
+        return out;
+    }
+    if !plan.inst_overflows.is_empty() {
+        for (name, span) in &plan.inst_overflows {
+            out.diagnostics.push(
+                Diagnostic::error(format!(
+                    "monomorphization instantiation limit exceeded for `{name}`"
+                ))
+                .with_code("E0417")
+                .with_label(*span, "polymorphic recursion or excessive generic nesting"),
+            );
+        }
+        out.typed = Some(typed);
+        out.mir = None;
+        status.on_failed(&pkg, started.elapsed(), out.error_count());
+        return out;
+    }
     let fn_count = plan.functions.len();
     let fn_noun = if fn_count == 1 { "fn" } else { "fns" };
     let fn_detail = format!("({fn_count} {fn_noun})");
     status.on_status(StatusKind::Active, "Lowering", &pkg, Some(&fn_detail));
 
-    let mut mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
-    let _opt_stats = mink_mir::optimize_package(&mut mir);
-    let bb_count: usize = mir.functions.iter().map(|f| f.blocks.len()).sum();
+    let unopt_mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
+    if !unopt_mir.assoc_overflows.is_empty() {
+        for &span in &unopt_mir.assoc_overflows {
+            out.diagnostics.push(
+                Diagnostic::error("associated type exceeded substitution limit during lowering")
+                    .with_code("E0257")
+                    .with_label(span, "cyclic or excessively deep associated type"),
+            );
+        }
+        out.typed = Some(typed);
+        out.mir = None;
+        status.on_failed(&pkg, started.elapsed(), out.error_count());
+        return out;
+    }
+    if !unopt_mir.array_size_overflows.is_empty() {
+        for ov in &unopt_mir.array_size_overflows {
+            let (msg, label) = if ov.layout_aborted {
+                match ov.kind {
+                    mink_mir::LayoutOverflowKind::GoPack => (
+                        format!(
+                            "goroutine argument pack `{}` exceeds maximum layout recursion depth",
+                            ov.ty_name
+                        ),
+                        "layout recursion limit exceeded",
+                    ),
+                    mink_mir::LayoutOverflowKind::Array | mink_mir::LayoutOverflowKind::Type => (
+                        format!(
+                            "type `{}` exceeds maximum layout recursion depth",
+                            ov.ty_name
+                        ),
+                        "layout recursion limit exceeded",
+                    ),
+                }
+            } else {
+                match (ov.kind, ov.gc_limit) {
+                    (mink_mir::LayoutOverflowKind::Array, true) => (
+                        format!(
+                            "pointer-bearing array type `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_mir::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Array, false) => (
+                        format!(
+                            "array type `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "array byte size overflow",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Type, true) => (
+                        format!(
+                            "pointer-bearing type `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_mir::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::Type, false) => (
+                        format!(
+                            "type `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "type byte size overflow",
+                    ),
+                    (mink_mir::LayoutOverflowKind::GoPack, true) => (
+                        format!(
+                            "pointer-bearing goroutine argument pack `{}` exceeds maximum GC-traceable size ({} bytes)",
+                            ov.ty_name,
+                            mink_mir::MAX_GC_TRACEABLE_BYTES
+                        ),
+                        "exceeds maximum GC bitmap coverage",
+                    ),
+                    (mink_mir::LayoutOverflowKind::GoPack, false) => (
+                        format!(
+                            "goroutine argument pack `{}` exceeds maximum supported size ({} bytes)",
+                            ov.ty_name,
+                            i32::MAX
+                        ),
+                        "goroutine argument pack byte size overflow",
+                    ),
+                }
+            };
+            out.diagnostics.push(
+                Diagnostic::error(msg)
+                    .with_code("E0403")
+                    .with_label(ov.span, label),
+            );
+        }
+        out.typed = Some(typed);
+        out.mir = None;
+        status.on_failed(&pkg, started.elapsed(), out.error_count());
+        return out;
+    }
+    let mut opt_mir = unopt_mir.clone();
+    let _opt_stats = mink_mir::optimize_package_with_level(&mut opt_mir, mir_opt);
+    let bb_count: usize = opt_mir.functions.iter().map(|f| f.blocks.len()).sum();
     let mir_stats = format!("{bb_count} basic blocks");
     status.on_status(StatusKind::Detail, "MIR", &pkg, Some(&mir_stats));
 
     out.typed = Some(typed);
-    out.mir = Some(mir);
+    out.mir = Some(opt_mir);
+    out.unoptimized_mir = Some(unopt_mir);
+    out.mir_opt_level = mir_opt;
     out
 }
 
@@ -524,6 +933,22 @@ fn load_std_packages(
     sources: &mut SourceMap,
     interner: &mut Interner,
     diagnostics: &mut DiagnosticBag,
+) {
+    load_std_packages_with_lookup(
+        ast,
+        sources,
+        interner,
+        diagnostics,
+        mink_std::lookup_std_package,
+    );
+}
+
+fn load_std_packages_with_lookup(
+    ast: &mut Ast,
+    sources: &mut SourceMap,
+    interner: &mut Interner,
+    diagnostics: &mut DiagnosticBag,
+    lookup: impl Fn(&str) -> Option<&'static [(&'static str, &'static str)]>,
 ) {
     let mut loaded: HashSet<String> = ast.packages.iter().map(|p| p.import_path.clone()).collect();
     let mut cursor = 0usize;
@@ -537,9 +962,12 @@ fn load_std_packages(
             if loaded.contains(&imp_path) {
                 continue;
             }
-            let Some((filename, src)) = mink_std::lookup_std_package(&imp_path) else {
+            let Some(files) = lookup(&imp_path) else {
                 continue;
             };
+            if files.is_empty() {
+                continue;
+            }
             loaded.insert(imp_path.clone());
             let pkg_id = PkgId(ast.packages.len() as u32);
             ast.packages.push(PackageUnit {
@@ -550,8 +978,17 @@ fn load_std_packages(
                 imports: Vec::new(),
                 decls: Vec::new(),
             });
-            let file_id = sources.add_file(filename, src);
-            mink_parser::parse_file_into_package(file_id, src, pkg_id, ast, interner, diagnostics);
+            for &(filename, src) in files {
+                let file_id = sources.add_file(filename, src);
+                mink_parser::parse_file_into_package(
+                    file_id,
+                    src,
+                    pkg_id,
+                    ast,
+                    interner,
+                    diagnostics,
+                );
+            }
         }
     }
 }
@@ -640,5 +1077,143 @@ fn pkg_display(ast: &Ast, pkg: PkgId, interner: &Interner) -> String {
         interner.resolve(sym).to_owned()
     } else {
         "main".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_test_mink_file_matches_go_convention() {
+        assert!(is_test_mink_file(Path::new("foo_test.mink")));
+        assert!(is_test_mink_file(Path::new("_test.mink")));
+        assert!(is_test_mink_file(Path::new("sub/dir/a_test.mink")));
+
+        assert!(!is_test_mink_file(Path::new("test.mink")));
+        assert!(!is_test_mink_file(Path::new("main.mink")));
+        assert!(!is_test_mink_file(Path::new("foo_tests.mink")));
+        assert!(!is_test_mink_file(Path::new("foo_test.mink.bak")));
+        assert!(!is_test_mink_file(Path::new("dir_test.mink/main.mink")));
+    }
+
+    #[test]
+    fn multi_file_std_package_loads_transitively_and_executes() {
+        static MULTI_FILES: &[(&str, &str)] = &[
+            (
+                "std/multi/part1.mink",
+                "package multi\nimport \"std/strings\"\nfn helper(s string) int {\n    parts := strings.Split(s, \",\")\n    return len(parts)\n}\n",
+            ),
+            (
+                "std/multi/part2.mink",
+                "package multi\nimport \"std/strings\"\nimport \"std/time\"\nfn Run(s string) int {\n    joined := strings.Join(strings.Split(s, \",\"), \":\")\n    return time.Second + helper(s) * 100 + len(joined)\n}\n",
+            ),
+        ];
+
+        let mut out = parse_source(
+            "main.mink",
+            "package main\nimport \"std/multi\"\nfn Eval() int {\n    return multi.Run(\"aa,bb,cc\")\n}\n",
+        );
+        load_std_packages_with_lookup(
+            &mut out.ast,
+            &mut out.sources,
+            &mut out.interner,
+            &mut out.diagnostics,
+            |path| match path {
+                "std/multi" => Some(MULTI_FILES),
+                other => mink_std::lookup_std_package(other),
+            },
+        );
+        assert!(
+            !out.has_errors(),
+            "unexpected parse errors:\n{}",
+            out.render_diagnostics_plain()
+        );
+
+        // Distinct FileIds registered for part1, part2, and transitive std/strings + part2-only std/time
+        let names: Vec<&str> = out
+            .sources
+            .files()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(names.contains(&"std/multi/part1.mink"));
+        assert!(names.contains(&"std/multi/part2.mink"));
+        assert!(names.contains(&"std/strings/strings.mink"));
+        assert!(names.contains(&"std/time/time.mink"));
+
+        // Run sema + mono + MIR + JIT end-to-end
+        let mut typed = mink_sema::check_package(&out.ast, &mut out.interner, &mut out.diagnostics);
+        assert!(
+            !out.has_errors(),
+            "unexpected sema errors:\n{}",
+            out.render_diagnostics_plain()
+        );
+        let plan = mink_mono::monomorphize(&out.ast, &mut typed, &out.interner);
+        let mut mir = mink_mir::lower_package(&out.ast, &typed, &plan, &out.interner);
+        let _ = mink_mir::optimize_package(&mut mir);
+        let jit = mink_codegen::JitProgram::compile(&mut mir, &mut out.diagnostics)
+            .expect("JIT compile should succeed");
+        // time.Second (1000) + 3 parts * 100 + len("aa:bb:cc") (8) = 1308
+        assert_eq!(jit.call_i64("Eval"), 1308);
+    }
+
+    #[test]
+    fn multi_file_std_package_mismatched_package_name_emits_e0115() {
+        static BAD_FILES: &[(&str, &str)] = &[
+            ("std/bad/a.mink", "package bad\nfn A() int { return 1 }\n"),
+            ("std/bad/b.mink", "package other\nfn B() int { return 2 }\n"),
+        ];
+
+        let mut out = parse_source(
+            "main.mink",
+            "package main\nimport \"std/bad\"\nfn main() {}\n",
+        );
+        load_std_packages_with_lookup(
+            &mut out.ast,
+            &mut out.sources,
+            &mut out.interner,
+            &mut out.diagnostics,
+            |path| {
+                if path == "std/bad" {
+                    Some(BAD_FILES)
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(out.has_errors());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0115")),
+            "expected E0115, got:\n{}",
+            out.render_diagnostics_plain()
+        );
+    }
+
+    #[test]
+    fn multi_file_std_package_empty_slice_is_skipped() {
+        static EMPTY_FILES: &[(&str, &str)] = &[];
+
+        let mut out = parse_source(
+            "main.mink",
+            "package main\nimport \"std/empty\"\nfn main() {}\n",
+        );
+        load_std_packages_with_lookup(
+            &mut out.ast,
+            &mut out.sources,
+            &mut out.interner,
+            &mut out.diagnostics,
+            |path| {
+                if path == "std/empty" {
+                    Some(EMPTY_FILES)
+                } else {
+                    None
+                }
+            },
+        );
+        // Empty slice must not register a broken empty PackageUnit
+        assert_eq!(out.ast.packages.len(), 1);
     }
 }

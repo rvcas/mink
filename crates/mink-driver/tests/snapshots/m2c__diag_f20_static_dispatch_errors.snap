@@ -1,0 +1,62 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type HasInst interface {
+    fn Get(self) int
+}
+type FactoryA interface {
+    fn Make() Self
+}
+type FactoryB interface {
+    fn Make() Self
+}
+type Thing struct { V int }
+impl FactoryA for Thing {
+    fn Make() Self { return Thing{V: 1} }
+}
+impl FactoryB for Thing {
+    fn Make() Self { return Thing{V: 2} }
+}
+fn CallInstStatically[T HasInst]() int {
+    return T.Get()
+}
+fn CallMissing[T HasInst]() int {
+    return T.Unknown()
+}
+fn CallAmbigStatic() Thing {
+    return Thing.Make()
+}
+
+=== diagnostics ===
+E0234
+
+  × method `Get` requires a receiver and cannot be called statically
+    ╭─[test.mink:19:14]
+ 18 │ fn CallInstStatically[T HasInst]() int {
+ 19 │     return T.Get()
+    ·              ─┬─
+    ·               ╰── requires a value or pointer receiver
+ 20 │ }
+    ╰────
+E0233
+
+  × no associated function `Unknown` found for type parameter `T`
+    ╭─[test.mink:22:14]
+ 21 │ fn CallMissing[T HasInst]() int {
+ 22 │     return T.Unknown()
+    ·              ───┬───
+    ·                 ╰── add an interface bound to `T` providing `Unknown`
+ 23 │ }
+    ╰────
+E0258
+
+  × ambiguous associated function `Make` on type `Thing`
+    ╭─[test.mink:25:18]
+ 24 │ fn CallAmbigStatic() Thing {
+ 25 │     return Thing.Make()
+    ·                  ──┬─
+    ·                    ╰── defined by multiple implemented interfaces
+ 26 │ }
+    ╰────

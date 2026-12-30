@@ -1,0 +1,24 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+type Box[T] struct { Val T }
+impl[T] Box[T] {
+    fn BadShadow[T](self, x T) T { return x }
+}
+
+=== diagnostics ===
+E0259
+
+  × type parameter `T` shadows type parameter from enclosing `impl`
+   ╭─[test.mink:4:18]
+ 2 │ type Box[T] struct { Val T }
+ 3 │ impl[T] Box[T] {
+   ·      ┬
+   ·      ╰── enclosing type parameter declared here
+ 4 │     fn BadShadow[T](self, x T) T { return x }
+   ·                  ┬
+   ·                  ╰── shadows enclosing type parameter
+ 5 │ }
+   ╰────

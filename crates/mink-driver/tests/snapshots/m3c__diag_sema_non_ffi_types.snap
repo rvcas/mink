@@ -1,0 +1,182 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+type Point struct { X i32 }
+type WrapPoint Point
+type Color enum { Red; Blue(i32) }
+type Reader interface { fn Read(self) i32 }
+
+extern "C" fn f_str(s string)
+extern "C" fn f_slice(b []u8)
+extern "C" fn f_arr(a [4]u8)
+extern "C" fn f_map(m map[int]int)
+extern "C" fn f_chan(c chan int)
+extern "C" fn f_enum(e Color)
+extern "C" fn f_opt(o Option[int])
+extern "C" fn f_res(r Result[int, string])
+extern "C" fn f_iface(r Reader)
+extern "C" fn f_tuple(t (int, int))
+extern "C" fn f_fn(cb fn(int) int)
+extern "C" fn f_unit(u ())
+extern "C" fn f_wrap_struct(w WrapPoint)
+extern "C" fn f_ast(a Ast)
+extern "C" fn f_ast_ptr(a *Ast)
+
+=== diagnostics ===
+E0420
+
+  × type `string` is not FFI-safe across `extern "C"` boundary
+   ╭─[test.mink:8:23]
+ 7 │ 
+ 8 │ extern "C" fn f_str(s string)
+   ·                       ───┬──
+   ·                          ╰── `string` is a fat `{ptr, len}` value, not NUL-terminated
+ 9 │ extern "C" fn f_slice(b []u8)
+   ╰────
+  help: convert to a NUL-terminated byte slice (`bs := append([]byte(s), 0)`) and pass `&bs[0]` as `*u8`
+E0420
+
+  × slice type `[]u8` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:9:25]
+  8 │ extern "C" fn f_str(s string)
+  9 │ extern "C" fn f_slice(b []u8)
+    ·                         ──┬─
+    ·                           ╰── slices are `{ptr, len, cap}` fat values
+ 10 │ extern "C" fn f_arr(a [4]u8)
+    ╰────
+  help: pass `&slice[0]` as `*T` along with `len(slice)`
+E0420
+
+  × array type `[4]u8` cannot be passed by value across `extern "C"` boundary
+    ╭─[test.mink:10:23]
+  9 │ extern "C" fn f_slice(b []u8)
+ 10 │ extern "C" fn f_arr(a [4]u8)
+    ·                       ──┬──
+    ·                         ╰── by-value array is not FFI-safe
+ 11 │ extern "C" fn f_map(m map[int]int)
+    ╰────
+  help: pass `&arr[0]` as `*T` or a pointer to the array
+E0420
+
+  × GC-managed type `map[int]int` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:11:23]
+ 10 │ extern "C" fn f_arr(a [4]u8)
+ 11 │ extern "C" fn f_map(m map[int]int)
+    ·                       ─────┬─────
+    ·                            ╰── GC-managed runtime handle cannot cross `extern "C"`
+ 12 │ extern "C" fn f_chan(c chan int)
+    ╰────
+E0420
+
+  × GC-managed type `chan int` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:12:24]
+ 11 │ extern "C" fn f_map(m map[int]int)
+ 12 │ extern "C" fn f_chan(c chan int)
+    ·                        ────┬───
+    ·                            ╰── GC-managed runtime handle cannot cross `extern "C"`
+ 13 │ extern "C" fn f_enum(e Color)
+    ╰────
+E0420
+
+  × tagged enum type `Color` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:13:24]
+ 12 │ extern "C" fn f_chan(c chan int)
+ 13 │ extern "C" fn f_enum(e Color)
+    ·                        ──┬──
+    ·                          ╰── tagged union layout is not C-ABI-compatible
+ 14 │ extern "C" fn f_opt(o Option[int])
+    ╰────
+E0420
+
+  × tagged enum type `Option[int]` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:14:23]
+ 13 │ extern "C" fn f_enum(e Color)
+ 14 │ extern "C" fn f_opt(o Option[int])
+    ·                       ─────┬─────
+    ·                            ╰── tagged union layout is not C-ABI-compatible
+ 15 │ extern "C" fn f_res(r Result[int, string])
+    ╰────
+E0420
+
+  × tagged enum type `Result[int, string]` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:15:23]
+ 14 │ extern "C" fn f_opt(o Option[int])
+ 15 │ extern "C" fn f_res(r Result[int, string])
+    ·                       ─────────┬─────────
+    ·                                ╰── tagged union layout is not C-ABI-compatible
+ 16 │ extern "C" fn f_iface(r Reader)
+    ╰────
+E0420
+
+  × interface type `Reader` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:16:25]
+ 15 │ extern "C" fn f_res(r Result[int, string])
+ 16 │ extern "C" fn f_iface(r Reader)
+    ·                         ───┬──
+    ·                            ╰── interface fat pointer is not C-ABI-compatible
+ 17 │ extern "C" fn f_tuple(t (int, int))
+    ╰────
+E0420
+
+  × tuple type `(int, int)` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:17:25]
+ 16 │ extern "C" fn f_iface(r Reader)
+ 17 │ extern "C" fn f_tuple(t (int, int))
+    ·                         ─────┬────
+    ·                              ╰── tuple aggregate is not C-ABI-compatible
+ 18 │ extern "C" fn f_fn(cb fn(int) int)
+    ╰────
+  help: use out-parameter pointers `*T` or a pointer to a struct
+E0420
+
+  × Mink function type `fn(int) int` is not FFI-safe across `extern "C"` boundary
+    ╭─[test.mink:18:23]
+ 17 │ extern "C" fn f_tuple(t (int, int))
+ 18 │ extern "C" fn f_fn(cb fn(int) int)
+    ·                       ─────┬─────
+    ·                            ╰── Mink `fn` values are `{fn_ptr, env_ptr}` closures, not raw C function pointers
+ 19 │ extern "C" fn f_unit(u ())
+    ╰────
+E0420
+
+  × unit type `()` cannot be used as an `extern "C"` parameter
+    ╭─[test.mink:19:24]
+ 18 │ extern "C" fn f_fn(cb fn(int) int)
+ 19 │ extern "C" fn f_unit(u ())
+    ·                        ─┬
+    ·                         ╰── not a valid C ABI parameter type
+ 20 │ extern "C" fn f_wrap_struct(w WrapPoint)
+    ╰────
+E0420
+
+  × struct type `WrapPoint` cannot be passed by value across `extern "C"` boundary
+    ╭─[test.mink:20:31]
+ 19 │ extern "C" fn f_unit(u ())
+ 20 │ extern "C" fn f_wrap_struct(w WrapPoint)
+    ·                               ────┬────
+    ·                                   ╰── by-value struct is not FFI-safe
+ 21 │ extern "C" fn f_ast(a Ast)
+    ╰────
+  help: pass struct by pointer `*WrapPoint` across `extern "C"` boundary
+E0420
+
+  × compile-time type `Ast` cannot cross `extern "C"` boundary
+    ╭─[test.mink:21:23]
+ 20 │ extern "C" fn f_wrap_struct(w WrapPoint)
+ 21 │ extern "C" fn f_ast(a Ast)
+    ·                       ─┬─
+    ·                        ╰── `Ast` is a compile-time macro type only
+ 22 │ extern "C" fn f_ast_ptr(a *Ast)
+    ╰────
+E0420
+
+  × compile-time type `*Ast` cannot cross `extern "C"` boundary
+    ╭─[test.mink:22:27]
+ 21 │ extern "C" fn f_ast(a Ast)
+ 22 │ extern "C" fn f_ast_ptr(a *Ast)
+    ·                           ──┬─
+    ·                             ╰── `Ast` is a compile-time macro type only
+    ╰────

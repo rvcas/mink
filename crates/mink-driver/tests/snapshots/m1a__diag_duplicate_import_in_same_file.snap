@@ -1,0 +1,53 @@
+---
+source: crates/mink-driver/tests/m1a.rs
+---
+=== source ===
+// --- alpha/alpha.mink ---
+package alpha
+
+fn Val() int { return 1 }
+
+// --- beta/beta.mink ---
+package beta
+
+fn Val() int { return 2 }
+
+// --- main.mink ---
+package main
+
+import "alpha"
+import "alpha"
+import alpha "beta"
+
+fn Run() int {
+    return alpha.Val()
+}
+
+=== diagnostics ===
+E0260
+
+  × duplicate import name `alpha`
+   ╭─[main.mink:4:8]
+ 2 │ 
+ 3 │ import "alpha"
+   ·        ───┬───
+   ·           ╰── first imported here
+ 4 │ import "alpha"
+   ·        ───┬───
+   ·           ╰── `alpha` already imported in this file
+ 5 │ import alpha "beta"
+   ╰────
+E0260
+
+  × duplicate import name `alpha`
+   ╭─[main.mink:5:14]
+ 2 │ 
+ 3 │ import "alpha"
+   ·        ───┬───
+   ·           ╰── first imported here
+ 4 │ import "alpha"
+ 5 │ import alpha "beta"
+   ·              ───┬──
+   ·                 ╰── `alpha` already imported in this file
+ 6 │ 
+   ╰────

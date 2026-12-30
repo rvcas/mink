@@ -1,0 +1,15 @@
+---
+source: crates/mink-driver/tests/m3d.rs
+---
+=== source ===
+targets = ["wasm32-unknown-unknown", "aarch64-pc-windows-msvc"]
+
+=== diagnostics ===
+E0318
+
+  × unsupported target triple `wasm32-unknown-unknown`: Mink codegen requires a 64-bit target architecture
+  help: supported target triples include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`
+E0318
+
+  × unsupported target triple `aarch64-pc-windows-msvc`: AArch64 COFF/Windows object relocations are not supported by the Cranelift backend
+  help: supported target triples include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`

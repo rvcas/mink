@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::gc::mink_rt_write_barrier;
 use crate::heap::{alloc_array_bytes, mink_rt_alloc};
 use crate::mink_rt_init;
+use crate::sched::SyscallGuard;
 use crate::slice::MinkSlice;
 use crate::string::MinkString;
 
@@ -128,13 +129,36 @@ pub unsafe extern "C" fn mink_rt_init_args(argc: i32, argv: *const *const c_char
     set_program_args(args);
 }
 
-/// Flushes buffered stdout and stderr prior to process exit.
-#[unsafe(no_mangle)]
-pub extern "C" fn mink_rt_flush_stdio() {
+/// Non-migrating leaf flushing Rust `stdout`/`stderr` so Fat-LTO never inlines
+/// `ReentrantLock` `%fs:` TLS or `readnone` `__errno_location()` into migrating callers.
+#[inline(never)]
+fn std_flush_stdio() {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
 }
 
+/// Non-migrating leaf writing and flushing `bytes` to `stdout` under `StdoutLock`.
+/// Ensures `StdoutLock` acquires and releases its `ReentrantLock` strictly on one OS thread
+/// before `SyscallGuard::drop()` can migrate the goroutine.
+#[inline(never)]
+fn std_write_stdout(bytes: &[u8], newline: bool) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(bytes);
+    if newline {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+/// Flushes buffered stdout and stderr prior to process exit.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn mink_rt_flush_stdio() {
+    let _guard = SyscallGuard::enter();
+    std_flush_stdio();
+}
+
+#[inline(never)]
 fn write_stdout_text(text: &str, newline: bool) {
     let mut cap = stdout_capture_cell()
         .lock()
@@ -147,12 +171,13 @@ fn write_stdout_text(text: &str, newline: bool) {
         return;
     }
     drop(cap);
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    if newline {
-        let _ = out.write_all(b"\n");
+    // Phase A (mutator active): copy bytes out of GC heap before entering `SyscallGuard`.
+    let owned: Vec<u8> = text.as_bytes().to_vec();
+    // Phase B (outside GC mutator & P): perform blocking OS stdout write in a non-migrating leaf.
+    {
+        let _guard = SyscallGuard::enter();
+        std_write_stdout(&owned, newline);
     }
-    let _ = out.flush();
 }
 
 /// Prints a Mink string to stdout without a trailing newline (`std/fmt.Print`).
@@ -160,6 +185,7 @@ fn write_stdout_text(text: &str, newline: bool) {
 /// # Safety
 /// `s` must point to a valid [`MinkString`].
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_fmt_print(s: *const MinkString) {
     // SAFETY: Caller passes a valid `MinkString` pointer.
     let bytes = unsafe { (*s).as_bytes() };
@@ -172,6 +198,7 @@ pub unsafe extern "C" fn mink_rt_fmt_print(s: *const MinkString) {
 /// # Safety
 /// `s` must point to a valid [`MinkString`].
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_fmt_println(s: *const MinkString) {
     // SAFETY: Caller passes a valid `MinkString` pointer.
     let bytes = unsafe { (*s).as_bytes() };
@@ -185,6 +212,7 @@ pub unsafe extern "C" fn mink_rt_fmt_println(s: *const MinkString) {
 /// `out` must be a valid writable pointer to a [`MinkString`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_fmt_int(v: i64, out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     let s = alloc_mink_string(&v.to_string());
     // SAFETY: Caller provides a valid writable `out`.
     unsafe { write_mink_string(out, s) };
@@ -196,6 +224,7 @@ pub unsafe extern "C" fn mink_rt_fmt_int(v: i64, out: *mut MinkString) {
 /// `out` must be a valid writable pointer to a [`MinkString`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_fmt_uint(v: u64, out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     let s = alloc_mink_string(&v.to_string());
     // SAFETY: Caller provides a valid writable `out`.
     unsafe { write_mink_string(out, s) };
@@ -207,6 +236,7 @@ pub unsafe extern "C" fn mink_rt_fmt_uint(v: u64, out: *mut MinkString) {
 /// `out` must be a valid writable pointer to a [`MinkString`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_fmt_float(v: f64, out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     let s = alloc_mink_string(&format!("{v}"));
     // SAFETY: Caller provides a valid writable `out`.
     unsafe { write_mink_string(out, s) };
@@ -224,6 +254,7 @@ pub unsafe extern "C" fn mink_rt_fmt_sprintf(
     args: *const MinkSlice,
     out: *mut MinkString,
 ) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     // SAFETY: Caller passes valid string and slice headers.
     let fmt_bytes = unsafe { (*fmt_str).as_bytes() };
     let fmt_text = String::from_utf8_lossy(fmt_bytes);
@@ -270,6 +301,7 @@ pub unsafe extern "C" fn mink_rt_fmt_sprintf(
 
 /// Returns the current Unix epoch time in milliseconds (`std/time.Now`).
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn mink_rt_time_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -280,6 +312,7 @@ pub extern "C" fn mink_rt_time_now() -> i64 {
 /// Returns a buffered `chan int` (cap 1) that receives `Now()` after `ms` milliseconds
 /// (`std/time.After`), scheduled on Mink's centralized goroutine timer wheel.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn mink_rt_time_after(ms: i64) -> *mut u8 {
     crate::timer::schedule_after(ms)
 }
@@ -289,6 +322,7 @@ pub extern "C" fn mink_rt_time_after(ms: i64) -> *mut u8 {
 /// # Safety
 /// `out` must be a valid writable pointer to a [`MinkSlice`].
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_os_args(out: *mut MinkSlice) {
     let args: Vec<String> = {
         let guard = program_args_cell().lock().expect("args lock poisoned");
@@ -297,20 +331,29 @@ pub unsafe extern "C" fn mink_rt_os_args(out: *mut MinkSlice) {
             None => env::args().collect(),
         }
     };
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     let n = args.len();
     if n == 0 {
-        // SAFETY: `out` is a valid writable `MinkSlice`.
-        unsafe {
-            *out = MinkSlice {
-                ptr: ptr::null_mut(),
-                len: 0,
-                cap: 0,
-            };
+        if !out.is_null() {
+            // SAFETY: `out` is a valid writable `MinkSlice` whose first word is `ptr`.
+            unsafe {
+                mink_rt_write_barrier(out as *mut *mut u8, ptr::null_mut());
+                *out = MinkSlice {
+                    ptr: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                };
+            }
         }
         return;
     }
     let elem_size = std::mem::size_of::<MinkString>();
-    let buf = alloc_array_bytes(n * elem_size, 8, elem_size, 1);
+    let buf = alloc_array_bytes(
+        n * elem_size,
+        8,
+        elem_size,
+        crate::heap::PtrBitmap::Inline(1),
+    );
     let slot_ptr = buf as *mut MinkString;
     for (i, arg) in args.iter().enumerate() {
         let s = alloc_mink_string(arg);
@@ -319,22 +362,30 @@ pub unsafe extern "C" fn mink_rt_os_args(out: *mut MinkSlice) {
             write_mink_string(slot_ptr.add(i), s);
         }
     }
-    // SAFETY: `out` is a valid writable `MinkSlice`.
-    unsafe {
-        mink_rt_write_barrier(out as *mut *mut u8, buf);
-        *out = MinkSlice {
-            ptr: buf,
-            len: n as i64,
-            cap: n as i64,
-        };
+    if !out.is_null() {
+        // SAFETY: `out` is a valid writable `MinkSlice`.
+        unsafe {
+            mink_rt_write_barrier(out as *mut *mut u8, buf);
+            *out = MinkSlice {
+                ptr: buf,
+                len: n as i64,
+                cap: n as i64,
+            };
+        }
     }
+}
+
+#[inline(never)]
+fn std_process_exit(code: i32) -> ! {
+    std::process::exit(code);
 }
 
 /// Immediately terminates the process with exit status `code` (`std/os.Exit`).
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn mink_rt_os_exit(code: i64) -> ! {
     mink_rt_flush_stdio();
-    std::process::exit(code as i32);
+    std_process_exit(code as i32);
 }
 
 /// Looks up environment variable `key`. Returns `1` and writes its value to `*out_val` if set,
@@ -343,7 +394,9 @@ pub extern "C" fn mink_rt_os_exit(code: i64) -> ! {
 /// # Safety
 /// `key` and `out_val` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_os_getenv(key: *const MinkString, out_val: *mut MinkString) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     // SAFETY: Caller passes a valid `MinkString`.
     let kb = unsafe { (*key).as_bytes() };
     let Ok(key_str) = std::str::from_utf8(kb) else {
@@ -360,28 +413,55 @@ pub unsafe extern "C" fn mink_rt_os_getenv(key: *const MinkString, out_val: *mut
     }
 }
 
+/// Non-migrating leaf for `fs::read_to_string` + error stringification (`strerror_r` / `FormatMessageW`)
+/// so Fat-LTO never inlines `readnone` `__errno_location()` or TLS into `mink_rt_os_read_file`.
+#[inline(never)]
+fn std_fs_read_to_string(path: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| err.to_string())
+}
+
+/// Non-migrating leaf for `fs::write` + error stringification.
+#[inline(never)]
+fn std_fs_write(path: &str, content: &[u8]) -> Result<(), String> {
+    fs::write(path, content).map_err(|err| err.to_string())
+}
+
+/// Non-migrating leaf for `fs::remove_file` + error stringification.
+#[inline(never)]
+fn std_fs_remove_file(path: &str) -> Result<(), String> {
+    fs::remove_file(path).map_err(|err| err.to_string())
+}
+
 /// Reads the entire UTF-8 contents of the file at `path`.
 /// Returns `1` on success (contents in `*out_str`) or `0` on failure (error message in `*out_str`).
 ///
 /// # Safety
 /// `path` and `out_str` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_os_read_file(
     path: *const MinkString,
     out_str: *mut MinkString,
 ) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    // Phase A (mutator active): copy GC string path into owned Rust memory.
     // SAFETY: Caller passes a valid `MinkString`.
-    let pb = unsafe { (*path).as_bytes() };
-    let path_str = String::from_utf8_lossy(pb);
-    match fs::read_to_string(path_str.as_ref()) {
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    // Phase B (outside GC mutator & P): blocking OS file read in a non-migrating leaf.
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_read_to_string(&path_owned)
+    };
+    // Phase C (mutator active again): allocate GC string result & apply write barrier.
+    match res {
         Ok(contents) => {
             let s = alloc_mink_string(&contents);
             // SAFETY: Caller provides a valid writable `out_str`.
             unsafe { write_mink_string(out_str, s) };
             1
         }
-        Err(err) => {
-            let s = alloc_mink_string(&err.to_string());
+        Err(err_msg) => {
+            let s = alloc_mink_string(&err_msg);
             // SAFETY: Caller provides a valid writable `out_str`.
             unsafe { write_mink_string(out_str, s) };
             0
@@ -395,19 +475,27 @@ pub unsafe extern "C" fn mink_rt_os_read_file(
 /// # Safety
 /// `path`, `content`, and `out_err` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_os_write_file(
     path: *const MinkString,
     content: *const MinkString,
     out_err: *mut MinkString,
 ) -> i64 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    // Phase A (mutator active): copy both path and content bytes out of GC heap.
     // SAFETY: Caller passes valid `MinkString` pointers.
-    let pb = unsafe { (*path).as_bytes() };
-    let cb = unsafe { (*content).as_bytes() };
-    let path_str = String::from_utf8_lossy(pb);
-    match fs::write(path_str.as_ref(), cb) {
-        Ok(()) => cb.len() as i64,
-        Err(err) => {
-            let s = alloc_mink_string(&err.to_string());
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    let content_owned = unsafe { (*content).as_bytes() }.to_vec();
+    // Phase B (outside GC mutator & P): blocking OS file write in a non-migrating leaf.
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_write(&path_owned, &content_owned)
+    };
+    // Phase C (mutator active again): return count or allocate GC error string.
+    match res {
+        Ok(()) => content_owned.len() as i64,
+        Err(err_msg) => {
+            let s = alloc_mink_string(&err_msg);
             // SAFETY: Caller provides a valid writable `out_err`.
             unsafe { write_mink_string(out_err, s) };
             -1
@@ -421,17 +509,25 @@ pub unsafe extern "C" fn mink_rt_os_write_file(
 /// # Safety
 /// `path` and `out_err` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn mink_rt_os_remove(
     path: *const MinkString,
     out_err: *mut MinkString,
 ) -> u8 {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
+    // Phase A (mutator active): copy GC string path into owned Rust memory.
     // SAFETY: Caller passes a valid `MinkString`.
-    let pb = unsafe { (*path).as_bytes() };
-    let path_str = String::from_utf8_lossy(pb);
-    match fs::remove_file(path_str.as_ref()) {
+    let path_owned = String::from_utf8_lossy(unsafe { (*path).as_bytes() }).into_owned();
+    // Phase B (outside GC mutator & P): blocking OS unlink in a non-migrating leaf.
+    let res = {
+        let _guard = SyscallGuard::enter();
+        std_fs_remove_file(&path_owned)
+    };
+    // Phase C (mutator active again): return status or allocate GC error string.
+    match res {
         Ok(()) => 1,
-        Err(err) => {
-            let s = alloc_mink_string(&err.to_string());
+        Err(err_msg) => {
+            let s = alloc_mink_string(&err_msg);
             // SAFETY: Caller provides a valid writable `out_err`.
             unsafe { write_mink_string(out_err, s) };
             0
@@ -445,6 +541,7 @@ pub unsafe extern "C" fn mink_rt_os_remove(
 /// `s` and `out` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_str_to_upper(s: *const MinkString, out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     // SAFETY: Caller passes a valid `MinkString`.
     let bytes = unsafe { (*s).as_bytes() };
     let upper = String::from_utf8_lossy(bytes).to_uppercase();
@@ -459,10 +556,80 @@ pub unsafe extern "C" fn mink_rt_str_to_upper(s: *const MinkString, out: *mut Mi
 /// `s` and `out` must be valid [`MinkString`] pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mink_rt_str_to_lower(s: *const MinkString, out: *mut MinkString) {
+    let _mutator = crate::gc::ActiveMutatorGuard::enter();
     // SAFETY: Caller passes a valid `MinkString`.
     let bytes = unsafe { (*s).as_bytes() };
     let lower = String::from_utf8_lossy(bytes).to_lowercase();
     let ms = alloc_mink_string(&lower);
     // SAFETY: Caller provides a valid writable `out`.
     unsafe { write_mink_string(out, ms) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::gc;
+    use crate::heap::{GC_MARK_ACTIVE, GC_WB_SHADES, SCALAR_PTR_DESC, global_heap};
+
+    #[test]
+    fn mink_rt_os_args_empty_branch_yuasa_shades_previous_slice_as_non_mutator() {
+        struct RestoreGuard;
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                GC_MARK_ACTIVE.store(false, Ordering::SeqCst);
+                clear_program_args();
+            }
+        }
+
+        // Hold `GC_CYCLE_LOCK` as a non-mutator thread so no real GC cycle interferes.
+        let _gc_guard = gc::gc_cycle_lock().lock().expect("gc cycle lock poisoned");
+        let _restore = RestoreGuard;
+        set_program_args(Vec::new());
+
+        let old_buf = mink_rt_alloc(16, 8, &SCALAR_PTR_DESC);
+        let control_buf = mink_rt_alloc(16, 8, &SCALAR_PTR_DESC);
+        assert!(!old_buf.is_null() && !control_buf.is_null());
+        {
+            let mut heap = global_heap().lock().expect("heap lock poisoned");
+            heap.clear_all_marks();
+        }
+
+        let mut out = MinkSlice {
+            ptr: old_buf,
+            len: 1,
+            cap: 1,
+        };
+        let before = GC_WB_SHADES.load(Ordering::Relaxed);
+        GC_MARK_ACTIVE.store(true, Ordering::SeqCst);
+
+        assert!(!gc::is_mutator_active());
+        unsafe { mink_rt_os_args(&mut out) };
+        assert!(!gc::is_mutator_active());
+        GC_MARK_ACTIVE.store(false, Ordering::SeqCst);
+
+        assert!(out.ptr.is_null());
+        assert_eq!(out.len, 0);
+        assert_eq!(out.cap, 0);
+        assert!(
+            GC_WB_SHADES.load(Ordering::Relaxed) > before,
+            "mink_rt_os_args n == 0 must fire Yuasa write barrier on previous *out pointer"
+        );
+        let (already_marked, control_was_unmarked) = {
+            let mut heap = global_heap().lock().expect("heap lock poisoned");
+            (
+                heap.shade_addr(old_buf as usize).is_none(),
+                heap.shade_addr(control_buf as usize).is_some(),
+            )
+        };
+        assert!(
+            already_marked,
+            "previous slice buffer pointer must be shaded by Yuasa barrier"
+        );
+        assert!(
+            control_was_unmarked,
+            "untouched control buffer should still be unmarked before manual shading"
+        );
+    }
 }

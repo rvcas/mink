@@ -1,0 +1,150 @@
+---
+source: crates/mink-driver/tests/m1b.rs
+---
+=== source ===
+package main
+
+const BadByte byte = '中'
+
+fn BadRunes(b byte, r rune, opt Option[rune], s string) {
+    var b1 byte = '中'
+    var i1 i8 = 'é'
+    var u1 u16 = '😀'
+    r1 := '中'
+    var b2 byte = r1
+    eq := '中' == b
+    match b {
+        '中' => {}
+        _ => {}
+    }
+    match r {
+        'a' => {}
+    }
+    match opt {
+        Some('a') => {}
+        None => {}
+    }
+    match s {
+        'a' => {}
+        _ => {}
+    }
+    for x, x := range s {
+        y := x
+    }
+}
+
+=== diagnostics ===
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+   ╭─[test.mink:3:22]
+ 2 │ 
+ 3 │ const BadByte byte = '中'
+   ·                      ──┬─
+   ·                        ╰── value 20013 exceeds maximum `255` for `u8`
+ 4 │ 
+   ╰────
+E0248
+
+  × non-exhaustive `match`: wildcard arm `_ => { ... }` required
+    ╭─[test.mink:16:5]
+ 15 │         }
+ 16 │ ╭─▶     match r {
+ 17 │ │           'a' => {}
+ 18 │ ├─▶     }
+    · ╰──── missing catch-all arm
+ 19 │         match opt {
+    ╰────
+E0248
+
+  × non-exhaustive `match` on `Option`: missing Some(_)
+    ╭─[test.mink:19:5]
+ 18 │         }
+ 19 │ ╭─▶     match opt {
+ 20 │ │           Some('a') => {}
+ 21 │ │           None => {}
+ 22 │ ├─▶     }
+    · ╰──── not covered: Some(_)
+ 23 │         match s {
+    ╰────
+E0206
+
+  × mismatched pattern type: expected `string`, found `{integer}`
+    ╭─[test.mink:24:9]
+ 23 │     match s {
+ 24 │         'a' => {}
+    ·         ─┬─
+    ·          ╰── expected `string`
+ 25 │         _ => {}
+    ╰────
+E0204
+
+  × `x` is already declared in this block
+    ╭─[test.mink:27:12]
+ 26 │     }
+ 27 │     for x, x := range s {
+    ·         ┬  ┬
+    ·         │  ╰── redeclared here
+    ·         ╰── first declared here
+ 28 │         y := x
+    ╰────
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+   ╭─[test.mink:6:19]
+ 5 │ fn BadRunes(b byte, r rune, opt Option[rune], s string) {
+ 6 │     var b1 byte = '中'
+   ·                   ──┬─
+   ·                     ╰── value 20013 exceeds maximum `255` for `u8`
+ 7 │     var i1 i8 = 'é'
+   ╰────
+E0294
+
+  × rune literal U+00E9 (233) overflows type `i8`
+   ╭─[test.mink:7:17]
+ 6 │     var b1 byte = '中'
+ 7 │     var i1 i8 = 'é'
+   ·                 ─┬─
+   ·                  ╰── value 233 exceeds maximum `127` for `i8`
+ 8 │     var u1 u16 = '😀'
+   ╰────
+E0294
+
+  × rune literal U+1F600 (128512) overflows type `u16`
+   ╭─[test.mink:8:18]
+ 7 │     var i1 i8 = 'é'
+ 8 │     var u1 u16 = '😀'
+   ·                  ──┬─
+   ·                    ╰── value 128512 exceeds maximum `65535` for `u16`
+ 9 │     r1 := '中'
+   ╰────
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+    ╭─[test.mink:9:11]
+  8 │     var u1 u16 = '😀'
+  9 │     r1 := '中'
+    ·           ──┬─
+    ·             ╰── value 20013 exceeds maximum `255` for `u8`
+ 10 │     var b2 byte = r1
+    ╰────
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+    ╭─[test.mink:11:11]
+ 10 │     var b2 byte = r1
+ 11 │     eq := '中' == b
+    ·           ──┬─
+    ·             ╰── value 20013 exceeds maximum `255` for `u8`
+ 12 │     match b {
+    ╰────
+E0294
+
+  × rune literal U+4E2D (20013) overflows type `u8`
+    ╭─[test.mink:13:9]
+ 12 │     match b {
+ 13 │         '中' => {}
+    ·         ──┬─
+    ·           ╰── value 20013 exceeds maximum `255` for `u8`
+ 14 │         _ => {}
+    ╰────

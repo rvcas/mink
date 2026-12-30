@@ -1,0 +1,81 @@
+---
+source: crates/mink-driver/tests/m3c.rs
+---
+=== source ===
+package main
+
+extern "stdcall" fn bad_abi()
+extern "C" fn has_body(x i32) i32 {
+    return x
+}
+extern "C" fn is_generic[T](x T) T
+extern "C" fn is_variadic(xs ...int)
+#[link(name = "-evil")]
+extern "C" fn bad_flag()
+#[link(name = "m")]
+fn Normal() {}
+
+=== diagnostics ===
+E0138
+
+  × unsupported `extern` ABI `stdcall`
+   ╭─[test.mink:3:8]
+ 2 │ 
+ 3 │ extern "stdcall" fn bad_abi()
+   ·        ────┬────
+   ·            ╰── only `"C"` ABI is supported
+ 4 │ extern "C" fn has_body(x i32) i32 {
+   ╰────
+  help: use `extern "C"`
+E0139
+
+  × `extern` function declarations cannot have a body
+   ╭─[test.mink:4:35]
+ 3 │     extern "stdcall" fn bad_abi()
+ 4 │ ╭─▶ extern "C" fn has_body(x i32) i32 {
+ 5 │ │       return x
+ 6 │ ├─▶ }
+   · ╰──── remove this function body
+ 7 │     extern "C" fn is_generic[T](x T) T
+   ╰────
+E0139
+
+  × `extern` functions cannot have generic type parameters
+   ╭─[test.mink:7:25]
+ 6 │ }
+ 7 │ extern "C" fn is_generic[T](x T) T
+   ·                         ─┬─
+   ·                          ╰── generic parameters are not allowed on `extern` functions
+ 8 │ extern "C" fn is_variadic(xs ...int)
+   ╰────
+E0139
+
+  × variadic `...` parameters are not supported on `extern` functions
+   ╭─[test.mink:8:30]
+ 7 │ extern "C" fn is_generic[T](x T) T
+ 8 │ extern "C" fn is_variadic(xs ...int)
+   ·                              ─┬─
+   ·                               ╰── unexpected `...` in `extern` function parameter
+ 9 │ #[link(name = "-evil")]
+   ╰────
+  help: Mink variadic parameters pass a `[]T` slice, which is incompatible with C varargs
+E0140
+
+  × library name in `#[link(name = "...")]` cannot start with `-`
+    ╭─[test.mink:9:15]
+  8 │ extern "C" fn is_variadic(xs ...int)
+  9 │ #[link(name = "-evil")]
+    ·               ───┬───
+    ·                  ╰── library name cannot start with `-`
+ 10 │ extern "C" fn bad_flag()
+    ╰────
+E0140
+
+  × `#[link]` attribute is only allowed on `extern` declarations
+    ╭─[test.mink:11:1]
+ 10 │ extern "C" fn bad_flag()
+ 11 │ #[link(name = "m")]
+    · ─────────┬─────────
+    ·          ╰── FFI attribute cannot be applied to this declaration
+ 12 │ fn Normal() {}
+    ╰────

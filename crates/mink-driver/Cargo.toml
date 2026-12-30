@@ -20,3 +20,6 @@ mink-std.workspace = true
 
 [dev-dependencies]
 mink-test-support.workspace = true
+object.workspace = true
+gimli.workspace = true
+target-lexicon.workspace = true

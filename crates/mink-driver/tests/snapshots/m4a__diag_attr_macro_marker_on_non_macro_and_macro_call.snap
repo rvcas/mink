@@ -1,0 +1,20 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+fn NotAMacro() {}
+
+=== diagnostics ===
+E0277
+
+  × `#[attr_macro]` can only be applied to a `macro` declaration
+   ╭─[test.mink:3:1]
+ 2 │ 
+ 3 │ #[attr_macro]
+   · ──────┬──────
+   ·       ╰── expected a `macro` declaration
+ 4 │ fn NotAMacro() {}
+   ╰────

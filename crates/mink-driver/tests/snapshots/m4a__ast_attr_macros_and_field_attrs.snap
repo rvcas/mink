@@ -1,0 +1,46 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro Route(args []Ast, item Ast) Ast {
+    return item
+}
+
+#[pkg.Route("/users", method = "GET", auth = true)]
+#[Tag = 42]
+fn GetUsers(id int) int {
+    return id
+}
+
+#[derive(Clone)]
+type User struct {
+    #[json(rename = "user_id")]
+    Id int
+    #[json(skip)]
+    #[meta.Flag]
+    Secret string
+}
+
+=== ast ===
+Package main
+  #[attr_macro]
+  Macro Route(args []Ast, item Ast) -> Ast
+    Block
+      Return
+        Ident(item)
+  #[pkg.Route("/users", method = "GET", auth = true)]
+  #[Tag = 42]
+  Func GetUsers(id int) -> int
+    Block
+      Return
+        Ident(id)
+  #[derive(Clone)]
+  Struct User
+    #[json(rename = "user_id")]
+    Id int
+    #[json(skip)]
+    #[meta.Flag]
+    Secret string

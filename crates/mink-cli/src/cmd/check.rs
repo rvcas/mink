@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,7 +12,7 @@ pub struct Args {
 }
 
 impl Args {
-    pub fn exec(self, ctx: &mut Context) -> ExitCode {
+    pub fn exec<W: Write>(self, ctx: &mut Context<W>) -> ExitCode {
         let out = mink_driver::check_path_with_status(&self.file, &mut ctx.reporter);
         if out.has_errors() {
             ctx.print_diagnostics(&out);

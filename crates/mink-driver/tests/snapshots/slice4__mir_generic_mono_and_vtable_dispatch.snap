@@ -32,9 +32,9 @@ fn Main() int {
 }
 
 === mir ===
-vtable __vtable_Area__Square = [Square__Area]
+vtable __vtable_Area__Square = [__impl_Area__Square__Area]
 
-fn Square__Area(%0 (self): *struct#0) -> int {
+fn __impl_Area__Square__Area(%0 (self): *struct#0) -> int {
   bb0:
     %1 (_t1) = (*%0).0 * (*%0).0
     return %1

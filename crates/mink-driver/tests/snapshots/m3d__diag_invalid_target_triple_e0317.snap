@@ -1,0 +1,11 @@
+---
+source: crates/mink-driver/tests/m3d.rs
+---
+=== source ===
+target = "not-a-valid-triple"
+
+=== diagnostics ===
+E0317
+
+  × invalid target triple `not-a-valid-triple`: Unrecognized architecture: not
+  help: supported target triples include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`

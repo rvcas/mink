@@ -1,0 +1,132 @@
+---
+source: crates/mink-driver/tests/m1a.rs
+---
+=== source ===
+// --- helper/helper.mink ---
+package helper
+
+const Magic int = 42
+
+type Box struct {
+    V int
+}
+
+type Wrap[T] struct {
+    Item T
+}
+
+type Flag enum {
+    On
+    Off
+}
+
+type Show interface {
+    fn Code(self) int
+}
+
+fn Val() int {
+    return 9
+}
+
+// --- a.mink ---
+package main
+
+import "helper"
+
+fn OkFlag() helper.Flag {
+    return helper.Flag.On
+}
+
+// --- b.mink ---
+package main
+
+type Local struct {
+    x int
+}
+
+impl helper.Show for Local {
+    fn Code(self) int { return self.x }
+}
+
+fn Leak(b helper.Box, w helper.Wrap[int]) int {
+    c := helper.Box{V: helper.Magic}
+    f := OkFlag()
+    m := 0
+    match f {
+        helper.Flag.On => { m = 1 }
+        _ => { m = 0 }
+    }
+    return helper.Val() + b.V + w.Item + c.V + m
+}
+
+=== diagnostics ===
+E0255
+
+  × expected an interface name
+   ╭─[b.mink:7:6]
+ 6 │ 
+ 7 │ impl helper.Show for Local {
+   ·      ─────┬─────
+   ·           ╰── expected an interface
+ 8 │     fn Code(self) int { return self.x }
+   ╰────
+E0202
+
+  × unknown type `helper`
+    ╭─[b.mink:11:11]
+ 10 │ 
+ 11 │ fn Leak(b helper.Box, w helper.Wrap[int]) int {
+    ·           ───┬──
+    ·              ╰── not found in this scope
+ 12 │     c := helper.Box{V: helper.Magic}
+    ╰────
+E0260
+
+  × unknown imported package `helper`
+    ╭─[b.mink:11:25]
+ 10 │ 
+ 11 │ fn Leak(b helper.Box, w helper.Wrap[int]) int {
+    ·                         ───┬──
+    ·                            ╰── package not imported
+ 12 │     c := helper.Box{V: helper.Magic}
+    ╰────
+E0260
+
+  × unknown imported package `helper`
+    ╭─[b.mink:12:10]
+ 11 │ fn Leak(b helper.Box, w helper.Wrap[int]) int {
+ 12 │     c := helper.Box{V: helper.Magic}
+    ·          ───┬──
+    ·             ╰── package not imported
+ 13 │     f := OkFlag()
+    ╰────
+E0205
+
+  × cannot find `helper` in this scope
+    ╭─[b.mink:12:24]
+ 11 │ fn Leak(b helper.Box, w helper.Wrap[int]) int {
+ 12 │     c := helper.Box{V: helper.Magic}
+    ·                        ───┬──
+    ·                           ╰── not found in this scope
+ 13 │     f := OkFlag()
+    ╰────
+E0206
+
+  × mismatched package qualifier in enum pattern
+    ╭─[b.mink:16:9]
+ 15 │     match f {
+ 16 │         helper.Flag.On => { m = 1 }
+    ·         ───────┬──────
+    ·                ╰── enum belongs to a different package
+ 17 │         _ => { m = 0 }
+    ╰────
+E0205
+
+  × cannot find `helper` in this scope
+    ╭─[b.mink:19:12]
+ 18 │     }
+ 19 │     return helper.Val() + b.V + w.Item + c.V + m
+    ·            ───┬──
+    ·               ╰── not found in this scope
+ 20 │ }
+    ╰────

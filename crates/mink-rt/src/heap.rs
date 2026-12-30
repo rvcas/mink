@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gc;
 
@@ -31,16 +31,92 @@ const SIZE_CLASSES: &[usize] = &[
 pub struct MinkTypeDesc {
     pub size: usize,
     pub align: usize,
-    /// Bit `i` is set when the 8-byte word at byte offset `i * 8` holds a GC pointer.
+    /// Bit `i` (0..64) is set when the 8-byte word at byte offset `i * 8` holds a GC pointer
+    /// (covering bytes `0..512`).
     pub ptr_bitmap: u64,
+    /// Pointer to overflow bitmap words covering bytes `>= 512` (null when `ext_bitmap_words == 0`).
+    pub ext_bitmap_ptr: *const u64,
+    /// Number of 64-bit words at `ext_bitmap_ptr`.
+    pub ext_bitmap_words: usize,
 }
+
+// SAFETY: Compiler-emitted descriptors point to immutable static `.rodata` bitmap words.
+unsafe impl Sync for MinkTypeDesc {}
 
 /// Static descriptor for a single 8-byte GC pointer slot (`*T`, `map[K]V`, `chan T`).
 pub static SCALAR_PTR_DESC: MinkTypeDesc = MinkTypeDesc {
     size: 8,
     align: 8,
     ptr_bitmap: 1,
+    ext_bitmap_ptr: ptr::null(),
+    ext_bitmap_words: 0,
 };
+
+/// Owned GC pointer bitmap stored in heap metadata (`Span::traces`, `MinkMap`, `ChanInner`,
+/// `GrayItem`). Uses zero heap allocations for objects `<= 512B` (`None`/`Inline`) and
+/// `Arc<[u64]>` for objects `> 512B` (`Ext`) so metadata never dangles across JIT unloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PtrBitmap {
+    None,
+    Inline(u64),
+    Ext { lo: u64, ext: Arc<[u64]> },
+}
+
+impl PtrBitmap {
+    #[inline]
+    pub(crate) fn from_inline(bm: u64) -> Self {
+        if bm == 0 {
+            Self::None
+        } else {
+            Self::Inline(bm)
+        }
+    }
+
+    /// Copies pointer bitmap words out of a compiler-emitted [`MinkTypeDesc`].
+    ///
+    /// # Safety
+    /// When `type_desc` is non-null, it must point to a readable `MinkTypeDesc` whose
+    /// `ext_bitmap_ptr` is readable for `ext_bitmap_words` `u64`s whenever non-null.
+    pub(crate) unsafe fn from_desc(type_desc: *const MinkTypeDesc) -> Self {
+        if type_desc.is_null() {
+            return Self::None;
+        }
+        let desc = unsafe { ptr::read_unaligned(type_desc) };
+        if !desc.ext_bitmap_ptr.is_null() && desc.ext_bitmap_words > 0 {
+            let raw =
+                unsafe { std::slice::from_raw_parts(desc.ext_bitmap_ptr, desc.ext_bitmap_words) };
+            let mut trimmed_len = raw.len();
+            while trimmed_len > 0 && raw[trimmed_len - 1] == 0 {
+                trimmed_len -= 1;
+            }
+            if trimmed_len > 0 {
+                return Self::Ext {
+                    lo: desc.ptr_bitmap,
+                    ext: Arc::from(&raw[..trimmed_len]),
+                };
+            }
+        }
+        Self::from_inline(desc.ptr_bitmap)
+    }
+
+    #[inline]
+    pub(crate) fn has_pointers(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn trace(&self, base_addr: usize, size: usize, out_ptrs: &mut Vec<usize>) {
+        match self {
+            Self::None => {}
+            Self::Inline(bm) => trace_bitmap_word(base_addr, size, 0, *bm, out_ptrs),
+            Self::Ext { lo, ext } => {
+                trace_bitmap_word(base_addr, size, 0, *lo, out_ptrs);
+                for (k, &w) in ext.iter().enumerate() {
+                    trace_bitmap_word(base_addr, size, (k + 1) * 64, w, out_ptrs);
+                }
+            }
+        }
+    }
+}
 
 /// Snapshot of allocation activity for diagnostics and escape-analysis tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,11 +142,18 @@ thread_local! {
 }
 
 /// Returns cumulative allocation counts performed on the calling thread.
+#[inline(never)]
 pub fn thread_alloc_stats() -> AllocStats {
     AllocStats {
         alloc_count: THREAD_ALLOC_COUNT.with(Cell::get),
         bytes_allocated: THREAD_BYTES_ALLOCATED.with(Cell::get),
     }
+}
+
+#[inline(never)]
+fn record_thread_alloc(actual_size: usize) {
+    THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+    THREAD_BYTES_ALLOCATED.with(|b| b.set(b.get() + actual_size as u64));
 }
 
 /// Global flag set during concurrent mark (between STW mark-setup and STW mark-term).
@@ -119,17 +202,17 @@ pub fn gc_stats() -> GcStats {
 }
 
 /// Per-slot tracing metadata describing how the GC scans pointers inside an allocated slot.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum SlotTrace {
     /// No GC pointers inside this object (e.g. strings, `[]int`, pure-scalar structs).
     NoPointers,
-    /// Single object described by a `MinkTypeDesc` (`size`, `ptr_bitmap`).
-    Object { size: usize, ptr_bitmap: u64 },
-    /// Contiguous slice backing buffer of repeated elements (`elem_size`, `elem_ptr_bitmap`).
+    /// Single object described by a `MinkTypeDesc` (`size`, `bitmap`).
+    Object { size: usize, bitmap: PtrBitmap },
+    /// Contiguous slice backing buffer of repeated elements (`elem_size`, `elem_bitmap`).
     Array {
         total_bytes: usize,
         elem_size: usize,
-        elem_ptr_bitmap: u64,
+        elem_bitmap: PtrBitmap,
     },
 }
 
@@ -146,13 +229,19 @@ struct SpanRange {
     loc: SpanLoc,
 }
 
+/// Callback tracing child GC pointer addresses out of a custom GC object.
+pub(crate) type CustomTraceFn = unsafe fn(*mut u8, &mut Vec<usize>);
+
+/// Raw pointer and trace callback pair returned by [`Heap::lookup_custom_trace`].
+pub(crate) type CustomTraceEntry = (*mut u8, CustomTraceFn);
+
 /// Custom runtime-managed GC object (such as `MinkMap` or `MinkChan`) allocated outside
 /// small spans but traced and collected by the same tri-color collector.
 pub(crate) struct CustomGcObj {
     pub ptr: *mut u8,
     pub approx_bytes: usize,
     pub marked: bool,
-    pub trace_fn: unsafe fn(*mut u8, &mut Vec<usize>),
+    pub trace_fn: CustomTraceFn,
     pub drop_fn: unsafe fn(*mut u8),
 }
 
@@ -160,7 +249,7 @@ pub(crate) struct CustomGcObj {
 unsafe impl Send for CustomGcObj {}
 
 /// An object reference placed on the tri-color gray worklist.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) enum GrayItem {
     SpanSlot {
         base_addr: usize,
@@ -169,16 +258,16 @@ pub(crate) enum GrayItem {
     Custom(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) enum SlotTraceKind {
     Object {
         size: usize,
-        ptr_bitmap: u64,
+        bitmap: PtrBitmap,
     },
     Array {
         total_bytes: usize,
         elem_size: usize,
-        elem_ptr_bitmap: u64,
+        elem_bitmap: PtrBitmap,
     },
 }
 
@@ -247,6 +336,11 @@ impl Span {
         }
     }
 
+    #[inline]
+    fn has_free_slot(&self) -> bool {
+        !self.free_list.is_empty() || self.next_free < self.capacity
+    }
+
     fn alloc_slot(&mut self, trace: SlotTrace, mark_black: bool) -> Option<*mut u8> {
         let slot = if let Some(reused) = self.free_list.pop() {
             reused
@@ -285,22 +379,25 @@ impl Span {
         }
         self.mark_bits[word] |= bit;
         let base_addr = (self.base as usize) + slot * self.elem_size;
-        match self.traces[slot] {
+        match &self.traces[slot] {
             SlotTrace::NoPointers => None,
-            SlotTrace::Object { size, ptr_bitmap } => Some(GrayItem::SpanSlot {
+            SlotTrace::Object { size, bitmap } => Some(GrayItem::SpanSlot {
                 base_addr,
-                trace: SlotTraceKind::Object { size, ptr_bitmap },
+                trace: SlotTraceKind::Object {
+                    size: *size,
+                    bitmap: bitmap.clone(),
+                },
             }),
             SlotTrace::Array {
                 total_bytes,
                 elem_size,
-                elem_ptr_bitmap,
+                elem_bitmap,
             } => Some(GrayItem::SpanSlot {
                 base_addr,
                 trace: SlotTraceKind::Array {
-                    total_bytes,
-                    elem_size,
-                    elem_ptr_bitmap,
+                    total_bytes: *total_bytes,
+                    elem_size: *elem_size,
+                    elem_bitmap: elem_bitmap.clone(),
                 },
             }),
         }
@@ -393,16 +490,18 @@ impl Heap {
             let elem_size = SIZE_CLASSES[class_idx];
             actual_size = elem_size;
             let spans = &mut self.classes[class_idx];
-            let mut found = None;
             // Search from the end first (hot span), then any span with reclaimed free slots.
-            for span in spans.iter_mut().rev() {
-                if let Some(p) = span.alloc_slot(trace, mark_black) {
-                    found = Some(p);
+            let mut free_span_idx = None;
+            for (idx, span) in spans.iter().enumerate().rev() {
+                if span.has_free_slot() {
+                    free_span_idx = Some(idx);
                     break;
                 }
             }
-            if let Some(p) = found {
-                p
+            if let Some(idx) = free_span_idx {
+                spans[idx]
+                    .alloc_slot(trace, mark_black)
+                    .expect("span with free slot must allocate")
             } else {
                 let mut span = Span::new_small(elem_size);
                 let base = span.base as usize;
@@ -441,8 +540,7 @@ impl Heap {
             p
         };
 
-        THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
-        THREAD_BYTES_ALLOCATED.with(|b| b.set(b.get() + actual_size as u64));
+        record_thread_alloc(actual_size);
         GC_LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
         GC_LIVE_BYTES.fetch_add(actual_size as u64, Ordering::Relaxed);
         (ptr, actual_size)
@@ -496,34 +594,43 @@ impl Heap {
     }
 
     /// Traces a single popped `GrayItem`, collecting child pointer candidates into `out_ptrs`.
-    pub(crate) fn trace_gray_item(&self, item: GrayItem, out_ptrs: &mut Vec<usize>) {
+    pub(crate) fn trace_gray_item(&self, item: &GrayItem, out_ptrs: &mut Vec<usize>) {
         match item {
             GrayItem::SpanSlot { base_addr, trace } => match trace {
-                SlotTraceKind::Object { size, ptr_bitmap } => {
-                    trace_bitmap(base_addr, size, ptr_bitmap, out_ptrs);
+                SlotTraceKind::Object { size, bitmap } => {
+                    bitmap.trace(*base_addr, *size, out_ptrs);
                 }
                 SlotTraceKind::Array {
                     total_bytes,
                     elem_size,
-                    elem_ptr_bitmap,
+                    elem_bitmap,
                 } => {
-                    if elem_size == 0 || elem_ptr_bitmap == 0 {
+                    if *elem_size == 0 || !elem_bitmap.has_pointers() {
                         return;
                     }
                     let mut off = 0usize;
-                    while off + elem_size <= total_bytes {
-                        trace_bitmap(base_addr + off, elem_size, elem_ptr_bitmap, out_ptrs);
-                        off += elem_size;
+                    while off + *elem_size <= *total_bytes {
+                        elem_bitmap.trace(*base_addr + off, *elem_size, out_ptrs);
+                        off += *elem_size;
                     }
                 }
             },
             GrayItem::Custom(addr) => {
-                if let Some(obj) = self.custom_objs.get(&addr) {
+                if let Some(obj) = self.custom_objs.get(addr) {
                     // SAFETY: Custom object is alive under the heap lock.
                     unsafe { (obj.trace_fn)(obj.ptr, out_ptrs) };
                 }
             }
         }
+    }
+
+    /// Looks up a custom GC object's raw pointer and trace callback so the GC marker
+    /// can invoke `trace_fn` strictly outside the global `HEAP` lock (preventing AB-BA
+    /// deadlocks with custom object locks such as `MinkMap` and `MinkChan`).
+    pub(crate) fn lookup_custom_trace(&self, addr: usize) -> Option<CustomTraceEntry> {
+        self.custom_objs
+            .get(&addr)
+            .map(|obj| (obj.ptr, obj.trace_fn))
     }
 
     pub(crate) fn clear_all_marks(&mut self) {
@@ -631,26 +738,62 @@ impl Heap {
 }
 
 #[inline]
+pub(crate) fn trace_bitmap_word(
+    base_addr: usize,
+    size: usize,
+    base_word_idx: usize,
+    bits_word: u64,
+    out_ptrs: &mut Vec<usize>,
+) {
+    if bits_word == 0 {
+        return;
+    }
+    let mut bits = bits_word;
+    while bits != 0 {
+        let tz = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let off = (base_word_idx + tz).saturating_mul(8);
+        if off.checked_add(8).is_some_and(|end| end <= size) {
+            // SAFETY: `base_addr + off` is an aligned 8-byte word inside a live object/slot.
+            let val = unsafe { ptr::read_unaligned((base_addr + off) as *const usize) };
+            if val >= 4096 {
+                out_ptrs.push(val);
+            }
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn trace_bitmap(
     base_addr: usize,
     size: usize,
     ptr_bitmap: u64,
     out_ptrs: &mut Vec<usize>,
 ) {
-    if ptr_bitmap == 0 {
+    trace_bitmap_word(base_addr, size, 0, ptr_bitmap, out_ptrs);
+}
+
+/// Traces all pointer words (both `<= 512B` and `> 512B` overflow words) directly from a
+/// static `MinkTypeDesc` without allocating (used during STW stack-root scanning).
+///
+/// # Safety
+/// `type_desc` must be null or point to a valid `MinkTypeDesc`, and `base_addr` must be valid
+/// for reads of `desc.size` bytes.
+pub(crate) unsafe fn trace_desc(
+    base_addr: usize,
+    type_desc: *const MinkTypeDesc,
+    out_ptrs: &mut Vec<usize>,
+) {
+    if type_desc.is_null() {
         return;
     }
-    let mut bits = ptr_bitmap;
-    while bits != 0 {
-        let word_idx = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        let off = word_idx * 8;
-        if off + 8 <= size {
-            // SAFETY: `base_addr + off` is an aligned 8-byte word inside a live object/slot.
-            let val = unsafe { ptr::read_unaligned((base_addr + off) as *const usize) };
-            if val >= 4096 {
-                out_ptrs.push(val);
-            }
+    // SAFETY: Caller guarantees `type_desc` points to a valid static `MinkTypeDesc`.
+    let desc = unsafe { ptr::read_unaligned(type_desc) };
+    trace_bitmap_word(base_addr, desc.size, 0, desc.ptr_bitmap, out_ptrs);
+    if !desc.ext_bitmap_ptr.is_null() && desc.ext_bitmap_words > 0 {
+        let ext = unsafe { std::slice::from_raw_parts(desc.ext_bitmap_ptr, desc.ext_bitmap_words) };
+        for (k, &w) in ext.iter().enumerate() {
+            trace_bitmap_word(base_addr, desc.size, (k + 1) * 64, w, out_ptrs);
         }
     }
 }
@@ -667,18 +810,20 @@ fn trace_from_desc(size: usize, type_desc: *const MinkTypeDesc) -> SlotTrace {
     }
     // SAFETY: Compiler emits valid static `MinkTypeDesc` records.
     let desc = unsafe { ptr::read_unaligned(type_desc) };
-    if desc.ptr_bitmap == 0 {
+    let bitmap = unsafe { PtrBitmap::from_desc(type_desc) };
+    if !bitmap.has_pointers() {
         SlotTrace::NoPointers
     } else {
         SlotTrace::Object {
             size: desc.size.max(size),
-            ptr_bitmap: desc.ptr_bitmap,
+            bitmap,
         }
     }
 }
 
 /// Allocates zeroed GC-managed memory from the Mink segregated span heap.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn mink_rt_alloc(
     size: usize,
     align: usize,
@@ -692,23 +837,110 @@ pub extern "C" fn mink_rt_alloc(
 }
 
 /// Allocates a GC-managed contiguous slice backing buffer with element pointer metadata.
+#[inline(never)]
 pub(crate) fn alloc_array_bytes(
     total_bytes: usize,
     align: usize,
     elem_size: usize,
-    elem_ptr_bitmap: u64,
+    elem_bitmap: PtrBitmap,
 ) -> *mut u8 {
     gc::maybe_trigger_gc_on_alloc();
-    let trace = if elem_ptr_bitmap == 0 {
+    let trace = if !elem_bitmap.has_pointers() {
         SlotTrace::NoPointers
     } else {
         SlotTrace::Array {
             total_bytes,
             elem_size,
-            elem_ptr_bitmap,
+            elem_bitmap,
         }
     };
     let mut heap = global_heap().lock().expect("mink heap lock poisoned");
     let (ptr, _) = heap.alloc_with_trace(total_bytes, align, trace);
     ptr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::mink_rt_write_barrier_desc;
+
+    #[test]
+    fn mink_type_desc_abi_layout_is_40_bytes_align_8() {
+        assert_eq!(std::mem::size_of::<MinkTypeDesc>(), 40);
+        assert_eq!(std::mem::align_of::<MinkTypeDesc>(), 8);
+    }
+
+    #[test]
+    fn extended_bitmap_from_desc_and_trace_past_512_bytes() {
+        // Case 1: ptr_bitmap == 0, ext == [1] (pointer at word 64 = byte 512, like struct { Pad [64]int; S string })
+        let ext_words = [1u64, 0u64]; // trailing zero must be trimmed
+        let desc = MinkTypeDesc {
+            size: 528,
+            align: 8,
+            ptr_bitmap: 0,
+            ext_bitmap_ptr: ext_words.as_ptr(),
+            ext_bitmap_words: ext_words.len(),
+        };
+        let bm = unsafe { PtrBitmap::from_desc(&desc) };
+        assert!(bm.has_pointers());
+        match &bm {
+            PtrBitmap::Ext { lo, ext } => {
+                assert_eq!(*lo, 0);
+                assert_eq!(&**ext, &[1u64]);
+            }
+            other => panic!("expected PtrBitmap::Ext, got {other:?}"),
+        }
+
+        let mut buf = vec![0usize; 66];
+        buf[64] = 0x1234_5000;
+        let mut out_bm = Vec::new();
+        bm.trace(buf.as_ptr() as usize, 528, &mut out_bm);
+        assert_eq!(out_bm, vec![0x1234_5000]);
+
+        let mut out_desc = Vec::new();
+        unsafe { trace_desc(buf.as_ptr() as usize, &desc, &mut out_desc) };
+        assert_eq!(out_desc, vec![0x1234_5000]);
+
+        // Case 2: [100]string-like bitmap with pointers at word 0, word 64, and word 198
+        let ext2 = [1u64, 0u64, 1u64 << 6]; // word 64 and word 192+6=198
+        let desc2 = MinkTypeDesc {
+            size: 1600,
+            align: 8,
+            ptr_bitmap: 1u64,
+            ext_bitmap_ptr: ext2.as_ptr(),
+            ext_bitmap_words: ext2.len(),
+        };
+        let mut buf2 = vec![0usize; 200];
+        buf2[0] = 0x1000_0000;
+        buf2[64] = 0x2000_0000;
+        buf2[198] = 0x3000_0000;
+        let mut out2 = Vec::new();
+        unsafe { trace_desc(buf2.as_ptr() as usize, &desc2, &mut out2) };
+        assert_eq!(out2, vec![0x1000_0000, 0x2000_0000, 0x3000_0000]);
+
+        // Case 3: write_barrier_desc shades pointer-bearing objects referenced past byte 512
+        let _gc_guard = crate::gc::gc_cycle_lock()
+            .lock()
+            .expect("gc cycle lock poisoned");
+        let obj = mink_rt_alloc(8, 8, &SCALAR_PTR_DESC);
+        assert!(!obj.is_null());
+        {
+            let mut heap = global_heap().lock().expect("heap lock");
+            heap.clear_all_marks();
+        }
+        let mut src = vec![0usize; 66];
+        let dst = vec![0usize; 66];
+        src[64] = obj as usize;
+        let before = GC_WB_SHADES.load(Ordering::Relaxed);
+        GC_MARK_ACTIVE.store(true, Ordering::SeqCst);
+        unsafe {
+            mink_rt_write_barrier_desc(dst.as_ptr() as *const u8, src.as_ptr() as *const u8, &desc);
+        }
+        GC_MARK_ACTIVE.store(false, Ordering::SeqCst);
+        let after = GC_WB_SHADES.load(Ordering::Relaxed);
+        assert!(
+            after > before,
+            "expected write_barrier_desc to shade pointer at byte offset 512"
+        );
+    }
 }

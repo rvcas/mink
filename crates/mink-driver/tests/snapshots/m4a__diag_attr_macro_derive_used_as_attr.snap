@@ -1,0 +1,32 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[derive_macro]
+macro MyDerive(item Ast) Ast {
+    return item
+}
+
+#[MyDerive]
+type S struct {}
+
+=== diagnostics ===
+E0277
+
+  × macro `MyDerive` is marked with `#[derive_macro]`, not `#[attr_macro]`
+   ╭─[test.mink:8:3]
+ 3 │ #[derive_macro]
+ 4 │ macro MyDerive(item Ast) Ast {
+   ·       ────┬───
+   ·           ╰── derive macro defined here
+ 5 │     return item
+ 6 │ }
+ 7 │ 
+ 8 │ #[MyDerive]
+   ·   ────┬───
+   ·       ╰── cannot be used as a standalone attribute macro
+ 9 │ type S struct {}
+   ╰────
+  help: use `#[derive(MyDerive)]`

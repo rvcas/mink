@@ -1,0 +1,80 @@
+---
+source: crates/mink-driver/tests/m2a.rs
+---
+=== source ===
+package main
+
+type BadAlias = [...]int
+
+fn BadParam(x [...]int) int {
+    var y [...]int = [1]int{1}
+    w := [...]int
+    z := [1; 2, 3]
+    return len(x) + len(y) + len(w) + len(z)
+}
+
+=== diagnostics ===
+E0131
+
+  × inferred array length `[...]` is only allowed in array composite literals
+   ╭─[test.mink:3:18]
+ 2 │ 
+ 3 │ type BadAlias = [...]int
+   ·                  ─┬─
+   ·                   ╰── cannot use `...` as array length in a type
+ 4 │ 
+   ╰────
+  help: specify a constant length like `[N]T` or use a slice `[]T`
+E0131
+
+  × inferred array length `[...]` is only allowed in array composite literals
+   ╭─[test.mink:5:16]
+ 4 │ 
+ 5 │ fn BadParam(x [...]int) int {
+   ·                ─┬─
+   ·                 ╰── cannot use `...` as array length in a type
+ 6 │     var y [...]int = [1]int{1}
+   ╰────
+  help: specify a constant length like `[N]T` or use a slice `[]T`
+E0131
+
+  × inferred array length `[...]` is only allowed in array composite literals
+   ╭─[test.mink:6:12]
+ 5 │ fn BadParam(x [...]int) int {
+ 6 │     var y [...]int = [1]int{1}
+   ·            ─┬─
+   ·             ╰── cannot use `...` as array length in a type
+ 7 │     w := [...]int
+   ╰────
+  help: specify a constant length like `[N]T` or use a slice `[]T`
+E0111
+
+  × expected `{` to start array literal, found `;`
+   ╭─[test.mink:7:18]
+ 6 │     var y [...]int = [1]int{1}
+ 7 │     w := [...]int
+   ·                  ┬
+   ·                  ╰── expected `{` to start array literal
+ 8 │     z := [1; 2, 3]
+ 9 │     return len(x) + len(y) + len(w) + len(z)
+   ╰────
+E0111
+
+  × expected `]` after array repeat length, found `,`
+   ╭─[test.mink:8:15]
+ 7 │     w := [...]int
+ 8 │     z := [1; 2, 3]
+   ·               ┬
+   ·               ╰── expected `]` after array repeat length
+ 9 │     return len(x) + len(y) + len(w) + len(z)
+   ╰────
+E0110
+
+  × expected newline or `;` after statement, found `]`
+   ╭─[test.mink:8:18]
+ 7 │     w := [...]int
+ 8 │     z := [1; 2, 3]
+   ·                  ┬
+   ·                  ╰── unexpected token after statement
+ 9 │     return len(x) + len(y) + len(w) + len(z)
+   ╰────

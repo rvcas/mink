@@ -1,0 +1,177 @@
+---
+source: crates/mink-driver/tests/m2c.rs
+---
+=== source ===
+package main
+
+type Base interface {
+    fn Id(self) int
+}
+
+type Left interface {
+    Base
+    fn LeftVal(self) int
+}
+
+type Right interface {
+    Base
+    fn RightVal(self) int
+}
+
+type Diamond interface {
+    Left
+    Right
+    fn Sum(self) int
+}
+
+type Node struct {
+    V int
+}
+
+impl Base for Node {
+    fn Id(self) int { return self.V }
+}
+
+impl Left for Node {
+    fn LeftVal(self) int { return self.V + 1 }
+}
+
+impl Right for Node {
+    fn RightVal(self) int { return self.V + 2 }
+}
+
+impl Diamond for Node {
+    fn Sum(self) int { return self.V * 3 }
+}
+
+type Default interface {
+    fn Default() Self
+}
+
+impl Default for Node {
+    fn Default() Self { return Node{V: 7} }
+}
+
+type Box[T] struct {
+    Val T
+}
+
+impl[T] Box[T] {
+    fn Map[U](self, f fn(T) U) Box[U] {
+        return Box[U]{Val: f(self.Val)}
+    }
+}
+
+fn ReadBase(b Base) int {
+    return b.Id()
+}
+
+fn MakeDefault[T Default]() T {
+    return T.Default()
+}
+
+fn Run() int {
+    d := Diamond(MakeDefault[Node]())
+    b := Base(d)
+    bx := Box[int]{Val: d.Id() + d.LeftVal() + d.RightVal() + b.Id()}
+    mapped := bx.Map[int](fn(x int) int { return x + 1 })
+    return mapped.Val
+}
+
+=== mir ===
+vtable __vtable_Base__Node = [__impl_Base__Node__Id]
+vtable __vtable_Left__Node = [__impl_Left__Node__LeftVal] supers [__vtable_Base__Node]
+vtable __vtable_Right__Node = [__impl_Right__Node__RightVal] supers [__vtable_Base__Node]
+vtable __vtable_Diamond__Node = [__impl_Diamond__Node__Sum] supers [__vtable_Left__Node, __vtable_Right__Node, __vtable_Base__Node]
+
+fn __impl_Base__Node__Id(%0 (self): struct#0) -> int {
+  bb0:
+    return %0.0
+}
+
+fn __impl_Left__Node__LeftVal(%0 (self): struct#0) -> int {
+  bb0:
+    %1 (_t1) = %0.0 + 1_int
+    return %1
+}
+
+fn __impl_Right__Node__RightVal(%0 (self): struct#0) -> int {
+  bb0:
+    %1 (_t1) = %0.0 + 2_int
+    return %1
+}
+
+fn __impl_Diamond__Node__Sum(%0 (self): struct#0) -> int {
+  bb0:
+    %1 (_t1) = %0.0 * 3_int
+    return %1
+}
+
+fn __impl_Default__Node__Default() -> struct#0 {
+  bb0:
+    %0 (_t0) = {7_int}
+    return %0
+}
+
+fn ReadBase(%0 (b): interface#0) -> int {
+  bb0:
+    %1 = vtable_call %0[0]() -> bb1
+  bb1:
+    return %1
+}
+
+fn Run() -> int {
+  bb0:
+    %24 (inl___impl_Default__Node__Default__t0) = {7_int}
+    %19 (inl_MakeDefault__Node__t0) = %24
+    %4 (_t4) = %19
+    %5 (_t5) = make_interface(__vtable_Diamond__Node, %4)
+    %0 (d) = %5
+    %6 (_t6) = upcast_interface(%0, slot=2)
+    %1 (b) = %6
+    %7 (_t7) = upcast_interface(%0, slot=2)
+    %8 = vtable_call %7[0]() -> bb1
+  bb1:
+    %9 (_t9) = upcast_interface(%0, slot=0)
+    %10 = vtable_call %9[0]() -> bb2
+  bb2:
+    %11 (_t11) = %8 + %10
+    %12 (_t12) = upcast_interface(%0, slot=1)
+    %13 = vtable_call %12[0]() -> bb3
+  bb3:
+    %14 (_t14) = %11 + %13
+    %15 = vtable_call %1[0]() -> bb4
+  bb4:
+    %16 (_t16) = %14 + %15
+    %2 (bx) = {%16}
+    %17 (_t17) = make_closure(Run__closure_9)
+    %20 (inl_Box__Map__int__int_self) = %2
+    %21 (inl_Box__Map__int__int_f) = %17
+    %22 = call_indirect %21(%20.0) -> bb5
+  bb5:
+    %23 (inl_Box__Map__int__int__t3) = {%22}
+    %18 (_t18) = %23
+    %3 (mapped) = %18
+    return %3.0
+}
+
+fn MakeDefault__Node() -> struct#0 {
+  bb0:
+    %1 (inl___impl_Default__Node__Default__t0) = {7_int}
+    %0 (_t0) = %1
+    return %0
+}
+
+fn Run__closure_9(%0 (x): int) -> int {
+  bb0:
+    %1 (_t1) = %0 + 1_int
+    return %1
+}
+
+fn Box__Map__int__int(%0 (self): struct#1[int], %1 (f): fn(int) int) -> struct#1[int] {
+  bb0:
+    %2 = call_indirect %1(%0.0) -> bb1
+  bb1:
+    %3 (_t3) = {%2}
+    return %3
+}

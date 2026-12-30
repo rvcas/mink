@@ -1,0 +1,24 @@
+---
+source: crates/mink-driver/tests/m4a.rs
+---
+=== source ===
+package main
+
+#[attr_macro]
+macro Loop(item Ast) Ast {
+    return ast_parse_decls("#[Loop]\n" + ast_splice(item))
+}
+
+#[Loop]
+fn Target() {}
+
+=== diagnostics ===
+E0273
+
+  × macro expansion recursion limit (64) exceeded
+   ╭─[<macro expansion>:1:1]
+ 1 │ #[Loop]
+   · ───┬───
+   ·    ╰── macro keeps expanding recursively
+ 2 │ __mink_ast_splice_0__
+   ╰────
