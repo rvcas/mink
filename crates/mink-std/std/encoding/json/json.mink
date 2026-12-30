@@ -83,10 +83,10 @@ impl Value {
 }
 
 // ============================================================================
-// RFC 8259 JSON Parser
+// RFC 8259 Streaming JSON Decoder & DOM Parser
 // ============================================================================
 
-type parser struct {
+type Decoder struct {
     src   string
     pos   int
     depth int
@@ -127,12 +127,20 @@ fn appendUTF8(out []byte, cp int) []byte {
     return out
 }
 
-impl parser {
-    fn skipWS(*self) {
+impl Decoder {
+    fn SkipWS(*self) {
         n := len(self.src)
         for self.pos < n && isWS(self.src[self.pos]) {
             self.pos += 1
         }
+    }
+
+    fn ExpectEOF(*self) Result[bool, string] {
+        self.SkipWS()
+        if self.pos != len(self.src) {
+            return Err("json: unexpected trailing characters")
+        }
+        return Ok(true)
     }
 
     fn parseHex4(*self) Result[int, string] {
@@ -151,13 +159,39 @@ impl parser {
         return Ok(val)
     }
 
-    fn parseString(*self) Result[string, string] {
+    fn ReadString(*self) Result[string, string] {
+        self.SkipWS()
         n := len(self.src)
         if self.pos >= n || self.src[self.pos] != 34 {
             return Err("json: expected '\"'")
         }
         self.pos += 1
-        out := make([]byte, 0)
+        start := self.pos
+        // Zero-copy fast path for unescaped strings (covers almost all keys and values).
+        for self.pos < n {
+            b := self.src[self.pos]
+            if b == 34 {
+                s := self.src[start:self.pos]
+                self.pos += 1
+                return Ok(s)
+            }
+            if b == 92 || b < 32 {
+                break
+            }
+            self.pos += 1
+        }
+        if self.pos >= n {
+            return Err("json: unterminated string")
+        }
+        if self.src[self.pos] < 32 {
+            return Err("json: unescaped control character in string")
+        }
+        // Slow path: string contains escape sequences; copy unescaped prefix and decode escapes.
+        prefixLen := self.pos - start
+        out := make([]byte, prefixLen + 16)
+        for i := start; i < self.pos; i += 1 {
+            out = append(out, self.src[i])
+        }
         for self.pos < n {
             b := self.src[self.pos]
             if b == 34 {
@@ -220,7 +254,31 @@ impl parser {
         return Err("json: unterminated string")
     }
 
-    fn parseNumber(*self) Result[Value, string] {
+    fn ReadBool(*self) Result[bool, string] {
+        self.SkipWS()
+        n := len(self.src)
+        if self.pos + 4 <= n && self.src[self.pos] == 116 && self.src[self.pos + 1] == 114 && self.src[self.pos + 2] == 117 && self.src[self.pos + 3] == 101 {
+            self.pos += 4
+            return Ok(true)
+        }
+        if self.pos + 5 <= n && self.src[self.pos] == 102 && self.src[self.pos + 1] == 97 && self.src[self.pos + 2] == 108 && self.src[self.pos + 3] == 115 && self.src[self.pos + 4] == 101 {
+            self.pos += 5
+            return Ok(false)
+        }
+        return Err("json: expected bool")
+    }
+
+    fn TryReadNull(*self) bool {
+        self.SkipWS()
+        n := len(self.src)
+        if self.pos + 4 <= n && self.src[self.pos] == 110 && self.src[self.pos + 1] == 117 && self.src[self.pos + 2] == 108 && self.src[self.pos + 3] == 108 {
+            self.pos += 4
+            return true
+        }
+        return false
+    }
+
+    fn scanNumberSpan(*self) Result[int, string] {
         n := len(self.src)
         start := self.pos
         if self.pos < n && self.src[self.pos] == 45 {
@@ -262,96 +320,286 @@ impl parser {
                 self.pos += 1
             }
         }
+        return Ok(start)
+    }
+
+    fn ReadFloat(*self) Result[f64, string] {
+        self.SkipWS()
+        start := self.scanNumberSpan()?
         numStr := self.src[start:self.pos]
         x := strconv.ParseFloat(numStr, 64)?
-        return Ok(Value.Number(x))
+        return Ok(x)
     }
 
-    fn parseArray(*self) Result[Value, string] {
+    fn ReadInt(*self) Result[int, string] {
+        self.SkipWS()
+        n := len(self.src)
+        start := self.pos
+        if self.pos >= n {
+            return Err("json: expected integer")
+        }
+        neg := false
+        if self.src[self.pos] == 45 {
+            neg = true
+            self.pos += 1
+            if self.pos >= n {
+                return Err("json: invalid number")
+            }
+        }
+        acc := 0
+        digits := 0
+        b0 := self.src[self.pos]
+        if b0 == 48 {
+            self.pos += 1
+            digits = 1
+            if self.pos < n && self.src[self.pos] >= 48 && self.src[self.pos] <= 57 {
+                return Err("json: leading zero in number")
+            }
+        } else if b0 >= 49 && b0 <= 57 {
+            for self.pos < n {
+                b := self.src[self.pos]
+                if b < 48 || b > 57 {
+                    break
+                }
+                digits += 1
+                if digits > 18 {
+                    self.pos = start
+                    x := self.ReadFloat()?
+                    return Ok(int(x))
+                }
+                acc = acc * 10 + (int(b) - 48)
+                self.pos += 1
+            }
+        } else {
+            return Err("json: expected integer")
+        }
+        // If fractional or exponent suffix follows, parse via ReadFloat to preserve exact Value.Number parity.
+        if self.pos < n {
+            next := self.src[self.pos]
+            if next == 46 || next == 101 || next == 69 {
+                self.pos = start
+                x := self.ReadFloat()?
+                return Ok(int(x))
+            }
+        }
+        if neg {
+            return Ok(-acc)
+        }
+        return Ok(acc)
+    }
+
+    fn ReadUint(*self) Result[uint, string] {
+        v := self.ReadInt()?
+        return Ok(uint(v))
+    }
+
+    fn BeginObject(*self) Result[bool, string] {
+        self.SkipWS()
+        if self.pos >= len(self.src) || self.src[self.pos] != 123 {
+            return Err("json: expected '{'")
+        }
         self.depth += 1
         if self.depth > maxParseDepth {
             return Err("json: nesting depth exceeded")
         }
         self.pos += 1
-        self.skipWS()
-        elems := make([]Value, 0)
-        n := len(self.src)
-        if self.pos < n && self.src[self.pos] == 93 {
-            self.pos += 1
-            self.depth -= 1
-            return Ok(Value.Array(elems))
-        }
-        for {
-            elem := self.parseValue()?
-            elems = append(elems, elem)
-            self.skipWS()
-            if self.pos >= n {
-                return Err("json: unterminated array")
-            }
-            if self.src[self.pos] == 93 {
-                self.pos += 1
-                self.depth -= 1
-                return Ok(Value.Array(elems))
-            }
-            if self.src[self.pos] != 44 {
-                return Err("json: expected ',' or ']' in array")
-            }
-            self.pos += 1
-        }
+        return Ok(true)
     }
 
-    fn parseObject(*self) Result[Value, string] {
-        self.depth += 1
-        if self.depth > maxParseDepth {
-            return Err("json: nesting depth exceeded")
-        }
-        self.pos += 1
-        self.skipWS()
-        obj := make(map[string]Value)
+    fn NextObjectKey(*self, first *bool) Result[Option[string], string] {
+        self.SkipWS()
         n := len(self.src)
-        if self.pos < n && self.src[self.pos] == 125 {
+        if self.pos >= n {
+            return Err("json: unterminated object")
+        }
+        if self.src[self.pos] == 125 {
             self.pos += 1
             self.depth -= 1
-            return Ok(Value.Object(obj))
+            return Ok(None)
         }
-        for {
-            self.skipWS()
-            if self.pos >= n || self.src[self.pos] != 34 {
-                return Err("json: expected string key in object")
-            }
-            key := self.parseString()?
-            self.skipWS()
-            if self.pos >= n || self.src[self.pos] != 58 {
-                return Err("json: expected ':' after object key")
-            }
-            self.pos += 1
-            val := self.parseValue()?
-            obj[key] = val
-            self.skipWS()
-            if self.pos >= n {
-                return Err("json: unterminated object")
-            }
-            if self.src[self.pos] == 125 {
-                self.pos += 1
-                self.depth -= 1
-                return Ok(Value.Object(obj))
-            }
+        if !(*first) {
             if self.src[self.pos] != 44 {
                 return Err("json: expected ',' or '}' in object")
             }
             self.pos += 1
+            self.SkipWS()
+        } else {
+            *first = false
         }
+        if self.pos >= n || self.src[self.pos] != 34 {
+            return Err("json: expected string key in object")
+        }
+        key := self.ReadString()?
+        self.SkipWS()
+        if self.pos >= n || self.src[self.pos] != 58 {
+            return Err("json: expected ':' after object key")
+        }
+        self.pos += 1
+        return Ok(Some(key))
     }
 
-    fn parseValue(*self) Result[Value, string] {
-        self.skipWS()
+    fn BeginArray(*self) Result[bool, string] {
+        self.SkipWS()
+        if self.pos >= len(self.src) || self.src[self.pos] != 91 {
+            return Err("json: expected '['")
+        }
+        self.depth += 1
+        if self.depth > maxParseDepth {
+            return Err("json: nesting depth exceeded")
+        }
+        self.pos += 1
+        return Ok(true)
+    }
+
+    fn NextArrayElem(*self, first *bool) Result[bool, string] {
+        self.SkipWS()
+        n := len(self.src)
+        if self.pos >= n {
+            return Err("json: unterminated array")
+        }
+        if self.src[self.pos] == 93 {
+            self.pos += 1
+            self.depth -= 1
+            return Ok(false)
+        }
+        if !(*first) {
+            if self.src[self.pos] != 44 {
+                return Err("json: expected ',' or ']' in array")
+            }
+            self.pos += 1
+        } else {
+            *first = false
+        }
+        return Ok(true)
+    }
+
+    fn skipString(*self) Result[bool, string] {
+        n := len(self.src)
+        if self.pos >= n || self.src[self.pos] != 34 {
+            return Err("json: expected '\"'")
+        }
+        self.pos += 1
+        for self.pos < n {
+            b := self.src[self.pos]
+            if b == 34 {
+                self.pos += 1
+                return Ok(true)
+            }
+            if b < 32 {
+                return Err("json: unescaped control character in string")
+            }
+            if b == 92 {
+                self.pos += 1
+                if self.pos >= n {
+                    return Err("json: unterminated escape sequence")
+                }
+                esc := self.src[self.pos]
+                self.pos += 1
+                if esc == 117 {
+                    _ = self.parseHex4()?
+                } else if esc != 34 && esc != 92 && esc != 47 && esc != 98 && esc != 102 && esc != 110 && esc != 114 && esc != 116 {
+                    return Err("json: invalid escape sequence")
+                }
+            } else {
+                self.pos += 1
+            }
+        }
+        return Err("json: unterminated string")
+    }
+
+    fn SkipValue(*self) Result[bool, string] {
+        self.SkipWS()
         n := len(self.src)
         if self.pos >= n {
             return Err("json: unexpected end of input")
         }
         b := self.src[self.pos]
         if b == 34 {
-            s := self.parseString()?
+            return self.skipString()
+        }
+        if b == 91 {
+            self.BeginArray()?
+            first := true
+            for self.NextArrayElem(&first)? {
+                self.SkipValue()?
+            }
+            return Ok(true)
+        }
+        if b == 123 {
+            self.BeginObject()?
+            first := true
+            for {
+                match self.NextObjectKey(&first)? {
+                    Some(_) => { self.SkipValue()? }
+                    None => { return Ok(true) }
+                }
+            }
+        }
+        if b == 116 {
+            if self.pos + 4 <= n && self.src[self.pos:self.pos + 4] == "true" {
+                self.pos += 4
+                return Ok(true)
+            }
+            return Err("json: invalid literal")
+        }
+        if b == 102 {
+            if self.pos + 5 <= n && self.src[self.pos:self.pos + 5] == "false" {
+                self.pos += 5
+                return Ok(true)
+            }
+            return Err("json: invalid literal")
+        }
+        if b == 110 {
+            if self.pos + 4 <= n && self.src[self.pos:self.pos + 4] == "null" {
+                self.pos += 4
+                return Ok(true)
+            }
+            return Err("json: invalid literal")
+        }
+        if b == 45 || (b >= 48 && b <= 57) {
+            _ = self.scanNumberSpan()?
+            return Ok(true)
+        }
+        return Err("json: unexpected character")
+    }
+
+    fn parseArray(*self) Result[Value, string] {
+        self.BeginArray()?
+        elems := make([]Value, 4)
+        first := true
+        for self.NextArrayElem(&first)? {
+            elem := self.ReadValue()?
+            elems = append(elems, elem)
+        }
+        return Ok(Value.Array(elems))
+    }
+
+    fn parseObject(*self) Result[Value, string] {
+        self.BeginObject()?
+        obj := make(map[string]Value)
+        first := true
+        for {
+            match self.NextObjectKey(&first)? {
+                Some(key) => {
+                    val := self.ReadValue()?
+                    obj[key] = val
+                }
+                None => {
+                    return Ok(Value.Object(obj))
+                }
+            }
+        }
+    }
+
+    fn ReadValue(*self) Result[Value, string] {
+        self.SkipWS()
+        n := len(self.src)
+        if self.pos >= n {
+            return Err("json: unexpected end of input")
+        }
+        b := self.src[self.pos]
+        if b == 34 {
+            s := self.ReadString()?
             return Ok(Value.String(s))
         }
         if b == 91 {
@@ -382,24 +630,22 @@ impl parser {
             return Err("json: invalid literal")
         }
         if b == 45 || (b >= 48 && b <= 57) {
-            return self.parseNumber()
+            x := self.ReadFloat()?
+            return Ok(Value.Number(x))
         }
         return Err("json: unexpected character")
     }
 }
 
 fn Parse(input string) Result[Value, string] {
-    p := parser{src: input, pos: 0, depth: 0}
-    val := p.parseValue()?
-    p.skipWS()
-    if p.pos != len(input) {
-        return Err("json: unexpected trailing characters")
-    }
+    p := Decoder{src: input, pos: 0, depth: 0}
+    val := p.ReadValue()?
+    p.ExpectEOF()?
     return Ok(val)
 }
 
 // ============================================================================
-// JSON Stringifier
+// Streaming JSON Encoder & Stringifier
 // ============================================================================
 
 fn hexChar(n int) byte {
@@ -409,160 +655,234 @@ fn hexChar(n int) byte {
     return byte(97 + n - 10)
 }
 
-fn escapeJSONString(s string) string {
-    raw := []byte(s)
-    out := make([]byte, 0)
-    out = append(out, byte(34))
-    for i := 0; i < len(raw); i += 1 {
-        b := raw[i]
-        if b == 34 {
-            out = append(out, byte(92))
-            out = append(out, byte(34))
-        } else if b == 92 {
-            out = append(out, byte(92))
-            out = append(out, byte(92))
-        } else if b == 8 {
-            out = append(out, byte(92))
-            out = append(out, byte(98))
-        } else if b == 12 {
-            out = append(out, byte(92))
-            out = append(out, byte(102))
-        } else if b == 10 {
-            out = append(out, byte(92))
-            out = append(out, byte(110))
-        } else if b == 13 {
-            out = append(out, byte(92))
-            out = append(out, byte(114))
-        } else if b == 9 {
-            out = append(out, byte(92))
-            out = append(out, byte(116))
-        } else if b < 32 {
-            out = append(out, byte(92))
-            out = append(out, byte(117))
-            out = append(out, byte(48))
-            out = append(out, byte(48))
-            out = append(out, hexChar(int(b) >> 4))
-            out = append(out, hexChar(int(b) & 15))
+type Encoder struct {
+    buf []byte
+}
+
+impl Encoder {
+    fn WriteByte(*self, b byte) {
+        self.buf = append(self.buf, b)
+    }
+
+    fn WriteRaw(*self, s string) {
+        n := len(s)
+        for i := 0; i < n; i += 1 {
+            self.buf = append(self.buf, s[i])
+        }
+    }
+
+    fn WriteNull(*self) {
+        self.buf = append(self.buf, byte(110))
+        self.buf = append(self.buf, byte(117))
+        self.buf = append(self.buf, byte(108))
+        self.buf = append(self.buf, byte(108))
+    }
+
+    fn WriteBool(*self, b bool) {
+        if b {
+            self.buf = append(self.buf, byte(116))
+            self.buf = append(self.buf, byte(114))
+            self.buf = append(self.buf, byte(117))
+            self.buf = append(self.buf, byte(101))
         } else {
-            out = append(out, b)
+            self.buf = append(self.buf, byte(102))
+            self.buf = append(self.buf, byte(97))
+            self.buf = append(self.buf, byte(108))
+            self.buf = append(self.buf, byte(115))
+            self.buf = append(self.buf, byte(101))
         }
     }
-    out = append(out, byte(34))
-    return string(out)
-}
 
-fn formatNumber(x f64) string {
-    if x != x {
-        return "null"
-    }
-    // Emit clean integer representation for whole numbers within safe integer range.
-    if x >= -9007199254740992.0 && x <= 9007199254740992.0 {
-        iv := int(x)
-        if f64(iv) == x {
-            return strconv.Itoa(iv)
+    fn WriteUint(*self, v uint) {
+        if v == 0 {
+            self.buf = append(self.buf, byte(48))
+            return
+        }
+        tmp := [20]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+        i := 20
+        n := v
+        for n > 0 {
+            i -= 1
+            tmp[i] = byte(48 + int(n % 10))
+            n = n / 10
+        }
+        for i < 20 {
+            self.buf = append(self.buf, tmp[i])
+            i += 1
         }
     }
-    return strconv.FormatFloat(x, -1)
-}
 
-fn repeatIndent(indent string, depth int) string {
-    out := ""
-    for i := 0; i < depth; i += 1 {
-        out += indent
-    }
-    return out
-}
-
-fn stringifyRec(v Value, indent string, depth int) string {
-    pretty := len(indent) > 0
-    match v {
-        Value.Null => { return "null" }
-        Value.Bool(b) => {
-            if b { return "true" }
-            return "false"
+    fn WriteInt(*self, v int) {
+        if v == 0 {
+            self.buf = append(self.buf, byte(48))
+            return
         }
-        Value.Number(x) => { return formatNumber(x) }
-        Value.String(s) => { return escapeJSONString(s) }
-        Value.Array(xs) => {
-            if len(xs) == 0 {
-                return "[]"
+        if v < 0 {
+            self.buf = append(self.buf, byte(45))
+            // Use unsigned arithmetic so MinInt never overflows negation.
+            u := uint(0) - uint(v)
+            self.WriteUint(u)
+            return
+        }
+        self.WriteUint(uint(v))
+    }
+
+    fn WriteFloat(*self, x f64) {
+        if x != x {
+            self.WriteNull()
+            return
+        }
+        if x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+            iv := int(x)
+            if f64(iv) == x {
+                self.WriteInt(iv)
+                return
             }
-            out := "["
-            if pretty {
-                out += "\n"
+        }
+        self.WriteRaw(strconv.FormatFloat(x, -1))
+    }
+
+    fn WriteQuoted(*self, s string) {
+        self.buf = append(self.buf, byte(34))
+        n := len(s)
+        for i := 0; i < n; i += 1 {
+            b := s[i]
+            if b >= 32 && b != 34 && b != 92 {
+                self.buf = append(self.buf, b)
+            } else if b == 34 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(34))
+            } else if b == 92 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(92))
+            } else if b == 8 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(98))
+            } else if b == 12 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(102))
+            } else if b == 10 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(110))
+            } else if b == 13 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(114))
+            } else if b == 9 {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(116))
+            } else {
+                self.buf = append(self.buf, byte(92))
+                self.buf = append(self.buf, byte(117))
+                self.buf = append(self.buf, byte(48))
+                self.buf = append(self.buf, byte(48))
+                self.buf = append(self.buf, hexChar(int(b) >> 4))
+                self.buf = append(self.buf, hexChar(int(b) & 15))
             }
-            for i := 0; i < len(xs); i += 1 {
-                if i > 0 {
+        }
+        self.buf = append(self.buf, byte(34))
+    }
+
+    fn writeIndent(*self, indent string, depth int) {
+        for i := 0; i < depth; i += 1 {
+            self.WriteRaw(indent)
+        }
+    }
+
+    fn writeValueRec(*self, v Value, indent string, depth int) {
+        pretty := len(indent) > 0
+        match v {
+            Value.Null => { self.WriteNull() }
+            Value.Bool(b) => { self.WriteBool(b) }
+            Value.Number(x) => { self.WriteFloat(x) }
+            Value.String(s) => { self.WriteQuoted(s) }
+            Value.Array(xs) => {
+                if len(xs) == 0 {
+                    self.WriteByte(byte(91))
+                    self.WriteByte(byte(93))
+                    return
+                }
+                self.WriteByte(byte(91))
+                if pretty {
+                    self.WriteByte(byte(10))
+                }
+                for i := 0; i < len(xs); i += 1 {
+                    if i > 0 {
+                        self.WriteByte(byte(44))
+                        if pretty {
+                            self.WriteByte(byte(10))
+                        }
+                    }
                     if pretty {
-                        out += ",\n"
-                    } else {
-                        out += ","
+                        self.writeIndent(indent, depth + 1)
+                    }
+                    self.writeValueRec(xs[i], indent, depth + 1)
+                }
+                if pretty {
+                    self.WriteByte(byte(10))
+                    self.writeIndent(indent, depth)
+                }
+                self.WriteByte(byte(93))
+            }
+            Value.Object(m) => {
+                if len(m) == 0 {
+                    self.WriteByte(byte(123))
+                    self.WriteByte(byte(125))
+                    return
+                }
+                keys := make([]string, len(m))
+                for k, _ := range m {
+                    keys = append(keys, k)
+                }
+                sort.Strings(keys)
+                self.WriteByte(byte(123))
+                if pretty {
+                    self.WriteByte(byte(10))
+                }
+                for i := 0; i < len(keys); i += 1 {
+                    if i > 0 {
+                        self.WriteByte(byte(44))
+                        if pretty {
+                            self.WriteByte(byte(10))
+                        }
+                    }
+                    if pretty {
+                        self.writeIndent(indent, depth + 1)
+                    }
+                    k := keys[i]
+                    self.WriteQuoted(k)
+                    self.WriteByte(byte(58))
+                    if pretty {
+                        self.WriteByte(byte(32))
+                    }
+                    match m[k] {
+                        Some(val) => { self.writeValueRec(val, indent, depth + 1) }
+                        None => { self.WriteNull() }
                     }
                 }
                 if pretty {
-                    out += repeatIndent(indent, depth + 1)
+                    self.WriteByte(byte(10))
+                    self.writeIndent(indent, depth)
                 }
-                out += stringifyRec(xs[i], indent, depth + 1)
+                self.WriteByte(byte(125))
             }
-            if pretty {
-                out += "\n" + repeatIndent(indent, depth) + "]"
-            } else {
-                out += "]"
-            }
-            return out
         }
-        Value.Object(m) => {
-            if len(m) == 0 {
-                return "{}"
-            }
-            keys := make([]string, 0)
-            for k, _ := range m {
-                keys = append(keys, k)
-            }
-            sort.Strings(keys)
-            out := "{"
-            if pretty {
-                out += "\n"
-            }
-            for i := 0; i < len(keys); i += 1 {
-                if i > 0 {
-                    if pretty {
-                        out += ",\n"
-                    } else {
-                        out += ","
-                    }
-                }
-                if pretty {
-                    out += repeatIndent(indent, depth + 1)
-                }
-                k := keys[i]
-                out += escapeJSONString(k)
-                if pretty {
-                    out += ": "
-                } else {
-                    out += ":"
-                }
-                match m[k] {
-                    Some(val) => { out += stringifyRec(val, indent, depth + 1) }
-                    None => { out += "null" }
-                }
-            }
-            if pretty {
-                out += "\n" + repeatIndent(indent, depth) + "}"
-            } else {
-                out += "}"
-            }
-            return out
-        }
+    }
+
+    fn WriteValue(*self, v Value) {
+        self.writeValueRec(v, "", 0)
     }
 }
 
 fn Stringify(v Value) string {
-    return stringifyRec(v, "", 0)
+    enc := Encoder{buf: make([]byte, 64)}
+    enc.WriteValue(v)
+    return string(enc.buf)
 }
 
 fn StringifyIndent(v Value, indent string) string {
-    return stringifyRec(v, indent, 0)
+    enc := Encoder{buf: make([]byte, 64)}
+    enc.writeValueRec(v, indent, 0)
+    return string(enc.buf)
 }
 
 // ============================================================================
@@ -571,10 +891,17 @@ fn StringifyIndent(v Value, indent string) string {
 
 type Serialize interface {
     fn ToJSON(self) Value
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteValue(self.ToJSON())
+    }
 }
 
 type Deserialize interface {
     fn FromJSON(v Value) Result[Self, string]
+    fn ReadJSON(dec *Decoder) Result[Self, string] {
+        v := dec.ReadValue()?
+        return Self.FromJSON(v)
+    }
 }
 
 fn Encode[T Serialize](v T) Value {
@@ -585,8 +912,25 @@ fn Decode[T Deserialize](v Value) Result[T, string] {
     return T.FromJSON(v)
 }
 
+fn Write[T Serialize](v T, enc *Encoder) {
+    v.WriteJSON(enc)
+}
+
+fn Read[T Deserialize](dec *Decoder) Result[T, string] {
+    return T.ReadJSON(dec)
+}
+
+fn UnwrapRequired[T](opt Option[T], errMsg string) Result[T, string] {
+    match opt {
+        Some(v) => { return Ok(v) }
+        None => { return Err(errMsg) }
+    }
+}
+
 fn Marshal[T Serialize](v T) Result[string, string] {
-    return Ok(Stringify(v.ToJSON()))
+    enc := Encoder{buf: make([]byte, 128)}
+    v.WriteJSON(&enc)
+    return Ok(string(enc.buf))
 }
 
 fn MarshalIndent[T Serialize](v T, indent string) Result[string, string] {
@@ -594,13 +938,18 @@ fn MarshalIndent[T Serialize](v T, indent string) Result[string, string] {
 }
 
 fn Unmarshal[T Deserialize](data string) Result[T, string] {
-    val := Parse(data)?
-    return T.FromJSON(val)
+    dec := Decoder{src: data, pos: 0, depth: 0}
+    val := T.ReadJSON(&dec)?
+    dec.ExpectEOF()?
+    return Ok(val)
 }
 
 impl Serialize for Value {
     fn ToJSON(self) Value {
         return self
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteValue(self)
     }
 }
 
@@ -608,11 +957,17 @@ impl Deserialize for Value {
     fn FromJSON(v Value) Result[Value, string] {
         return Ok(v)
     }
+    fn ReadJSON(dec *Decoder) Result[Value, string] {
+        return dec.ReadValue()
+    }
 }
 
 impl Serialize for bool {
     fn ToJSON(self) Value {
         return Value.Bool(self)
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteBool(self)
     }
 }
 
@@ -623,11 +978,17 @@ impl Deserialize for bool {
             _ => { return Err("json: expected bool") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[bool, string] {
+        return dec.ReadBool()
+    }
 }
 
 impl Serialize for int {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteInt(self)
     }
 }
 
@@ -638,11 +999,17 @@ impl Deserialize for int {
             _ => { return Err("json: expected integer") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[int, string] {
+        return dec.ReadInt()
+    }
 }
 
 impl Serialize for i8 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteInt(int(self))
     }
 }
 
@@ -653,11 +1020,18 @@ impl Deserialize for i8 {
             _ => { return Err("json: expected i8") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[i8, string] {
+        v := dec.ReadInt()?
+        return Ok(i8(v))
+    }
 }
 
 impl Serialize for i16 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteInt(int(self))
     }
 }
 
@@ -668,11 +1042,18 @@ impl Deserialize for i16 {
             _ => { return Err("json: expected i16") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[i16, string] {
+        v := dec.ReadInt()?
+        return Ok(i16(v))
+    }
 }
 
 impl Serialize for i32 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteInt(int(self))
     }
 }
 
@@ -683,11 +1064,18 @@ impl Deserialize for i32 {
             _ => { return Err("json: expected i32") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[i32, string] {
+        v := dec.ReadInt()?
+        return Ok(i32(v))
+    }
 }
 
 impl Serialize for i64 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteInt(int(self))
     }
 }
 
@@ -698,11 +1086,18 @@ impl Deserialize for i64 {
             _ => { return Err("json: expected i64") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[i64, string] {
+        v := dec.ReadInt()?
+        return Ok(i64(v))
+    }
 }
 
 impl Serialize for uint {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteUint(self)
     }
 }
 
@@ -713,11 +1108,17 @@ impl Deserialize for uint {
             _ => { return Err("json: expected uint") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[uint, string] {
+        return dec.ReadUint()
+    }
 }
 
 impl Serialize for u8 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteUint(uint(self))
     }
 }
 
@@ -728,11 +1129,18 @@ impl Deserialize for u8 {
             _ => { return Err("json: expected u8") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[u8, string] {
+        v := dec.ReadInt()?
+        return Ok(u8(v))
+    }
 }
 
 impl Serialize for u16 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteUint(uint(self))
     }
 }
 
@@ -743,11 +1151,18 @@ impl Deserialize for u16 {
             _ => { return Err("json: expected u16") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[u16, string] {
+        v := dec.ReadInt()?
+        return Ok(u16(v))
+    }
 }
 
 impl Serialize for u32 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteUint(uint(self))
     }
 }
 
@@ -758,11 +1173,18 @@ impl Deserialize for u32 {
             _ => { return Err("json: expected u32") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[u32, string] {
+        v := dec.ReadInt()?
+        return Ok(u32(v))
+    }
 }
 
 impl Serialize for u64 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteUint(uint(self))
     }
 }
 
@@ -773,11 +1195,18 @@ impl Deserialize for u64 {
             _ => { return Err("json: expected u64") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[u64, string] {
+        v := dec.ReadUint()?
+        return Ok(u64(v))
+    }
 }
 
 impl Serialize for f32 {
     fn ToJSON(self) Value {
         return Value.Number(f64(self))
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteFloat(f64(self))
     }
 }
 
@@ -788,11 +1217,18 @@ impl Deserialize for f32 {
             _ => { return Err("json: expected f32") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[f32, string] {
+        x := dec.ReadFloat()?
+        return Ok(f32(x))
+    }
 }
 
 impl Serialize for f64 {
     fn ToJSON(self) Value {
         return Value.Number(self)
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteFloat(self)
     }
 }
 
@@ -803,11 +1239,17 @@ impl Deserialize for f64 {
             _ => { return Err("json: expected f64") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[f64, string] {
+        return dec.ReadFloat()
+    }
 }
 
 impl Serialize for string {
     fn ToJSON(self) Value {
         return Value.String(self)
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        enc.WriteQuoted(self)
     }
 }
 
@@ -818,6 +1260,9 @@ impl Deserialize for string {
             _ => { return Err("json: expected string") }
         }
     }
+    fn ReadJSON(dec *Decoder) Result[string, string] {
+        return dec.ReadString()
+    }
 }
 
 // Generic container helpers used by derived and manual impls.
@@ -826,6 +1271,13 @@ fn EncodeOption[T Serialize](opt Option[T]) Value {
     match opt {
         Some(x) => { return x.ToJSON() }
         None => { return Value.Null }
+    }
+}
+
+fn WriteOption[T Serialize](opt Option[T], enc *Encoder) {
+    match opt {
+        Some(x) => { x.WriteJSON(enc) }
+        None => { enc.WriteNull() }
     }
 }
 
@@ -839,18 +1291,37 @@ fn DecodeOption[T Deserialize](v Value) Result[Option[T], string] {
     }
 }
 
+fn ReadOption[T Deserialize](dec *Decoder) Result[Option[T], string] {
+    if dec.TryReadNull() {
+        return Ok(None)
+    }
+    x := T.ReadJSON(dec)?
+    return Ok(Some(x))
+}
+
 fn EncodeSlice[T Serialize](xs []T) Value {
-    out := make([]Value, 0)
+    out := make([]Value, len(xs))
     for _, x := range xs {
         out = append(out, x.ToJSON())
     }
     return Value.Array(out)
 }
 
+fn WriteSlice[T Serialize](xs []T, enc *Encoder) {
+    enc.WriteByte(byte(91))
+    for i := 0; i < len(xs); i += 1 {
+        if i > 0 {
+            enc.WriteByte(byte(44))
+        }
+        xs[i].WriteJSON(enc)
+    }
+    enc.WriteByte(byte(93))
+}
+
 fn DecodeSlice[T Deserialize](v Value) Result[[]T, string] {
     match v {
         Value.Array(xs) => {
-            out := make([]T, 0)
+            out := make([]T, len(xs))
             for _, elem := range xs {
                 item := T.FromJSON(elem)?
                 out = append(out, item)
@@ -861,12 +1332,50 @@ fn DecodeSlice[T Deserialize](v Value) Result[[]T, string] {
     }
 }
 
+fn ReadSlice[T Deserialize](dec *Decoder) Result[[]T, string] {
+    dec.BeginArray()?
+    out := make([]T, 4)
+    first := true
+    for dec.NextArrayElem(&first)? {
+        item := T.ReadJSON(dec)?
+        out = append(out, item)
+    }
+    return Ok(out)
+}
+
 fn EncodeMap[T Serialize](m map[string]T) Value {
     out := make(map[string]Value)
     for k, val := range m {
         out[k] = val.ToJSON()
     }
     return Value.Object(out)
+}
+
+fn WriteMap[T Serialize](m map[string]T, enc *Encoder) {
+    if len(m) == 0 {
+        enc.WriteByte(byte(123))
+        enc.WriteByte(byte(125))
+        return
+    }
+    keys := make([]string, len(m))
+    for k, _ := range m {
+        keys = append(keys, k)
+    }
+    sort.Strings(keys)
+    enc.WriteByte(byte(123))
+    for i := 0; i < len(keys); i += 1 {
+        if i > 0 {
+            enc.WriteByte(byte(44))
+        }
+        k := keys[i]
+        enc.WriteQuoted(k)
+        enc.WriteByte(byte(58))
+        match m[k] {
+            Some(val) => { val.WriteJSON(enc) }
+            None => { enc.WriteNull() }
+        }
+    }
+    enc.WriteByte(byte(125))
 }
 
 fn DecodeMap[T Deserialize](v Value) Result[map[string]T, string] {
@@ -883,9 +1392,29 @@ fn DecodeMap[T Deserialize](v Value) Result[map[string]T, string] {
     }
 }
 
+fn ReadMap[T Deserialize](dec *Decoder) Result[map[string]T, string] {
+    dec.BeginObject()?
+    out := make(map[string]T)
+    first := true
+    for {
+        match dec.NextObjectKey(&first)? {
+            Some(k) => {
+                item := T.ReadJSON(dec)?
+                out[k] = item
+            }
+            None => {
+                return Ok(out)
+            }
+        }
+    }
+}
+
 impl[T Serialize] Serialize for Option[T] {
     fn ToJSON(self) Value {
         return EncodeOption(self)
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        WriteOption(self, enc)
     }
 }
 
@@ -893,11 +1422,17 @@ impl[T Deserialize] Deserialize for Option[T] {
     fn FromJSON(v Value) Result[Option[T], string] {
         return DecodeOption[T](v)
     }
+    fn ReadJSON(dec *Decoder) Result[Option[T], string] {
+        return ReadOption[T](dec)
+    }
 }
 
 impl[T Serialize] Serialize for []T {
     fn ToJSON(self) Value {
         return EncodeSlice(self)
+    }
+    fn WriteJSON(self, enc *Encoder) {
+        WriteSlice(self, enc)
     }
 }
 
@@ -905,17 +1440,26 @@ impl[T Deserialize] Deserialize for []T {
     fn FromJSON(v Value) Result[[]T, string] {
         return DecodeSlice[T](v)
     }
+    fn ReadJSON(dec *Decoder) Result[[]T, string] {
+        return ReadSlice[T](dec)
+    }
 }
 
 impl[T Serialize] Serialize for map[string]T {
     fn ToJSON(self) Value {
         return EncodeMap(self)
     }
+    fn WriteJSON(self, enc *Encoder) {
+        WriteMap(self, enc)
+    }
 }
 
 impl[T Deserialize] Deserialize for map[string]T {
     fn FromJSON(v Value) Result[map[string]T, string] {
         return DecodeMap[T](v)
+    }
+    fn ReadJSON(dec *Decoder) Result[map[string]T, string] {
+        return ReadMap[T](dec)
     }
 }
 
@@ -955,6 +1499,12 @@ macro Serialize(item Ast) Ast {
     if kind == "struct" {
         fcount := ast_field_count(item)
         body := "m := make(map[string]json.Value)\n"
+        f_idx := make([]int, fcount)
+        f_name := make([]string, fcount)
+        f_ty := make([]string, fcount)
+        f_jkey := make([]string, fcount)
+        f_omit := make([]bool, fcount)
+        any_omit := false
         for i := 0; i < fcount; i = i + 1 {
             fname := ast_field_name(item, i)
             fty := ast_field_type(item, i)
@@ -981,6 +1531,15 @@ macro Serialize(item Ast) Ast {
             if skip_field {
                 continue
             }
+            f_idx = append(f_idx, len(f_idx))
+            f_name = append(f_name, fname)
+            f_ty = append(f_ty, fty)
+            f_jkey = append(f_jkey, jkey)
+            f_omit = append(f_omit, omit_empty)
+            if omit_empty {
+                any_omit = true
+            }
+
             expr := "self." + fname
             var enc string = ""
             is_opt := len(fty) > 8 && fty[0:7] == "Option[" && fty[len(fty) - 1] == 93
@@ -1009,10 +1568,114 @@ macro Serialize(item Ast) Ast {
             }
         }
         body = body + "return json.Value.Object(m)\n"
+
+        // Insertion-sort non-skipped fields lexicographically by JSON key so
+        // WriteJSON emits identical deterministic key order to Stringify.
+        active_n := len(f_idx)
+        for i := 1; i < active_n; i = i + 1 {
+            cur := f_idx[i]
+            cur_key := f_jkey[cur]
+            j := i - 1
+            for j >= 0 {
+                a := f_jkey[f_idx[j]]
+                min_len := len(a)
+                if len(cur_key) < min_len {
+                    min_len = len(cur_key)
+                }
+                gt := false
+                decided := false
+                for c := 0; c < min_len; c = c + 1 {
+                    if a[c] != cur_key[c] {
+                        gt = a[c] > cur_key[c]
+                        decided = true
+                        break
+                    }
+                }
+                if !decided {
+                    gt = len(a) > len(cur_key)
+                }
+                if !gt {
+                    break
+                }
+                f_idx[j + 1] = f_idx[j]
+                j = j - 1
+            }
+            f_idx[j + 1] = cur
+        }
+
+        wbody := "_enc.WriteByte(byte(123))\n"
+        if any_omit {
+            wbody = wbody + "_first := true\n"
+        }
+        for oi := 0; oi < active_n; oi = oi + 1 {
+            fi := f_idx[oi]
+            fname := f_name[fi]
+            fty := f_ty[fi]
+            jkey := f_jkey[fi]
+            omit_empty := f_omit[fi]
+            expr := "self." + fname
+            is_opt := len(fty) > 8 && fty[0:7] == "Option[" && fty[len(fty) - 1] == 93
+            is_slice := len(fty) > 2 && fty[0:2] == "[]"
+            is_map := len(fty) > 11 && fty[0:11] == "map[string]"
+            var wcall string = ""
+            if is_opt {
+                wcall = "json.WriteOption(" + expr + ", _enc)"
+            } else if is_slice {
+                wcall = "json.WriteSlice(" + expr + ", _enc)"
+            } else if is_map {
+                wcall = "json.WriteMap(" + expr + ", _enc)"
+            } else if fty == "string" {
+                wcall = "_enc.WriteQuoted(" + expr + ")"
+            } else if fty == "int" {
+                wcall = "_enc.WriteInt(" + expr + ")"
+            } else if fty == "bool" {
+                wcall = "_enc.WriteBool(" + expr + ")"
+            } else if fty == "f64" {
+                wcall = "_enc.WriteFloat(" + expr + ")"
+            } else {
+                wcall = "json.Write(" + expr + ", _enc)"
+            }
+
+            if !any_omit {
+                if oi == 0 {
+                    wbody = wbody + "_enc.WriteRaw(\"\\\"" + jkey + "\\\":\")\n"
+                } else {
+                    wbody = wbody + "_enc.WriteRaw(\",\\\"" + jkey + "\\\":\")\n"
+                }
+                wbody = wbody + wcall + "\n"
+            } else if omit_empty && is_opt {
+                wbody = wbody + "match " + expr + " {\n"
+                wbody = wbody + "    Some(_v) => {\n"
+                wbody = wbody + "        if !_first { _enc.WriteByte(byte(44)) }\n"
+                wbody = wbody + "        _first = false\n"
+                wbody = wbody + "        _enc.WriteRaw(\"\\\"" + jkey + "\\\":\")\n"
+                wbody = wbody + "        json.Write(_v, _enc)\n"
+                wbody = wbody + "    }\n"
+                wbody = wbody + "    None => {}\n"
+                wbody = wbody + "}\n"
+            } else if omit_empty && (fty == "string" || is_slice) {
+                wbody = wbody + "if len(" + expr + ") > 0 {\n"
+                wbody = wbody + "    if !_first { _enc.WriteByte(byte(44)) }\n"
+                wbody = wbody + "    _first = false\n"
+                wbody = wbody + "    _enc.WriteRaw(\"\\\"" + jkey + "\\\":\")\n"
+                wbody = wbody + "    " + wcall + "\n"
+                wbody = wbody + "}\n"
+            } else {
+                wbody = wbody + "if !_first { _enc.WriteByte(byte(44)) }\n"
+                wbody = wbody + "_first = false\n"
+                wbody = wbody + "_enc.WriteRaw(\"\\\"" + jkey + "\\\":\")\n"
+                wbody = wbody + wcall + "\n"
+            }
+        }
+        wbody = wbody + "_enc.WriteByte(byte(125))\n"
+
         return quote_decls {
             impl$tp_decl json.Serialize for $name$tp_use {
                 fn ToJSON(self) json.Value {
                     $body
+                }
+                fn WriteJSON(self, _enc *json.Encoder) {
+                    $wbody
                 }
             }
         }
@@ -1129,6 +1792,13 @@ macro Deserialize(item Ast) Ast {
         body = body + "    _ => { return Err(\"json: expected object for " + name + "\") }\n"
         body = body + "}\n"
         inits := ""
+
+        rdecls := "_dec.BeginObject()?\n"
+        rcases := ""
+        runwrap := ""
+        rinits := ""
+        has_case := false
+
         for i := 0; i < fcount; i = i + 1 {
             fname := ast_field_name(item, i)
             fty := ast_field_type(item, i)
@@ -1154,21 +1824,28 @@ macro Deserialize(item Ast) Ast {
             is_slice := len(fty) > 2 && fty[0:2] == "[]"
             is_map := len(fty) > 11 && fty[0:11] == "map[string]"
             if skip_field {
+                var init_stmt string = ""
                 if is_opt {
-                    body = body + "var " + bvar + " " + fty + " = None\n"
+                    init_stmt = "var " + bvar + " " + fty + " = None\n"
                 } else if is_slice {
-                    body = body + bvar + " := make(" + fty + ", 0)\n"
+                    init_stmt = bvar + " := make(" + fty + ", 0)\n"
                 } else if is_map {
-                    body = body + bvar + " := make(" + fty + ")\n"
+                    init_stmt = bvar + " := make(" + fty + ")\n"
                 } else if fty == "string" {
-                    body = body + bvar + " := \"\"\n"
+                    init_stmt = bvar + " := \"\"\n"
                 } else if fty == "bool" {
-                    body = body + bvar + " := false\n"
+                    init_stmt = bvar + " := false\n"
                 } else if fty == "f32" || fty == "f64" {
-                    body = body + bvar + " := " + fty + "(0.0)\n"
+                    init_stmt = bvar + " := " + fty + "(0.0)\n"
                 } else {
-                    body = body + bvar + " := " + fty + "(0)\n"
+                    init_stmt = bvar + " := " + fty + "(0)\n"
                 }
+                body = body + init_stmt
+                rdecls = rdecls + init_stmt
+                if i > 0 {
+                    rinits = rinits + ", "
+                }
+                rinits = rinits + fname + ": " + bvar
             } else if is_opt {
                 inner := fty[7:len(fty) - 1]
                 body = body + "var " + bvar + " " + fty + " = None\n"
@@ -1179,6 +1856,20 @@ macro Deserialize(item Ast) Ast {
                 body = body + "    }\n"
                 body = body + "    None => {}\n"
                 body = body + "}\n"
+
+                rdecls = rdecls + "var " + bvar + " " + fty + " = None\n"
+                if has_case {
+                    rcases = rcases + " else if _key == \"" + jkey + "\" {\n"
+                } else {
+                    rcases = rcases + "if _key == \"" + jkey + "\" {\n"
+                    has_case = true
+                }
+                rcases = rcases + "    " + bvar + " = json.ReadOption[" + inner + "](_dec)?\n"
+                rcases = rcases + "}"
+                if i > 0 {
+                    rinits = rinits + ", "
+                }
+                rinits = rinits + fname + ": " + bvar
             } else {
                 raw_var := "_raw_" + int_to_string(i)
                 var dec_call string = ""
@@ -1197,6 +1888,82 @@ macro Deserialize(item Ast) Ast {
                 body = body + "    None => { return Err(\"json: missing field '" + jkey + "' in " + name + "\") }\n"
                 body = body + "}\n"
                 body = body + bvar + " := " + dec_call + "\n"
+
+                if has_case {
+                    rcases = rcases + " else if _key == \"" + jkey + "\" {\n"
+                } else {
+                    rcases = rcases + "if _key == \"" + jkey + "\" {\n"
+                    has_case = true
+                }
+                if fty == "string" {
+                    hvar := "_has_" + int_to_string(i)
+                    rdecls = rdecls + "var " + bvar + " string = \"\"\n"
+                    rdecls = rdecls + hvar + " := false\n"
+                    rcases = rcases + "    " + bvar + " = _dec.ReadString()?\n"
+                    rcases = rcases + "    " + hvar + " = true\n"
+                    rcases = rcases + "}"
+                    runwrap = runwrap + "if !" + hvar + " { return Err(\"json: missing field '" + jkey + "' in " + name + "\") }\n"
+                    if i > 0 {
+                        rinits = rinits + ", "
+                    }
+                    rinits = rinits + fname + ": " + bvar
+                } else if fty == "int" {
+                    hvar := "_has_" + int_to_string(i)
+                    rdecls = rdecls + "var " + bvar + " int = 0\n"
+                    rdecls = rdecls + hvar + " := false\n"
+                    rcases = rcases + "    " + bvar + " = _dec.ReadInt()?\n"
+                    rcases = rcases + "    " + hvar + " = true\n"
+                    rcases = rcases + "}"
+                    runwrap = runwrap + "if !" + hvar + " { return Err(\"json: missing field '" + jkey + "' in " + name + "\") }\n"
+                    if i > 0 {
+                        rinits = rinits + ", "
+                    }
+                    rinits = rinits + fname + ": " + bvar
+                } else if fty == "bool" {
+                    hvar := "_has_" + int_to_string(i)
+                    rdecls = rdecls + "var " + bvar + " bool = false\n"
+                    rdecls = rdecls + hvar + " := false\n"
+                    rcases = rcases + "    " + bvar + " = _dec.ReadBool()?\n"
+                    rcases = rcases + "    " + hvar + " = true\n"
+                    rcases = rcases + "}"
+                    runwrap = runwrap + "if !" + hvar + " { return Err(\"json: missing field '" + jkey + "' in " + name + "\") }\n"
+                    if i > 0 {
+                        rinits = rinits + ", "
+                    }
+                    rinits = rinits + fname + ": " + bvar
+                } else if fty == "f64" {
+                    hvar := "_has_" + int_to_string(i)
+                    rdecls = rdecls + "var " + bvar + " f64 = 0.0\n"
+                    rdecls = rdecls + hvar + " := false\n"
+                    rcases = rcases + "    " + bvar + " = _dec.ReadFloat()?\n"
+                    rcases = rcases + "    " + hvar + " = true\n"
+                    rcases = rcases + "}"
+                    runwrap = runwrap + "if !" + hvar + " { return Err(\"json: missing field '" + jkey + "' in " + name + "\") }\n"
+                    if i > 0 {
+                        rinits = rinits + ", "
+                    }
+                    rinits = rinits + fname + ": " + bvar
+                } else {
+                    vvar := "_val_" + int_to_string(i)
+                    rdecls = rdecls + "var " + bvar + " Option[" + fty + "] = None\n"
+                    var rcall string = ""
+                    if is_slice {
+                        inner := fty[2:]
+                        rcall = "json.ReadSlice[" + inner + "](_dec)?"
+                    } else if is_map {
+                        inner := fty[11:]
+                        rcall = "json.ReadMap[" + inner + "](_dec)?"
+                    } else {
+                        rcall = "json.Read[" + fty + "](_dec)?"
+                    }
+                    rcases = rcases + "    " + bvar + " = Some(" + rcall + ")\n"
+                    rcases = rcases + "}"
+                    runwrap = runwrap + vvar + " := json.UnwrapRequired[" + fty + "](" + bvar + ", \"json: missing field '" + jkey + "' in " + name + "\")?\n"
+                    if i > 0 {
+                        rinits = rinits + ", "
+                    }
+                    rinits = rinits + fname + ": " + vvar
+                }
             }
             if i > 0 {
                 inits = inits + ", "
@@ -1204,10 +1971,35 @@ macro Deserialize(item Ast) Ast {
             inits = inits + fname + ": " + bvar
         }
         body = body + "return Ok(" + name + tp_use + "{" + inits + "})\n"
+
+        rbody := rdecls
+        rbody = rbody + "_first := true\n"
+        rbody = rbody + "for {\n"
+        rbody = rbody + "    match _dec.NextObjectKey(&_first)? {\n"
+        rbody = rbody + "        Some(_key) => {\n"
+        if has_case {
+            rbody = rbody + "            " + rcases + " else {\n"
+            rbody = rbody + "                _dec.SkipValue()?\n"
+            rbody = rbody + "            }\n"
+        } else {
+            rbody = rbody + "            _dec.SkipValue()?\n"
+        }
+        rbody = rbody + "        }\n"
+        rbody = rbody + "        None => {\n"
+        rbody = rbody + "            break\n"
+        rbody = rbody + "        }\n"
+        rbody = rbody + "    }\n"
+        rbody = rbody + "}\n"
+        rbody = rbody + runwrap
+        rbody = rbody + "return Ok(" + name + tp_use + "{" + rinits + "})\n"
+
         return quote_decls {
             impl$tp_decl json.Deserialize for $name$tp_use {
                 fn FromJSON(v json.Value) Result[$name$tp_use, string] {
                     $body
+                }
+                fn ReadJSON(_dec *json.Decoder) Result[$name$tp_use, string] {
+                    $rbody
                 }
             }
         }

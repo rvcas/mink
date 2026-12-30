@@ -203,6 +203,22 @@ pub fn stack_pool_stats() -> StackPoolStats {
     global_stack_pool().stats()
 }
 
+/// Records a warm `GStack` retained in the scheduler's `gfree` goroutine cache.
+#[inline]
+pub(crate) fn record_cached_stack_returned() {
+    global_stack_pool()
+        .total_returned
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records a warm `GStack` reused directly from the scheduler's `gfree` goroutine cache.
+#[inline]
+pub(crate) fn record_cached_stack_reused() {
+    global_stack_pool()
+        .total_reused
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 /// Parses an optional `MINK_GOROUTINE_STACK_SIZE` string, clamps to
 /// `[MIN_GOROUTINE_STACK_BYTES, MAX_GOROUTINE_STACK_BYTES]`, and rounds up to `page_size`.
 pub(crate) fn resolve_stack_size(raw: Option<&str>, page_size: usize) -> usize {

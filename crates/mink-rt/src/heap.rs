@@ -7,7 +7,7 @@
 //! directly to the system allocator when swept.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gc;
 
-const SPAN_BYTES: usize = 16 * 1024;
+const SPAN_BYTES: usize = 64 * 1024;
 
-/// Initial heap growth trigger before automatic concurrent GC kicks in (512 KiB).
-const MIN_GC_THRESHOLD: usize = 512 * 1024;
+/// Initial heap growth trigger before automatic concurrent GC kicks in (4 MiB, matching Go's GOGC floor).
+const MIN_GC_THRESHOLD: usize = 4 * 1024 * 1024;
 
 /// Size classes (in bytes) for small segregated spans.
 const SIZE_CLASSES: &[usize] = &[
@@ -164,6 +164,8 @@ pub static mink_rt_gc_mark_active: AtomicBool = AtomicBool::new(false);
 const _: () = assert!(std::mem::size_of::<AtomicBool>() == 1);
 pub(crate) use mink_rt_gc_mark_active as GC_MARK_ACTIVE;
 pub(crate) static GC_ALLOC_BLACK: AtomicBool = AtomicBool::new(false);
+/// Bumped during STW Phase 1 to invalidate all thread-local allocation caches atomically.
+pub(crate) static GC_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) static GC_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GC_LIVE_OBJECTS: AtomicU64 = AtomicU64::new(0);
@@ -205,20 +207,31 @@ pub fn gc_stats() -> GcStats {
     }
 }
 
-/// Per-slot tracing metadata describing how the GC scans pointers inside an allocated slot.
+/// Cold metadata for `> 512B` pointer-bearing objects or slice backing arrays.
 #[derive(Clone)]
-pub(crate) enum SlotTrace {
-    /// No GC pointers inside this object (e.g. strings, `[]int`, pure-scalar structs).
-    NoPointers,
-    /// Single object described by a `MinkTypeDesc` (`size`, `bitmap`).
-    Object { size: usize, bitmap: PtrBitmap },
-    /// Contiguous slice backing buffer of repeated elements (`elem_size`, `elem_bitmap`).
+pub(crate) enum ComplexTrace {
+    ExtObject {
+        size: usize,
+        bitmap: PtrBitmap,
+    },
     Array {
         total_bytes: usize,
         elem_size: usize,
         elem_bitmap: PtrBitmap,
     },
 }
+
+/// Compact 16-byte per-slot tracing metadata describing how the GC scans pointers inside a slot.
+#[derive(Clone)]
+pub(crate) enum SlotTrace {
+    /// No GC pointers inside this object (e.g. strings, `[]int`, pure-scalar structs).
+    NoPointers,
+    /// Common small object `<= 512B` with inline 64-bit pointer bitmap (zero extra allocations).
+    InlineObj { size: u32, bitmap: u64 },
+    /// Rare `> 512B` object or pointer-bearing slice backing buffer.
+    Complex(Box<ComplexTrace>),
+}
+const _: () = assert!(std::mem::size_of::<SlotTrace>() == 16);
 
 #[derive(Clone, Copy)]
 enum SpanLoc {
@@ -282,16 +295,21 @@ struct Span {
     elem_size: usize,
     capacity: usize,
     next_free: usize,
+    /// Epoch in which this span is exclusively checked out to a thread's `LocalAllocCache`
+    /// (`0` or `< GC_CACHE_EPOCH` means uncached and available for checkout or slow-path alloc).
+    cached_epoch: u64,
     free_list: Vec<usize>,
     /// One bit per slot: 1 = allocated.
     alloc_bits: Vec<u64>,
     /// One bit per slot: 1 = marked reachable (Gray or Black in tri-color GC).
     mark_bits: Vec<u64>,
-    /// Per-slot GC tracing descriptor.
+    /// Per-slot GC tracing descriptor (16 bytes/slot).
     traces: Vec<SlotTrace>,
 }
 
-// SAFETY: `Span` is exclusively accessed while holding the heap `Mutex`.
+// SAFETY: `Span` is exclusively accessed while holding the heap `Mutex` OR by the single
+// active mutator OS thread holding exclusive checkout for the current `GC_CACHE_EPOCH` while
+// `GC_ALLOC_BLACK == false`.
 unsafe impl Send for Span {}
 
 impl Span {
@@ -311,6 +329,7 @@ impl Span {
             elem_size,
             capacity,
             next_free: 0,
+            cached_epoch: 0,
             free_list: Vec::new(),
             alloc_bits: vec![0; words],
             mark_bits: vec![0; words],
@@ -333,6 +352,7 @@ impl Span {
             elem_size: alloc_size,
             capacity: 1,
             next_free: 0,
+            cached_epoch: 0,
             free_list: Vec::new(),
             alloc_bits: vec![0],
             mark_bits: vec![0],
@@ -345,6 +365,7 @@ impl Span {
         !self.free_list.is_empty() || self.next_free < self.capacity
     }
 
+    #[inline]
     fn alloc_slot(&mut self, trace: SlotTrace, mark_black: bool) -> Option<*mut u8> {
         let slot = if let Some(reused) = self.free_list.pop() {
             reused
@@ -355,8 +376,8 @@ impl Span {
         } else {
             return None;
         };
-        let word = slot / 64;
-        let bit = 1u64 << (slot % 64);
+        let word = slot >> 6;
+        let bit = 1u64 << (slot & 63);
         self.alloc_bits[word] |= bit;
         if mark_black {
             self.mark_bits[word] |= bit;
@@ -385,25 +406,34 @@ impl Span {
         let base_addr = (self.base as usize) + slot * self.elem_size;
         match &self.traces[slot] {
             SlotTrace::NoPointers => None,
-            SlotTrace::Object { size, bitmap } => Some(GrayItem::SpanSlot {
+            SlotTrace::InlineObj { size, bitmap } => Some(GrayItem::SpanSlot {
                 base_addr,
                 trace: SlotTraceKind::Object {
-                    size: *size,
-                    bitmap: bitmap.clone(),
+                    size: *size as usize,
+                    bitmap: PtrBitmap::Inline(*bitmap),
                 },
             }),
-            SlotTrace::Array {
-                total_bytes,
-                elem_size,
-                elem_bitmap,
-            } => Some(GrayItem::SpanSlot {
-                base_addr,
-                trace: SlotTraceKind::Array {
-                    total_bytes: *total_bytes,
-                    elem_size: *elem_size,
-                    elem_bitmap: elem_bitmap.clone(),
-                },
-            }),
+            SlotTrace::Complex(c) => match &**c {
+                ComplexTrace::ExtObject { size, bitmap } => Some(GrayItem::SpanSlot {
+                    base_addr,
+                    trace: SlotTraceKind::Object {
+                        size: *size,
+                        bitmap: bitmap.clone(),
+                    },
+                }),
+                ComplexTrace::Array {
+                    total_bytes,
+                    elem_size,
+                    elem_bitmap,
+                } => Some(GrayItem::SpanSlot {
+                    base_addr,
+                    trace: SlotTraceKind::Array {
+                        total_bytes: *total_bytes,
+                        elem_size: *elem_size,
+                        elem_bitmap: elem_bitmap.clone(),
+                    },
+                }),
+            },
         }
     }
 
@@ -453,7 +483,9 @@ impl Drop for Span {
 
 pub(crate) struct Heap {
     next_span_id: u64,
-    classes: Vec<Vec<Span>>,
+    /// Small spans stored as `Box<Span>` so `*mut Span` addresses stay stable for TLS mcache.
+    #[allow(clippy::vec_box)]
+    classes: Vec<Vec<Box<Span>>>,
     large: HashMap<u64, Span>,
     /// Sorted by `base` address for O(log S) interior-pointer lookup.
     span_index: Vec<SpanRange>,
@@ -472,14 +504,72 @@ impl Heap {
         }
     }
 
+    #[inline]
     fn size_class_index(size: usize, align: usize) -> Option<usize> {
-        let needed = size.max(align).max(1);
-        SIZE_CLASSES.iter().position(|&c| c >= needed)
+        let n = size.max(align).max(1);
+        if n <= 32 {
+            // 1..=8 -> 0, 9..=16 -> 1, 17..=24 -> 2, 25..=32 -> 3
+            Some((n - 1) >> 3)
+        } else if n <= 128 {
+            if n <= 48 {
+                Some(4)
+            } else if n <= 64 {
+                Some(5)
+            } else if n <= 96 {
+                Some(6)
+            } else {
+                Some(7)
+            }
+        } else if n <= 512 {
+            if n <= 192 {
+                Some(8)
+            } else if n <= 256 {
+                Some(9)
+            } else if n <= 384 {
+                Some(10)
+            } else {
+                Some(11)
+            }
+        } else if n <= 1024 {
+            Some(12)
+        } else if n <= 2048 {
+            Some(13)
+        } else {
+            None
+        }
     }
 
     fn index_insert(&mut self, range: SpanRange) {
         let pos = self.span_index.partition_point(|r| r.base < range.base);
         self.span_index.insert(pos, range);
+    }
+
+    /// Checks out a small span with free slots for exclusive thread-local allocation during `epoch`.
+    fn checkout_small_span(&mut self, class_idx: usize, epoch: u64) -> *mut Span {
+        let elem_size = SIZE_CLASSES[class_idx];
+        let spans = &mut self.classes[class_idx];
+        for span in spans.iter_mut().rev() {
+            if span.cached_epoch != epoch && span.has_free_slot() {
+                span.cached_epoch = epoch;
+                return &mut **span as *mut Span;
+            }
+        }
+        let mut span = Box::new(Span::new_small(elem_size));
+        span.cached_epoch = epoch;
+        let base = span.base as usize;
+        let end = span.end;
+        let ptr = &mut *span as *mut Span;
+        let span_idx = spans.len();
+        spans.push(span);
+        self.index_insert(SpanRange {
+            base,
+            end,
+            loc: SpanLoc::Small {
+                class_idx,
+                span_idx,
+            },
+        });
+        ptr
     }
 
     fn alloc_with_trace(
@@ -489,15 +579,16 @@ impl Heap {
         trace: SlotTrace,
     ) -> (*mut u8, usize) {
         let mark_black = GC_ALLOC_BLACK.load(Ordering::Acquire);
+        let cur_epoch = GC_CACHE_EPOCH.load(Ordering::Relaxed);
         let actual_size;
         let ptr = if let Some(class_idx) = Self::size_class_index(size, align) {
             let elem_size = SIZE_CLASSES[class_idx];
             actual_size = elem_size;
             let spans = &mut self.classes[class_idx];
-            // Search from the end first (hot span), then any span with reclaimed free slots.
+            // Only allocate from spans NOT currently checked out to a TLS mcache.
             let mut free_span_idx = None;
             for (idx, span) in spans.iter().enumerate().rev() {
-                if span.has_free_slot() {
+                if span.cached_epoch != cur_epoch && span.has_free_slot() {
                     free_span_idx = Some(idx);
                     break;
                 }
@@ -507,7 +598,7 @@ impl Heap {
                     .alloc_slot(trace, mark_black)
                     .expect("span with free slot must allocate")
             } else {
-                let mut span = Span::new_small(elem_size);
+                let mut span = Box::new(Span::new_small(elem_size));
                 let base = span.base as usize;
                 let end = span.end;
                 let p = span
@@ -808,21 +899,193 @@ pub(crate) fn global_heap() -> &'static Mutex<Heap> {
     HEAP.get_or_init(|| Mutex::new(Heap::new()))
 }
 
+#[inline]
 fn trace_from_desc(size: usize, type_desc: *const MinkTypeDesc) -> SlotTrace {
     if type_desc.is_null() {
         return SlotTrace::NoPointers;
     }
     // SAFETY: Compiler emits valid static `MinkTypeDesc` records.
     let desc = unsafe { ptr::read_unaligned(type_desc) };
+    if desc.ext_bitmap_ptr.is_null() || desc.ext_bitmap_words == 0 {
+        if desc.ptr_bitmap == 0 {
+            return SlotTrace::NoPointers;
+        }
+        let eff_size = desc.size.max(size);
+        if let Ok(sz32) = u32::try_from(eff_size) {
+            return SlotTrace::InlineObj {
+                size: sz32,
+                bitmap: desc.ptr_bitmap,
+            };
+        }
+    }
     let bitmap = unsafe { PtrBitmap::from_desc(type_desc) };
     if !bitmap.has_pointers() {
         SlotTrace::NoPointers
     } else {
-        SlotTrace::Object {
+        SlotTrace::Complex(Box::new(ComplexTrace::ExtObject {
             size: desc.size.max(size),
             bitmap,
+        }))
+    }
+}
+
+const NUM_SIZE_CLASSES: usize = SIZE_CLASSES.len();
+const CACHE_FLUSH_BYTES: u64 = 4096;
+
+/// Thread-local Go-style `mcache` holding one exclusively checked-out small span per size class.
+///
+/// Active mutator threads allocate out of their checked-out span with ZERO locks and ZERO
+/// per-object global atomic RMWs while `GC_ALLOC_BLACK == false`. STW Phase 1 increments
+/// `GC_CACHE_EPOCH` while all mutators are paused, atomically invalidating all thread caches
+/// before GC marking or sweeping touches any span.
+struct LocalAllocCache {
+    epoch: u64,
+    spans: [*mut Span; NUM_SIZE_CLASSES],
+    pending_objs: u64,
+    pending_bytes: u64,
+}
+
+impl LocalAllocCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            spans: [ptr::null_mut(); NUM_SIZE_CLASSES],
+            pending_objs: 0,
+            pending_bytes: 0,
         }
     }
+
+    #[inline]
+    fn flush_counters(&mut self) {
+        if self.pending_bytes > 0 {
+            GC_LIVE_OBJECTS.fetch_add(self.pending_objs, Ordering::Relaxed);
+            GC_LIVE_BYTES.fetch_add(self.pending_bytes, Ordering::Relaxed);
+            self.pending_objs = 0;
+            self.pending_bytes = 0;
+            gc::maybe_trigger_gc_on_alloc();
+        }
+    }
+}
+
+impl Drop for LocalAllocCache {
+    fn drop(&mut self) {
+        if self.pending_bytes > 0 {
+            GC_LIVE_OBJECTS.fetch_add(self.pending_objs, Ordering::Relaxed);
+            GC_LIVE_BYTES.fetch_add(self.pending_bytes, Ordering::Relaxed);
+            self.pending_objs = 0;
+            self.pending_bytes = 0;
+        }
+        let cur_epoch = GC_CACHE_EPOCH.load(Ordering::Acquire);
+        if self.epoch == cur_epoch
+            && self.spans.iter().any(|p| !p.is_null())
+            && let Ok(_heap) = global_heap().lock()
+        {
+            let recheck = GC_CACHE_EPOCH.load(Ordering::Acquire);
+            if self.epoch == recheck {
+                for &span_ptr in &self.spans {
+                    if !span_ptr.is_null() {
+                        // SAFETY: Holding `HEAP` lock and `epoch` matches, so this thread
+                        // still owns `span_ptr`'s checkout; releasing it returns unused slots.
+                        unsafe {
+                            if (*span_ptr).cached_epoch == self.epoch {
+                                (*span_ptr).cached_epoch = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_ALLOC_CACHE: RefCell<LocalAllocCache> = const { RefCell::new(LocalAllocCache::new()) };
+}
+
+/// Lock-free thread-local small-object allocation fast path.
+/// Returns `Some(ptr)` on success or `None` to fall back to the locked heap path.
+#[inline]
+fn try_alloc_tls_fast(class_idx: usize, trace: &mut Option<SlotTrace>) -> Option<*mut u8> {
+    if !gc::is_mutator_active_fast() || GC_ALLOC_BLACK.load(Ordering::Acquire) {
+        return None;
+    }
+    let cur_epoch = GC_CACHE_EPOCH.load(Ordering::Relaxed);
+    let mut need_refill = false;
+    let fast_res = TLS_ALLOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != cur_epoch {
+            cache.spans = [ptr::null_mut(); NUM_SIZE_CLASSES];
+            cache.epoch = cur_epoch;
+            cache.pending_objs = 0;
+            cache.pending_bytes = 0;
+        }
+        let span_ptr = cache.spans[class_idx];
+        if !span_ptr.is_null() {
+            // SAFETY: Thread is an active mutator, `GC_ALLOC_BLACK == false`, and `span_ptr`
+            // was checked out exclusively for `cur_epoch` (cannot change until STW).
+            let span = unsafe { &mut *span_ptr };
+            if span.has_free_slot() {
+                let p = span
+                    .alloc_slot(trace.take().expect("trace present"), false)
+                    .expect("span with free slot must allocate");
+                let elem_size = span.elem_size;
+                THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                THREAD_BYTES_ALLOCATED.with(|b| b.set(b.get() + elem_size as u64));
+                cache.pending_objs += 1;
+                cache.pending_bytes += elem_size as u64;
+                if cache.pending_bytes >= CACHE_FLUSH_BYTES {
+                    cache.flush_counters();
+                }
+                return Some(p);
+            }
+            cache.spans[class_idx] = ptr::null_mut();
+        }
+        cache.flush_counters();
+        need_refill = true;
+        None
+    });
+
+    if fast_res.is_some() || !need_refill {
+        return fast_res;
+    }
+
+    // Refill `class_idx` under `HEAP` lock (amortized over ~250–8000 allocations per 64 KiB span).
+    if GC_ALLOC_BLACK.load(Ordering::Acquire) {
+        return None;
+    }
+    let (span_ptr, checked_epoch) = {
+        let mut heap = global_heap().lock().expect("mink heap lock poisoned");
+        if GC_ALLOC_BLACK.load(Ordering::Acquire) {
+            return None;
+        }
+        let ep = GC_CACHE_EPOCH.load(Ordering::Relaxed);
+        (heap.checkout_small_span(class_idx, ep), ep)
+    };
+
+    TLS_ALLOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != checked_epoch {
+            cache.spans = [ptr::null_mut(); NUM_SIZE_CLASSES];
+            cache.epoch = checked_epoch;
+            cache.pending_objs = 0;
+            cache.pending_bytes = 0;
+        }
+        cache.spans[class_idx] = span_ptr;
+        // SAFETY: Freshly checked-out non-empty span for `checked_epoch` while active mutator.
+        let span = unsafe { &mut *span_ptr };
+        let p = span
+            .alloc_slot(trace.take().unwrap(), false)
+            .expect("checked-out span must have free slot");
+        let elem_size = span.elem_size;
+        THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+        THREAD_BYTES_ALLOCATED.with(|b| b.set(b.get() + elem_size as u64));
+        cache.pending_objs += 1;
+        cache.pending_bytes += elem_size as u64;
+        if cache.pending_bytes >= CACHE_FLUSH_BYTES {
+            cache.flush_counters();
+        }
+        Some(p)
+    })
 }
 
 /// Allocates zeroed GC-managed memory from the Mink segregated span heap.
@@ -833,10 +1096,15 @@ pub extern "C" fn mink_rt_alloc(
     align: usize,
     type_desc: *const MinkTypeDesc,
 ) -> *mut u8 {
+    let mut trace = Some(trace_from_desc(size, type_desc));
+    if let Some(class_idx) = Heap::size_class_index(size, align)
+        && let Some(ptr) = try_alloc_tls_fast(class_idx, &mut trace)
+    {
+        return ptr;
+    }
     gc::maybe_trigger_gc_on_alloc();
-    let trace = trace_from_desc(size, type_desc);
     let mut heap = global_heap().lock().expect("mink heap lock poisoned");
-    let (ptr, _) = heap.alloc_with_trace(size, align, trace);
+    let (ptr, _) = heap.alloc_with_trace(size, align, trace.expect("trace still present"));
     ptr
 }
 
@@ -848,18 +1116,23 @@ pub(crate) fn alloc_array_bytes(
     elem_size: usize,
     elem_bitmap: PtrBitmap,
 ) -> *mut u8 {
-    gc::maybe_trigger_gc_on_alloc();
-    let trace = if !elem_bitmap.has_pointers() {
+    let mut trace = Some(if !elem_bitmap.has_pointers() {
         SlotTrace::NoPointers
     } else {
-        SlotTrace::Array {
+        SlotTrace::Complex(Box::new(ComplexTrace::Array {
             total_bytes,
             elem_size,
             elem_bitmap,
-        }
-    };
+        }))
+    });
+    if let Some(class_idx) = Heap::size_class_index(total_bytes, align)
+        && let Some(ptr) = try_alloc_tls_fast(class_idx, &mut trace)
+    {
+        return ptr;
+    }
+    gc::maybe_trigger_gc_on_alloc();
     let mut heap = global_heap().lock().expect("mink heap lock poisoned");
-    let (ptr, _) = heap.alloc_with_trace(total_bytes, align, trace);
+    let (ptr, _) = heap.alloc_with_trace(total_bytes, align, trace.expect("trace still present"));
     ptr
 }
 

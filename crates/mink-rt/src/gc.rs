@@ -7,7 +7,7 @@
 //! 3. `MUTATORS`, `EXTERNAL_ROOTS`, `GLOBAL_ROOTS` (leaf registries; never acquired while holding each other, `HEAP`, or `GRAY_QUEUE`)
 //! 4. `HEAP` and `GRAY_QUEUE` are NEVER held simultaneously.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -15,9 +15,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use crate::heap::{
-    CustomTraceEntry, GC_ALLOC_BLACK, GC_COLLECTIONS, GC_LIVE_BYTES, GC_MARK_ACTIVE,
-    GC_MIN_THRESHOLD, GC_NEXT_THRESHOLD, GC_PERCENT, GC_WB_SHADES, GrayItem, MinkTypeDesc,
-    PtrBitmap, global_heap, trace_desc,
+    CustomTraceEntry, GC_ALLOC_BLACK, GC_CACHE_EPOCH, GC_COLLECTIONS, GC_LIVE_BYTES,
+    GC_MARK_ACTIVE, GC_MIN_THRESHOLD, GC_NEXT_THRESHOLD, GC_PERCENT, GC_WB_SHADES, GrayItem,
+    MinkTypeDesc, PtrBitmap, global_heap, trace_desc,
 };
 use crate::sched;
 
@@ -290,12 +290,20 @@ impl Drop for ThreadGcLocal {
 
 thread_local! {
     static TLS_MUTATOR: RefCell<Option<ThreadGcLocal>> = const { RefCell::new(None) };
+    static TLS_FAST_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TLS_FAST_ROOT_TOP: Cell<*const AtomicPtr<MinkGcFrame>> = const { Cell::new(ptr::null()) };
+    static TLS_FAST_FRAME_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TLS_FAST_HAS_INACTIVE_FRAMES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Unregisters the calling OS thread's GC mutator state immediately (used before temporary
 /// syscall-compensating `M` worker threads exit so `MUTATORS` never leaks).
 #[inline(never)]
 pub(crate) fn unregister_current_thread_mutator() {
+    TLS_FAST_ACTIVE.with(|c| c.set(false));
+    TLS_FAST_ROOT_TOP.with(|c| c.set(ptr::null()));
+    TLS_FAST_FRAME_DEPTH.with(|c| c.set(0));
+    TLS_FAST_HAS_INACTIVE_FRAMES.with(|c| c.set(false));
     let local = TLS_MUTATOR.with(|cell| cell.borrow_mut().take());
     drop(local);
 }
@@ -307,6 +315,7 @@ fn with_tls_mutator<R>(f: impl FnOnce(&mut ThreadGcLocal) -> R) -> R {
             let state = Arc::new(MutatorState {
                 root_top: AtomicPtr::new(ptr::null_mut()),
             });
+            TLS_FAST_ROOT_TOP.with(|c| c.set(&raw const state.root_top));
             mutators_list()
                 .lock()
                 .expect("mutators lock poisoned")
@@ -328,12 +337,17 @@ fn with_tls_mutator<R>(f: impl FnOnce(&mut ThreadGcLocal) -> R) -> R {
 /// Waits if a stop-the-world GC pause is currently in progress.
 #[inline(never)]
 pub(crate) fn enter_mutator() {
+    if TLS_FAST_ACTIVE.with(Cell::get) {
+        return;
+    }
     with_tls_mutator(|tls| {
         if tls.active {
+            TLS_FAST_ACTIVE.with(|c| c.set(true));
             return;
         }
         enter_mutator_counter();
         tls.active = true;
+        TLS_FAST_ACTIVE.with(|c| c.set(true));
     });
 }
 
@@ -342,11 +356,16 @@ pub(crate) fn enter_mutator() {
 /// Its registered `root_top` remains valid and IS scanned if a GC runs while paused.
 #[inline(never)]
 pub(crate) fn leave_mutator() {
+    if !TLS_FAST_ACTIVE.with(Cell::get) {
+        return;
+    }
     with_tls_mutator(|tls| {
         if !tls.active {
+            TLS_FAST_ACTIVE.with(|c| c.set(false));
             return;
         }
         tls.active = false;
+        TLS_FAST_ACTIVE.with(|c| c.set(false));
         leave_mutator_counter();
     });
 }
@@ -354,19 +373,37 @@ pub(crate) fn leave_mutator() {
 /// Returns whether the calling thread is currently marked as an active mutator.
 #[inline(never)]
 pub(crate) fn is_mutator_active() -> bool {
-    with_tls_mutator(|tls| tls.active)
+    TLS_FAST_ACTIVE.with(Cell::get)
+}
+
+/// Inline-eligible fast check for internal `mink-rt` callers that do not migrate across `M`s
+/// while holding the result (e.g. `mink_rt_alloc` fast path).
+#[inline]
+pub(crate) fn is_mutator_active_fast() -> bool {
+    TLS_FAST_ACTIVE.with(Cell::get)
 }
 
 /// Swaps the current thread's `MinkGcFrame` root chain head (used on goroutine context switch).
 #[inline(never)]
 pub(crate) fn swap_root_top(new_top: *mut MinkGcFrame) -> *mut MinkGcFrame {
+    let fast_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
+    if !fast_ptr.is_null() {
+        // SAFETY: `fast_ptr` points to the live `Arc<MutatorState>::root_top` for this thread.
+        return unsafe { (*fast_ptr).swap(new_top, Ordering::AcqRel) };
+    }
     with_tls_mutator(|tls| tls.state.root_top.swap(new_top, Ordering::AcqRel))
 }
 
 /// Captures the current thread's `(root_top, frame_depth)` for panic-unwind frame restoration.
 #[inline(never)]
 pub(crate) fn current_root_state() -> (*mut MinkGcFrame, usize) {
-    with_tls_mutator(|tls| (tls.state.root_top.load(Ordering::Acquire), tls.frame_depth))
+    let depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
+    let fast_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
+    if !fast_ptr.is_null() {
+        // SAFETY: `fast_ptr` points to the live `Arc<MutatorState>::root_top` for this thread.
+        return (unsafe { (*fast_ptr).load(Ordering::Acquire) }, depth);
+    }
+    with_tls_mutator(|tls| (tls.state.root_top.load(Ordering::Acquire), depth))
 }
 
 /// Enters a re-entrant outer GC mutator scope for the calling OS thread (used by AOT `main`
@@ -401,7 +438,9 @@ pub extern "C" fn mink_rt_gc_enter_mutator() {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mink_rt_gc_leave_mutator() {
+    let cur_frame_depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
     let should_leave = with_tls_mutator(|tls| {
+        tls.frame_depth = cur_frame_depth;
         if tls.mutator_scope_depth == 0 {
             return false;
         }
@@ -415,7 +454,7 @@ pub extern "C" fn mink_rt_gc_leave_mutator() {
         };
         tls.active
             && ((entered_from_inactive && sched::is_in_syscall())
-                || (depth == 0 && tls.frame_depth == 0 && !sched::is_on_goroutine()))
+                || (depth == 0 && cur_frame_depth == 0 && !sched::is_on_goroutine()))
     });
     if should_leave {
         leave_mutator();
@@ -490,6 +529,7 @@ impl Drop for ActiveMutatorGuard {
 /// Restores the current thread's `(root_top, frame_depth)` after a panic unwinds inner frames.
 #[inline(never)]
 pub(crate) fn restore_root_state(root_top: *mut MinkGcFrame, frame_depth: usize) {
+    TLS_FAST_FRAME_DEPTH.with(|c| c.set(frame_depth));
     let should_leave = with_tls_mutator(|tls| {
         tls.state.root_top.store(root_top, Ordering::Release);
         tls.frame_depth = frame_depth;
@@ -502,6 +542,7 @@ pub(crate) fn restore_root_state(root_top: *mut MinkGcFrame, frame_depth: usize)
             tls.frame_entered_depths.pop();
             entered_from_inactive = true;
         }
+        TLS_FAST_HAS_INACTIVE_FRAMES.with(|c| c.set(!tls.frame_entered_depths.is_empty()));
         tls.active
             && ((entered_from_inactive && sched::is_in_syscall())
                 || (frame_depth == 0 && tls.mutator_scope_depth == 0 && !sched::is_on_goroutine()))
@@ -518,6 +559,21 @@ pub(crate) fn restore_root_state(root_top: *mut MinkGcFrame, frame_depth: usize)
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn mink_rt_gc_push_frame(frame: *mut MinkGcFrame) {
+    if TLS_FAST_ACTIVE.with(Cell::get) {
+        let root_top_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
+        if !root_top_ptr.is_null() {
+            // SAFETY: `root_top_ptr` points to this thread's live `Arc<MutatorState>::root_top`,
+            // and `frame` is a valid writable stack frame header.
+            let root_top = unsafe { &*root_top_ptr };
+            let prev = root_top.load(Ordering::Relaxed);
+            unsafe {
+                (*frame).prev = prev;
+            }
+            root_top.store(frame, Ordering::Release);
+            TLS_FAST_FRAME_DEPTH.with(|c| c.set(c.get() + 1));
+            return;
+        }
+    }
     let should_enter = with_tls_mutator(|tls| {
         let prev = tls.state.root_top.load(Ordering::Relaxed);
         // SAFETY: `frame` is a valid writable stack frame header.
@@ -525,10 +581,12 @@ pub unsafe extern "C" fn mink_rt_gc_push_frame(frame: *mut MinkGcFrame) {
             (*frame).prev = prev;
         }
         tls.state.root_top.store(frame, Ordering::Release);
-        let depth = tls.frame_depth;
+        let depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
+        TLS_FAST_FRAME_DEPTH.with(|c| c.set(depth + 1));
         tls.frame_depth = depth + 1;
         if !tls.active {
             tls.frame_entered_depths.push(depth);
+            TLS_FAST_HAS_INACTIVE_FRAMES.with(|c| c.set(true));
             true
         } else {
             false
@@ -543,6 +601,23 @@ pub unsafe extern "C" fn mink_rt_gc_push_frame(frame: *mut MinkGcFrame) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mink_rt_gc_pop_frame() {
+    if TLS_FAST_ACTIVE.with(Cell::get) && !TLS_FAST_HAS_INACTIVE_FRAMES.with(Cell::get) {
+        let depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
+        if depth > 1 {
+            let root_top_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
+            if !root_top_ptr.is_null() {
+                // SAFETY: `root_top_ptr` points to this thread's live `Arc<MutatorState>::root_top`.
+                let root_top = unsafe { &*root_top_ptr };
+                let top = root_top.load(Ordering::Relaxed);
+                if !top.is_null() {
+                    let prev = unsafe { (*top).prev };
+                    root_top.store(prev, Ordering::Release);
+                }
+                TLS_FAST_FRAME_DEPTH.with(|c| c.set(depth - 1));
+                return;
+            }
+        }
+    }
     let should_leave = with_tls_mutator(|tls| {
         // Always unlink `root_top` FIRST (a goroutine migrated across Ms may pop a live
         // frame on a worker thread whose local `frame_depth == 0`).
@@ -552,13 +627,17 @@ pub extern "C" fn mink_rt_gc_pop_frame() {
             let prev = unsafe { (*top).prev };
             tls.state.root_top.store(prev, Ordering::Release);
         }
-        if tls.frame_depth == 0 {
+        let cur_depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
+        if cur_depth == 0 {
+            tls.frame_depth = 0;
             return false;
         }
-        let depth = tls.frame_depth - 1;
+        let depth = cur_depth - 1;
+        TLS_FAST_FRAME_DEPTH.with(|c| c.set(depth));
         tls.frame_depth = depth;
         let entered_from_inactive = if tls.frame_entered_depths.last() == Some(&depth) {
             tls.frame_entered_depths.pop();
+            TLS_FAST_HAS_INACTIVE_FRAMES.with(|c| c.set(!tls.frame_entered_depths.is_empty()));
             true
         } else {
             false
@@ -879,16 +958,16 @@ fn scan_frame_chain(mut frame: *mut MinkGcFrame, out_ptrs: &mut Vec<usize>) {
 /// Drains the gray worklist in small batches so mutators can allocate and mutate
 /// concurrently during the concurrent mark phase.
 fn drain_gray_worklist_concurrent() {
-    let mut batch: Vec<GrayItem> = Vec::with_capacity(64);
+    let mut batch: Vec<GrayItem> = Vec::with_capacity(512);
     let mut custom_traces: Vec<CustomTraceEntry> = Vec::with_capacity(16);
-    let mut child_ptrs: Vec<usize> = Vec::with_capacity(128);
-    let mut new_grays: Vec<GrayItem> = Vec::with_capacity(64);
+    let mut child_ptrs: Vec<usize> = Vec::with_capacity(1024);
+    let mut new_grays: Vec<GrayItem> = Vec::with_capacity(512);
 
     loop {
         batch.clear();
         {
             let mut q = gray_queue().lock().expect("gray queue lock poisoned");
-            let take = q.len().min(64);
+            let take = q.len().min(512);
             if take == 0 {
                 break;
             }
@@ -999,6 +1078,7 @@ fn run_gc_cycle() {
     {
         let mut heap = global_heap().lock().expect("mink heap lock poisoned");
         heap.clear_all_marks();
+        GC_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
         GC_ALLOC_BLACK.store(true, Ordering::SeqCst);
         GC_MARK_ACTIVE.store(true, Ordering::SeqCst);
         for &addr in &root_ptrs {

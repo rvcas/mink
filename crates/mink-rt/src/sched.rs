@@ -425,6 +425,8 @@ pub(crate) struct Goroutine {
     gc_root_top: *mut MinkGcFrame,
     /// Saved per-goroutine panic/recover state whenever this `G` is NOT executing on an `M`.
     panic_state: PanicState,
+    /// Index of this `Goroutine` inside `ALL_GOROUTINES` (maintained under its mutex for O(1) removal).
+    all_idx: usize,
     status: AtomicU8,
 }
 
@@ -450,6 +452,10 @@ struct GPtr(*mut Goroutine);
 
 unsafe impl Send for GPtr {}
 
+const LOCAL_GFREE_CAP: usize = 64;
+const GFREE_BATCH: usize = 32;
+const MAX_GLOBAL_GFREE: usize = 16384;
+
 /// Action executed on `M`'s OS stack immediately after a `G` yields off its own stack.
 type ParkCallback = Box<dyn FnOnce(*mut Goroutine) + Send>;
 
@@ -469,6 +475,8 @@ struct MachineTls {
     current_g: *mut Goroutine,
     yield_action: YieldAction,
     rng_state: u64,
+    /// Lock-free per-`M` cache of finished `Goroutine` structs + warm stacks (Go's `p.gFree`).
+    gfree: Vec<GPtr>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -541,6 +549,8 @@ impl WakeState {
 struct Scheduler {
     processors: Vec<Processor>,
     global_runq: Mutex<VecDeque<GPtr>>,
+    /// Global overflow pool of recycled `Dead` goroutines + warm stacks (bounded by `MAX_GLOBAL_GFREE`).
+    global_gfree: Mutex<Vec<GPtr>>,
     wake_state: Mutex<WakeState>,
     wake_cv: Condvar,
     signal_seq: AtomicU64,
@@ -646,6 +656,7 @@ fn init_scheduler() -> Scheduler {
     Scheduler {
         processors,
         global_runq: Mutex::new(VecDeque::new()),
+        global_gfree: Mutex::new(Vec::new()),
         wake_state: Mutex::new(WakeState {
             idle_ps: (0..max_p).rev().collect(),
             total_m: 0,
@@ -1270,6 +1281,95 @@ extern "C" fn goroutine_entry_trampoline() -> ! {
     finish_current_goroutine();
 }
 
+/// Attempts to pop a recycled `Dead` goroutine (with warm stack) from the calling `M`'s local
+/// `gfree` cache, refilling in batches from `sched.global_gfree` when empty.
+fn acquire_recycled_g(sched: &Scheduler) -> Option<*mut Goroutine> {
+    // 1. Lock-free pop from local M gfree cache (when called from a worker M).
+    let local_hit = TLS_MACHINE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let m = opt.as_mut()?;
+        m.gfree.pop().map(|GPtr(p)| p)
+    });
+    if local_hit.is_some() {
+        return local_hit;
+    }
+
+    // 2. Batch-refill from global gfree pool.
+    let mut batch = Vec::new();
+    let on_m = TLS_MACHINE.with(|cell| cell.borrow().is_some());
+    {
+        let mut global = sched.global_gfree.lock().expect("global gfree poisoned");
+        let want = if on_m { GFREE_BATCH } else { 1 };
+        let take = global.len().min(want);
+        if take == 0 {
+            return None;
+        }
+        let start = global.len() - take;
+        batch.extend(global.drain(start..));
+    }
+    let GPtr(first) = batch.pop()?;
+    if !batch.is_empty() {
+        TLS_MACHINE.with(|cell| {
+            if let Some(m) = cell.borrow_mut().as_mut() {
+                m.gfree.extend(batch);
+            }
+        });
+    }
+    Some(first)
+}
+
+/// Removes a batch of dead overflow goroutines from `ALL_GOROUTINES` in O(1) each and drops them
+/// (returning their guarded stacks to `StackPool` outside the `ALL_GOROUTINES` lock).
+fn drop_dead_goroutines(mut dead: Vec<GPtr>) {
+    if dead.is_empty() {
+        return;
+    }
+    {
+        let mut all = all_goroutines()
+            .lock()
+            .expect("all_goroutines lock poisoned");
+        for &GPtr(g_ptr) in &dead {
+            // SAFETY: Under `ALL_GOROUTINES` lock, `g_ptr` is uniquely owned and `Dead`.
+            let idx = unsafe { (*g_ptr).all_idx };
+            if idx < all.len() && all[idx].0 == g_ptr {
+                all.swap_remove(idx);
+                if idx < all.len() {
+                    let moved = all[idx].0;
+                    unsafe { (*moved).all_idx = idx };
+                }
+            } else if let Some(pos) = all.iter().position(|x| x.0 == g_ptr) {
+                all.swap_remove(pos);
+                if pos < all.len() {
+                    let moved = all[pos].0;
+                    unsafe { (*moved).all_idx = pos };
+                }
+            }
+        }
+    }
+    for GPtr(g_ptr) in dead.drain(..) {
+        // SAFETY: `g_ptr` is dead, off-stack, and removed from `ALL_GOROUTINES`.
+        unsafe {
+            let _ = Box::from_raw(g_ptr);
+        }
+    }
+}
+
+/// Returns a batch of dead recycled goroutines to `sched.global_gfree` up to `MAX_GLOBAL_GFREE`,
+/// dropping any overflow outside the global pool lock.
+fn flush_to_global_gfree(sched: &Scheduler, mut batch: Vec<GPtr>) {
+    if batch.is_empty() {
+        return;
+    }
+    let excess = {
+        let mut global = sched.global_gfree.lock().expect("global gfree poisoned");
+        let avail = MAX_GLOBAL_GFREE.saturating_sub(global.len());
+        let keep = batch.len().min(avail);
+        global.extend(batch.drain(..keep));
+        batch
+    };
+    drop_dead_goroutines(excess);
+}
+
 /// Spawns a new Mink goroutine (`go fn(args...)`) onto the M:N work-stealing scheduler.
 ///
 /// `entry` is a compiler-generated thunk taking `arg_ptr` (a GC-heap-allocated struct containing
@@ -1277,33 +1377,62 @@ extern "C" fn goroutine_entry_trampoline() -> ! {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut u8) {
-    let _ = get_scheduler();
+    let sched = get_scheduler();
     let id = NEXT_G_ID.fetch_add(1, Ordering::Relaxed);
-    let stack = GStack::new();
-    let ctx =
-        CpuContext::init_for_goroutine(&stack, goroutine_entry_trampoline as *const () as usize);
+    let trace_id = panic::current_trace_capture_id();
 
-    let g = Box::new(Goroutine {
-        id,
-        ctx,
-        stack,
-        entry,
-        arg_ptr,
-        gc_root_top: ptr::null_mut(),
-        panic_state: PanicState {
-            trace_capture_id: panic::current_trace_capture_id(),
-            ..PanicState::default()
-        },
-        status: AtomicU8::new(GStatus::Runnable as u8),
-    });
-    let g_ptr = Box::into_raw(g);
+    let g_ptr = if let Some(recycled) = acquire_recycled_g(sched) {
+        // SAFETY: `recycled` is uniquely owned and in `GStatus::Dead` (skipped by STW GC)
+        // until `schedule_goroutine` publishes `GStatus::Runnable` with Release ordering.
+        unsafe {
+            let g = &mut *recycled;
+            g.id = id;
+            g.ctx = CpuContext::init_for_goroutine(
+                &g.stack,
+                goroutine_entry_trampoline as *const () as usize,
+            );
+            g.entry = entry;
+            g.arg_ptr = arg_ptr;
+            g.gc_root_top = ptr::null_mut();
+            g.panic_state = PanicState {
+                trace_capture_id: trace_id,
+                ..PanicState::default()
+            };
+        }
+        crate::stack::record_cached_stack_reused();
+        recycled
+    } else {
+        let stack = GStack::new();
+        let ctx = CpuContext::init_for_goroutine(
+            &stack,
+            goroutine_entry_trampoline as *const () as usize,
+        );
+        let g = Box::new(Goroutine {
+            id,
+            ctx,
+            stack,
+            entry,
+            arg_ptr,
+            gc_root_top: ptr::null_mut(),
+            panic_state: PanicState {
+                trace_capture_id: trace_id,
+                ..PanicState::default()
+            },
+            all_idx: 0,
+            status: AtomicU8::new(GStatus::Dead as u8),
+        });
+        let ptr = Box::into_raw(g);
+        {
+            let mut all = all_goroutines()
+                .lock()
+                .expect("all_goroutines lock poisoned");
+            let idx = all.len();
+            unsafe { (*ptr).all_idx = idx };
+            all.push(GPtr(ptr));
+        }
+        ptr
+    };
 
-    {
-        let mut all = all_goroutines()
-            .lock()
-            .expect("all_goroutines lock poisoned");
-        all.push(GPtr(g_ptr));
-    }
     TOTAL_SPAWNED.fetch_add(1, Ordering::Relaxed);
     schedule_goroutine(g_ptr);
 }
@@ -1546,6 +1675,7 @@ fn worker_loop(initial_p: usize) {
             yield_action: YieldAction::None,
             rng_state: 0x9e37_79b9_7f4a_7c15u64
                 ^ ((initial_p as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+            gfree: Vec::with_capacity(LOCAL_GFREE_CAP),
         });
     });
 
@@ -1576,6 +1706,21 @@ fn worker_loop(initial_p: usize) {
         });
 
         if next_g.is_none() {
+            // Queue is currently empty — flush any thread-local `gfree` goroutines to
+            // `global_gfree` before spinning/parking so other threads (including non-M callers
+            // like JIT `main`) immediately reuse warm stacks instead of allocating fresh ones.
+            let local_free = TLS_MACHINE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let m = opt.as_mut().unwrap();
+                if m.gfree.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut m.gfree)
+                }
+            });
+            if !local_free.is_empty() {
+                flush_to_global_gfree(sched, local_free);
+            }
             // Brief Go-style spin before paying a kernel condvar park so rapid channel handoffs
             // stay cache-local on `p.runnext` without kernel futex wake/sleep thrashing.
             // Defer stealing sibling `runnext` slots to later spin passes so the producing `M`
@@ -1674,26 +1819,37 @@ fn worker_loop(initial_p: usize) {
                 on_park(g_ptr, ctx);
             }
             YieldAction::Finish => {
-                {
-                    let mut all = all_goroutines()
-                        .lock()
-                        .expect("all_goroutines lock poisoned");
-                    if let Some(pos) = all.iter().position(|x| x.0 == g_ptr) {
-                        all.swap_remove(pos);
-                    }
-                }
-                // SAFETY: `g_ptr` is dead, off-stack, and removed from `ALL_GOROUTINES`.
+                // Clear `arg_ptr` so GC never retains dead argument packs; `status` is already `Dead`.
                 unsafe {
-                    let _ = Box::from_raw(g_ptr);
+                    (*g_ptr).arg_ptr = ptr::null_mut();
+                }
+                crate::stack::record_cached_stack_returned();
+                let mut spill = Vec::new();
+                TLS_MACHINE.with(|cell| {
+                    let mut opt = cell.borrow_mut();
+                    let m = opt.as_mut().unwrap();
+                    m.gfree.push(GPtr(g_ptr));
+                    if m.gfree.len() > LOCAL_GFREE_CAP {
+                        let keep = m.gfree.len() - GFREE_BATCH;
+                        spill.extend(m.gfree.drain(keep..));
+                    }
+                });
+                if !spill.is_empty() {
+                    flush_to_global_gfree(sched, spill);
                 }
             }
         }
     }
 
-    // Retiring temporary extra `M` worker: clear TLS and unregister from GC `MUTATORS`.
-    TLS_MACHINE.with(|cell| {
-        *cell.borrow_mut() = None;
+    // Retiring temporary extra `M` worker: return any cached goroutines to `global_gfree`,
+    // drop overflow cleanly, and unregister from GC `MUTATORS`.
+    let leftover = TLS_MACHINE.with(|cell| {
+        cell.borrow_mut()
+            .take()
+            .map(|m| m.gfree)
+            .unwrap_or_default()
     });
+    flush_to_global_gfree(sched, leftover);
     gc::unregister_current_thread_mutator();
 }
 
