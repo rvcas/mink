@@ -946,9 +946,12 @@ fn aot_cross_format_dwarf_coff_macho_and_debug_info_off() {
             !calls.iter().any(|s| s == "mink_rt_register_debug_table"),
             "debug_info=false must not emit mink_rt_register_debug_table: {calls:?}"
         );
-        // Positive control: C `main` still calls `mink_rt_init_args` and `mink_fn_main`.
+        // Positive control: C `main` still calls `mink_rt_init_args` and `mink_rt_run_main`,
+        // and `__mink_main_thunk` calls `mink_fn_main`.
         assert!(calls.iter().any(|s| s == "mink_rt_init_args"));
-        assert!(calls.iter().any(|s| s == "mink_fn_main"));
+        assert!(calls.iter().any(|s| s == "mink_rt_run_main"));
+        let thunk_calls = object_fn_reloc_symbols(&obj_file, "__mink_main_thunk");
+        assert!(thunk_calls.iter().any(|s| s == "mink_fn_main"));
     }
 }
 
@@ -987,7 +990,7 @@ fn aot_c_main_debug_table_relocation_order_and_staticlib_link() {
     let fmt = obj_file.format();
 
     // Verify exact C `main` relocation order:
-    // init_args < register_debug_table < enter_mutator < pkg_init < mink_fn_main < leave_mutator < flush_stdio
+    // init_args < register_debug_table < __mink_main_thunk < mink_rt_run_main < flush_stdio
     let calls = object_fn_reloc_symbols(&obj_file, "main");
     let pos = |target: &str| {
         calls
@@ -997,20 +1000,27 @@ fn aot_c_main_debug_table_relocation_order_and_staticlib_link() {
     };
     let p_init = pos("mink_rt_init_args");
     let p_reg_dbg = pos("mink_rt_register_debug_table");
-    let p_enter = pos("mink_rt_gc_enter_mutator");
-    let p_pkg_init = pos("mink_pkg_init");
-    let p_user_main = pos("mink_fn_main");
-    let p_leave = pos("mink_rt_gc_leave_mutator");
+    let p_thunk = pos("__mink_main_thunk");
+    let p_run_main = pos("mink_rt_run_main");
     let p_flush = pos("mink_rt_flush_stdio");
 
     assert!(
-        p_init < p_reg_dbg
-            && p_reg_dbg < p_enter
-            && p_enter < p_pkg_init
-            && p_pkg_init < p_user_main
-            && p_user_main < p_leave
-            && p_leave < p_flush,
+        p_init < p_reg_dbg && p_reg_dbg < p_thunk && p_thunk < p_run_main && p_run_main < p_flush,
         "unexpected C `main` call ordering: {calls:?}"
+    );
+
+    let thunk_calls = object_fn_reloc_symbols(&obj_file, "__mink_main_thunk");
+    let tpos = |target: &str| {
+        thunk_calls
+            .iter()
+            .position(|s| s == target)
+            .unwrap_or_else(|| {
+                panic!("expected `{target}` in `__mink_main_thunk` relocs: {thunk_calls:?}")
+            })
+    };
+    assert!(
+        tpos("mink_pkg_init") < tpos("mink_fn_main"),
+        "expected `mink_pkg_init` before `mink_fn_main` in `__mink_main_thunk`: {thunk_calls:?}"
     );
 
     // Verify pure data symbols reside in `.rodata` and relocated tables in `.data.rel.ro`.

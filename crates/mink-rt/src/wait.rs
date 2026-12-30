@@ -10,7 +10,14 @@ use crate::sched::{self, Goroutine};
 
 /// Synchronization primitive used when an external (non-goroutine) OS thread blocks
 /// on a channel, `select`, or netpoller operation.
-pub(crate) type OsWaitSync = Arc<(Mutex<bool>, Condvar)>;
+pub(crate) struct OsWaitState {
+    done: AtomicBool,
+    sleeping: AtomicBool,
+    lock: Mutex<bool>,
+    cv: Condvar,
+}
+
+pub(crate) type OsWaitSync = Arc<OsWaitState>;
 
 enum WaiterKind {
     Goroutine(*mut Goroutine),
@@ -39,7 +46,12 @@ impl WaitToken {
     }
 
     pub(crate) fn new_os_thread() -> (Self, OsWaitSync) {
-        let sync = Arc::new((Mutex::new(false), Condvar::new()));
+        let sync = Arc::new(OsWaitState {
+            done: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            lock: Mutex::new(false),
+            cv: Condvar::new(),
+        });
         let tok = Self {
             claimed: AtomicBool::new(false),
             kind: WaiterKind::OsThread(Arc::clone(&sync)),
@@ -74,12 +86,16 @@ impl WaitToken {
     #[inline(never)]
     pub(crate) fn wake_claimed(&self) {
         match &self.kind {
-            WaiterKind::Goroutine(g) => sched::schedule_goroutine(*g),
+            WaiterKind::Goroutine(g) => sched::schedule_goroutine_next(*g),
             WaiterKind::OsThread(sync) => {
-                let (lock, cv) = &**sync;
-                let mut done = lock.lock().expect("os waiter lock poisoned");
-                *done = true;
-                cv.notify_one();
+                // Publish `done` with SeqCst BEFORE reading `sleeping` (Dekker pairing with
+                // `wait_os_thread`) so fast-path spinning waiters avoid mutex & futex completely.
+                sync.done.store(true, Ordering::SeqCst);
+                if sync.sleeping.load(Ordering::SeqCst) {
+                    let mut done = sync.lock.lock().expect("os waiter lock poisoned");
+                    *done = true;
+                    sync.cv.notify_one();
+                }
             }
         }
     }
@@ -89,16 +105,29 @@ impl WaitToken {
 /// for the duration of the wait so STW GC pauses are never stalled.
 #[inline(never)]
 pub(crate) fn wait_os_thread(sync: &OsWaitSync) {
+    // Brief STW-aware spin before paying leave_mutator + kernel futex wait.
+    for _ in 0..256u32 {
+        if sync.done.load(Ordering::Acquire) {
+            return;
+        }
+        if gc::stop_world_requested() {
+            break;
+        }
+        std::hint::spin_loop();
+    }
     let was_active = gc::is_mutator_active();
     if was_active {
         gc::leave_mutator();
     }
-    let (lock, cv) = &**sync;
-    let mut done = lock.lock().expect("os wait lock poisoned");
-    while !*done {
-        done = cv.wait(done).expect("os wait condvar failed");
+    if !sync.done.load(Ordering::Acquire) {
+        let mut done = sync.lock.lock().expect("os wait lock poisoned");
+        sync.sleeping.store(true, Ordering::SeqCst);
+        while !*done && !sync.done.load(Ordering::SeqCst) {
+            done = sync.cv.wait(done).expect("os wait condvar failed");
+        }
+        sync.sleeping.store(false, Ordering::Relaxed);
+        drop(done);
     }
-    drop(done);
     if was_active {
         gc::enter_mutator();
     }

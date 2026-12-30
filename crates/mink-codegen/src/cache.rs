@@ -37,7 +37,7 @@ use crate::lower::{
 };
 use crate::options::{CodegenOptions, OptLevel, validate_target_triple};
 
-const CACHE_FORMAT_VERSION: u32 = 2;
+const CACHE_FORMAT_VERSION: u32 = 3;
 const CRANELIFT_CACHE_TAG: &str = "cranelift-0.139.1";
 const MAX_CGU_PREFIX_LEN: usize = 48;
 

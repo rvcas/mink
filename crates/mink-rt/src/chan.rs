@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::gc::{self, maybe_trigger_gc_on_alloc, write_barrier_ptr_bitmap};
@@ -32,12 +32,14 @@ pub struct MinkSelectCase {
     pub ok_out: *mut u8,
 }
 
-/// Shared wakeup token for a single blocked channel operation or multi-channel `select`.
+const WINNING_CASE_UNSET: usize = usize::MAX;
+
+/// Shared wakeup token for multi-channel `select` and external OS-thread channel waits.
 struct ChanWaitToken {
     /// Core single-claim goroutine/OS-thread wakeup primitive.
     wait: WaitToken,
-    /// Set by the winning channel before waking: winning case index (0 for single-chan ops).
-    winning_case: Mutex<Option<usize>>,
+    /// Set by the winning channel before waking: winning case index (or `WINNING_CASE_UNSET`).
+    winning_case: AtomicUsize,
     /// Set for recv ops: `true` if a value was transferred, `false` if woken by `close(ch)`.
     recv_ok: AtomicBool,
     /// Set if a blocked sender was woken because the channel was closed (must panic!).
@@ -48,7 +50,7 @@ impl ChanWaitToken {
     fn new_goroutine(g: *mut Goroutine) -> Arc<Self> {
         Arc::new(Self {
             wait: WaitToken::new_goroutine(g),
-            winning_case: Mutex::new(None),
+            winning_case: AtomicUsize::new(WINNING_CASE_UNSET),
             recv_ok: AtomicBool::new(false),
             closed_send_panic: AtomicBool::new(false),
         })
@@ -58,7 +60,7 @@ impl ChanWaitToken {
         let (wait, sync) = WaitToken::new_os_thread();
         let tok = Arc::new(Self {
             wait,
-            winning_case: Mutex::new(None),
+            winning_case: AtomicUsize::new(WINNING_CASE_UNSET),
             recv_ok: AtomicBool::new(false),
             closed_send_panic: AtomicBool::new(false),
         });
@@ -73,16 +75,94 @@ impl ChanWaitToken {
     fn wake(&self, case_idx: usize, recv_ok: bool, send_panic: bool) {
         self.recv_ok.store(recv_ok, Ordering::Release);
         self.closed_send_panic.store(send_panic, Ordering::Release);
-        *self
-            .winning_case
-            .lock()
-            .expect("winning_case lock poisoned") = Some(case_idx);
+        self.winning_case.store(case_idx, Ordering::Release);
         self.wait.wake_claimed();
+    }
+
+    fn winning_case(&self) -> usize {
+        let idx = self.winning_case.load(Ordering::Acquire);
+        debug_assert_ne!(idx, WINNING_CASE_UNSET, "woken select must have winner");
+        idx
+    }
+}
+
+/// Zero-allocation Go-style `sudog` waiter pinned on a single-channel blocked goroutine's stack.
+///
+/// Safety invariant: inserted into at most ONE channel queue (`sendq` or `recvq`) while `g_ptr`
+/// is parked; any waker must copy `g_ptr` to a local variable and NEVER dereference `*DirectWaiter`
+/// again after calling `schedule_goroutine` / `schedule_goroutine_next`.
+struct DirectWaiter {
+    g_ptr: AtomicPtr<Goroutine>,
+    claimed: AtomicBool,
+    recv_ok: AtomicBool,
+    closed_send_panic: AtomicBool,
+}
+
+impl DirectWaiter {
+    const fn new() -> Self {
+        Self {
+            g_ptr: AtomicPtr::new(ptr::null_mut()),
+            claimed: AtomicBool::new(false),
+            recv_ok: AtomicBool::new(false),
+            closed_send_panic: AtomicBool::new(false),
+        }
+    }
+}
+
+enum WaiterToken {
+    /// Stack-pinned waiter for single-channel goroutine send/recv (zero heap allocations).
+    Direct(*const DirectWaiter),
+    /// Refcounted waiter for multi-channel `select` and external OS threads.
+    Shared(Arc<ChanWaitToken>),
+}
+
+impl WaiterToken {
+    #[inline]
+    fn try_claim(&self) -> bool {
+        match self {
+            Self::Direct(ptr) => unsafe {
+                (**ptr)
+                    .claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            },
+            Self::Shared(tok) => tok.try_claim(),
+        }
+    }
+
+    #[inline]
+    fn wake(self, case_idx: usize, recv_ok: bool, send_panic: bool, prefer_next: bool) {
+        match self {
+            Self::Direct(ptr) => {
+                // SAFETY: Caller won `try_claim()` so `g_ptr` is still parked on its stack frame.
+                // Capture `g_ptr` BEFORE scheduling so `*ptr` is never touched once `g_ptr` can resume.
+                let g_ptr = unsafe {
+                    let w = &*ptr;
+                    w.recv_ok.store(recv_ok, Ordering::Release);
+                    w.closed_send_panic.store(send_panic, Ordering::Release);
+                    w.g_ptr.load(Ordering::Acquire)
+                };
+                if prefer_next {
+                    sched::schedule_goroutine_next(g_ptr);
+                } else {
+                    sched::schedule_goroutine(g_ptr);
+                }
+            }
+            Self::Shared(tok) => tok.wake(case_idx, recv_ok, send_panic),
+        }
+    }
+
+    #[inline]
+    fn is_same_shared(&self, other: &Arc<ChanWaitToken>) -> bool {
+        match self {
+            Self::Direct(_) => false,
+            Self::Shared(tok) => Arc::ptr_eq(tok, other),
+        }
     }
 }
 
 struct ChanWaiter {
-    token: Arc<ChanWaitToken>,
+    token: WaiterToken,
     case_idx: usize,
     val_ptr: *mut u8,
     ok_out: *mut u8,
@@ -197,7 +277,7 @@ impl ChanInner {
             if !recv_w.ok_out.is_null() {
                 unsafe { *recv_w.ok_out = 1 };
             }
-            recv_w.token.wake(recv_w.case_idx, true, false);
+            recv_w.token.wake(recv_w.case_idx, true, false, true);
             return Ok(true);
         }
         if self.count < self.cap {
@@ -235,7 +315,7 @@ impl ChanInner {
             // If a sender was waiting on this full buffered channel, pull its item into the buffer.
             if let Some(send_w) = self.pop_live_send() {
                 unsafe { self.push_buf(send_w.val_ptr) };
-                send_w.token.wake(send_w.case_idx, true, false);
+                send_w.token.wake(send_w.case_idx, true, false, true);
             }
             return Some(true);
         }
@@ -251,7 +331,7 @@ impl ChanInner {
                     ptr::copy_nonoverlapping(send_w.val_ptr, dst_ptr, self.elem_size);
                 }
             }
-            send_w.token.wake(send_w.case_idx, true, false);
+            send_w.token.wake(send_w.case_idx, true, false, true);
             return Some(true);
         }
         if self.closed {
@@ -421,6 +501,77 @@ pub unsafe extern "C" fn mink_rt_chan_cap(ch: *const u8) -> i64 {
     guard.cap as i64
 }
 
+struct SendParkCtx {
+    ch: *const MinkChan,
+    val_ptr: *const u8,
+    waiter: DirectWaiter,
+}
+
+fn chan_send_on_park(g_ptr: *mut Goroutine, raw_ctx: *mut u8) {
+    // SAFETY: `raw_ctx` points to a live `SendParkCtx` pinned on parked `g_ptr`'s stack.
+    let ctx = unsafe { &*(raw_ctx as *const SendParkCtx) };
+    ctx.waiter.g_ptr.store(g_ptr, Ordering::Release);
+    gc::enter_mutator();
+    let reschedule = {
+        let ch_ref = unsafe { &*ctx.ch };
+        let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
+        match unsafe { guard.try_send(ctx.val_ptr) } {
+            Ok(true) => true,
+            Err(()) => {
+                ctx.waiter.closed_send_panic.store(true, Ordering::Release);
+                true
+            }
+            Ok(false) => {
+                guard.sendq.push_back(ChanWaiter {
+                    token: WaiterToken::Direct(&raw const ctx.waiter),
+                    case_idx: 0,
+                    val_ptr: ctx.val_ptr as *mut u8,
+                    ok_out: ptr::null_mut(),
+                });
+                false
+            }
+        }
+    }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
+    gc::leave_mutator();
+    if reschedule {
+        sched::schedule_goroutine_next(g_ptr);
+    }
+}
+
+struct RecvParkCtx {
+    ch: *const MinkChan,
+    dst_ptr: *mut u8,
+    ok_out: *mut u8,
+    waiter: DirectWaiter,
+}
+
+fn chan_recv_on_park(g_ptr: *mut Goroutine, raw_ctx: *mut u8) {
+    // SAFETY: `raw_ctx` points to a live `RecvParkCtx` pinned on parked `g_ptr`'s stack.
+    let ctx = unsafe { &*(raw_ctx as *const RecvParkCtx) };
+    ctx.waiter.g_ptr.store(g_ptr, Ordering::Release);
+    gc::enter_mutator();
+    let reschedule = {
+        let ch_ref = unsafe { &*ctx.ch };
+        let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
+        if let Some(ok) = unsafe { guard.try_recv(ctx.dst_ptr) } {
+            unsafe { *ctx.ok_out = u8::from(ok) };
+            true
+        } else {
+            guard.recvq.push_back(ChanWaiter {
+                token: WaiterToken::Direct(&raw const ctx.waiter),
+                case_idx: 0,
+                val_ptr: ctx.dst_ptr,
+                ok_out: ctx.ok_out,
+            });
+            false
+        }
+    }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
+    gc::leave_mutator();
+    if reschedule {
+        sched::schedule_goroutine_next(g_ptr);
+    }
+}
+
 /// Internal channel send returning `Err(())` if `ch` is closed (either immediately or while parked).
 #[inline(never)]
 unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
@@ -438,51 +589,17 @@ unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
     }
 
     if sched::can_park_goroutine() {
-        let ch_addr = ch as usize;
-        let val_addr = val_ptr as usize;
-        let send_panic = Arc::new(AtomicBool::new(false));
-        let send_panic_cb = Arc::clone(&send_panic);
-        let parked_tok: Arc<Mutex<Option<Arc<ChanWaitToken>>>> = Arc::new(Mutex::new(None));
-        let parked_tok_cb = Arc::clone(&parked_tok);
-        sched::park_current(Box::new(move |g_ptr| {
-            gc::enter_mutator();
-            let reschedule = {
-                let ch_ref = unsafe { &*(ch_addr as *const MinkChan) };
-                let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
-                match unsafe { guard.try_send(val_addr as *const u8) } {
-                    Ok(true) => true,
-                    Err(()) => {
-                        send_panic_cb.store(true, Ordering::Release);
-                        true
-                    }
-                    Ok(false) => {
-                        let tok = ChanWaitToken::new_goroutine(g_ptr);
-                        // Save `tok` BEFORE exposing it in `guard.sendq` so `parked_tok` is
-                        // guaranteed populated before any sibling thread can close `ch` and wake `g_ptr`.
-                        *parked_tok_cb.lock().expect("chan send tok holder poisoned") =
-                            Some(Arc::clone(&tok));
-                        guard.sendq.push_back(ChanWaiter {
-                            token: tok,
-                            case_idx: 0,
-                            val_ptr: val_addr as *mut u8,
-                            ok_out: ptr::null_mut(),
-                        });
-                        false
-                    }
-                }
-            }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
-            gc::leave_mutator();
-            if reschedule {
-                sched::schedule_goroutine(g_ptr);
-            }
-        }));
-        let closed_panic = send_panic.load(Ordering::Acquire)
-            || parked_tok
-                .lock()
-                .expect("chan send tok holder poisoned")
-                .as_ref()
-                .is_some_and(|tok| tok.closed_send_panic.load(Ordering::Acquire));
-        if closed_panic {
+        let mut ctx = SendParkCtx {
+            ch: c as *const MinkChan,
+            val_ptr,
+            waiter: DirectWaiter::new(),
+        };
+        // SAFETY: `ctx` stays pinned on this goroutine's stack until woken, and neither
+        // `chan_send_on_park` nor any waker touches `ctx` after rescheduling this goroutine.
+        unsafe {
+            sched::park_current_raw(chan_send_on_park, (&raw mut ctx).cast::<u8>());
+        }
+        if ctx.waiter.closed_send_panic.load(Ordering::Acquire) {
             return Err(());
         }
         Ok(())
@@ -495,7 +612,7 @@ unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
                 Err(()) => return Err(()),
                 Ok(false) => {
                     guard.sendq.push_back(ChanWaiter {
-                        token: Arc::clone(&tok),
+                        token: WaiterToken::Shared(Arc::clone(&tok)),
                         case_idx: 0,
                         val_ptr: val_ptr as *mut u8,
                         ok_out: ptr::null_mut(),
@@ -554,34 +671,18 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
     }
 
     if sched::can_park_goroutine() {
-        let ch_addr = ch as usize;
-        let dst_addr = dst_ptr as usize;
         let mut ok_flag: u8 = 0;
-        let ok_addr = (&mut ok_flag as *mut u8) as usize;
-        sched::park_current(Box::new(move |g_ptr| {
-            gc::enter_mutator();
-            let reschedule = {
-                let ch_ref = unsafe { &*(ch_addr as *const MinkChan) };
-                let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
-                if let Some(ok) = unsafe { guard.try_recv(dst_addr as *mut u8) } {
-                    unsafe { *(ok_addr as *mut u8) = u8::from(ok) };
-                    true
-                } else {
-                    let tok = ChanWaitToken::new_goroutine(g_ptr);
-                    guard.recvq.push_back(ChanWaiter {
-                        token: tok,
-                        case_idx: 0,
-                        val_ptr: dst_addr as *mut u8,
-                        ok_out: ok_addr as *mut u8,
-                    });
-                    false
-                }
-            }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
-            gc::leave_mutator();
-            if reschedule {
-                sched::schedule_goroutine(g_ptr);
-            }
-        }));
+        let mut ctx = RecvParkCtx {
+            ch: c as *const MinkChan,
+            dst_ptr,
+            ok_out: &raw mut ok_flag,
+            waiter: DirectWaiter::new(),
+        };
+        // SAFETY: `ctx` and `ok_flag` stay pinned on this goroutine's stack until woken, and
+        // neither `chan_recv_on_park` nor any waker touches them after rescheduling this goroutine.
+        unsafe {
+            sched::park_current_raw(chan_recv_on_park, (&raw mut ctx).cast::<u8>());
+        }
         ok_flag
     } else {
         let (tok, sync) = ChanWaitToken::new_os_thread();
@@ -592,7 +693,7 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
                 return u8::from(ok);
             }
             guard.recvq.push_back(ChanWaiter {
-                token: Arc::clone(&tok),
+                token: WaiterToken::Shared(Arc::clone(&tok)),
                 case_idx: 0,
                 val_ptr: dst_ptr,
                 ok_out: &mut ok_flag as *mut u8,
@@ -644,10 +745,10 @@ pub(crate) unsafe extern "C" fn mink_rt_chan_close_impl(ch: *mut u8) -> i64 {
         }
     }
     for w in wake_recvs {
-        w.token.wake(w.case_idx, false, false);
+        w.token.wake(w.case_idx, false, false, false);
     }
     for w in wake_sends {
-        w.token.wake(w.case_idx, false, true);
+        w.token.wake(w.case_idx, false, true, false);
     }
     0
 }
@@ -731,8 +832,8 @@ fn cleanup_select_waiters(cases: &[MinkSelectCase], token: &Arc<ChanWaitToken>) 
     for addr in unique_addrs {
         let ch_ref = unsafe { &*(addr as *const MinkChan) };
         let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
-        guard.recvq.retain(|w| !Arc::ptr_eq(&w.token, token));
-        guard.sendq.retain(|w| !Arc::ptr_eq(&w.token, token));
+        guard.recvq.retain(|w| !w.token.is_same_shared(token));
+        guard.sendq.retain(|w| !w.token.is_same_shared(token));
     }
 }
 
@@ -815,7 +916,7 @@ unsafe fn select_checked(
                         .expect("channel guard must exist");
                     let inner = &mut guards[g_pos].1;
                     let waiter = ChanWaiter {
-                        token: Arc::clone(&tok),
+                        token: WaiterToken::Shared(Arc::clone(&tok)),
                         case_idx: idx,
                         val_ptr: c.val_ptr,
                         ok_out: c.ok_out,
@@ -857,12 +958,7 @@ unsafe fn select_checked(
                 if tok.closed_send_panic.load(Ordering::Acquire) {
                     return Err(());
                 }
-                let winner = tok
-                    .winning_case
-                    .lock()
-                    .expect("winning_case poisoned")
-                    .expect("woken select must have winner");
-                Ok(winner as i64)
+                Ok(tok.winning_case() as i64)
             }
         }
     } else {
@@ -874,7 +970,7 @@ unsafe fn select_checked(
                     .expect("channel guard must exist");
                 let inner = &mut guards[g_pos].1;
                 let waiter = ChanWaiter {
-                    token: Arc::clone(&tok),
+                    token: WaiterToken::Shared(Arc::clone(&tok)),
                     case_idx: idx,
                     val_ptr: c.val_ptr,
                     ok_out: c.ok_out,
@@ -895,12 +991,7 @@ unsafe fn select_checked(
         if tok.closed_send_panic.load(Ordering::Acquire) {
             return Err(());
         }
-        let winner = tok
-            .winning_case
-            .lock()
-            .expect("winning_case poisoned")
-            .expect("woken select must have winner");
-        Ok(winner as i64)
+        Ok(tok.winning_case() as i64)
     }
 }
 
@@ -1208,7 +1299,7 @@ mod tests {
             let mut ok_out: u8 = 0;
             let (tok, _sync) = ChanWaitToken::new_os_thread();
             inner.recvq.push_back(ChanWaiter {
-                token: tok,
+                token: WaiterToken::Shared(tok),
                 case_idx: 0,
                 val_ptr: &mut recv_slot as *mut *mut u8 as *mut u8,
                 ok_out: &mut ok_out as *mut u8,
@@ -1246,7 +1337,7 @@ mod tests {
             let mut dst_slot: *mut u8 = old_dst_obj;
             let (tok, _sync) = ChanWaitToken::new_os_thread();
             inner.sendq.push_back(ChanWaiter {
-                token: tok,
+                token: WaiterToken::Shared(tok),
                 case_idx: 0,
                 val_ptr: &mut send_slot as *mut *mut u8 as *mut u8,
                 ok_out: ptr::null_mut(),
@@ -1313,7 +1404,7 @@ mod tests {
                     .expect("chan lock")
                     .recvq
                     .push_back(ChanWaiter {
-                        token: tok,
+                        token: WaiterToken::Shared(tok),
                         case_idx: 0,
                         val_ptr: &mut recv_slot as *mut *mut u8 as *mut u8,
                         ok_out: &mut ok_out as *mut u8,

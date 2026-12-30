@@ -6,7 +6,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
+use cranelift_codegen::ir::{
+    AbiParam, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, types,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataId, Linkage, Module};
@@ -439,29 +441,16 @@ pub(crate) fn emit_c_main_wrapper(
     };
 
     let rt_void_sig = Signature::new(call_conv);
-    let rt_enter_mutator_id =
-        match module.declare_function("mink_rt_gc_enter_mutator", Linkage::Import, &rt_void_sig) {
+    let mut rt_run_main_sig = Signature::new(call_conv);
+    rt_run_main_sig.params.push(AbiParam::new(types::I64)); // entry fn(*mut u8)
+    rt_run_main_sig.params.push(AbiParam::new(types::I64)); // arg_ptr *mut u8
+    let rt_run_main_id =
+        match module.declare_function("mink_rt_run_main", Linkage::Import, &rt_run_main_sig) {
             Ok(id) => id,
             Err(err) => {
                 diagnostics.push(
-                    Diagnostic::error(format!(
-                        "failed to import `mink_rt_gc_enter_mutator`: {err}"
-                    ))
-                    .with_code("E0304"),
-                );
-                return None;
-            }
-        };
-
-    let rt_leave_mutator_id =
-        match module.declare_function("mink_rt_gc_leave_mutator", Linkage::Import, &rt_void_sig) {
-            Ok(id) => id,
-            Err(err) => {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "failed to import `mink_rt_gc_leave_mutator`: {err}"
-                    ))
-                    .with_code("E0304"),
+                    Diagnostic::error(format!("failed to import `mink_rt_run_main`: {err}"))
+                        .with_code("E0304"),
                 );
                 return None;
             }
@@ -478,6 +467,65 @@ pub(crate) fn emit_c_main_wrapper(
                 return None;
             }
         };
+
+    // Emit local thunk `__mink_main_thunk(out_exit_ptr: *mut i32)` executed inside Mink's
+    // M:N scheduler as the initial main goroutine (matching Go's `runtime.main`).
+    let mut thunk_sig = Signature::new(call_conv);
+    thunk_sig.params.push(AbiParam::new(types::I64));
+    let thunk_id = match module.declare_function("__mink_main_thunk", Linkage::Local, &thunk_sig) {
+        Ok(id) => id,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::error(format!("failed to declare `__mink_main_thunk`: {err}"))
+                    .with_code("E0304"),
+            );
+            return None;
+        }
+    };
+
+    ctx.clear();
+    ctx.func.signature = thunk_sig;
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        let out_ptr = builder.block_params(entry)[0];
+
+        if let Some(init_id) = pkg_init_id {
+            let init_ref = module.declare_func_in_func(init_id, builder.func);
+            let aot_owner_tag = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(init_ref, &[aot_owner_tag]);
+        }
+
+        let user_main_ref = module.declare_func_in_func(user_main_id, builder.func);
+        let call = builder.ins().call(user_main_ref, &[]);
+
+        let exit_code = match types_arena.underlying_kind(user_ret_ty) {
+            TyKind::Unit => builder.ins().iconst(types::I32, 0),
+            TyKind::I32 | TyKind::U32 => builder.inst_results(call)[0],
+            TyKind::Int | TyKind::Uint | TyKind::I64 | TyKind::U64 => {
+                let v = builder.inst_results(call)[0];
+                builder.ins().ireduce(types::I32, v)
+            }
+            _ => builder.ins().iconst(types::I32, 0),
+        };
+
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), exit_code, out_ptr, 0);
+        builder.ins().return_(&[]);
+        builder.finalize(module.target_config());
+    }
+    if let Err(err) = module.define_function(thunk_id, ctx) {
+        diagnostics.push(
+            Diagnostic::error(format!("failed to define `__mink_main_thunk`: {err}"))
+                .with_code("E0304"),
+        );
+        return None;
+    }
 
     let mut main_sig = Signature::new(call_conv);
     main_sig.params.push(AbiParam::new(types::I32)); // argc
@@ -517,34 +565,25 @@ pub(crate) fn emit_c_main_wrapper(
         }
     }
 
-    let rt_enter_mutator_ref = module.declare_func_in_func(rt_enter_mutator_id, builder.func);
-    builder.ins().call(rt_enter_mutator_ref, &[]);
+    let exit_slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
+    let exit_ptr = builder.ins().stack_addr(types::I64, exit_slot, 0);
+    let zero_i32 = builder.ins().iconst(types::I32, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), zero_i32, exit_ptr, 0);
 
-    if let Some(init_id) = pkg_init_id {
-        let init_ref = module.declare_func_in_func(init_id, builder.func);
-        let aot_owner_tag = builder.ins().iconst(types::I64, 0);
-        builder.ins().call(init_ref, &[aot_owner_tag]);
-    }
-
-    let user_main_ref = module.declare_func_in_func(user_main_id, builder.func);
-    let call = builder.ins().call(user_main_ref, &[]);
-
-    let exit_code = match types_arena.underlying_kind(user_ret_ty) {
-        TyKind::Unit => builder.ins().iconst(types::I32, 0),
-        TyKind::I32 | TyKind::U32 => builder.inst_results(call)[0],
-        TyKind::Int | TyKind::Uint | TyKind::I64 | TyKind::U64 => {
-            let v = builder.inst_results(call)[0];
-            builder.ins().ireduce(types::I32, v)
-        }
-        _ => builder.ins().iconst(types::I32, 0),
-    };
-
-    let rt_leave_mutator_ref = module.declare_func_in_func(rt_leave_mutator_id, builder.func);
-    builder.ins().call(rt_leave_mutator_ref, &[]);
+    let thunk_ref = module.declare_func_in_func(thunk_id, builder.func);
+    let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+    let run_main_ref = module.declare_func_in_func(rt_run_main_id, builder.func);
+    builder.ins().call(run_main_ref, &[thunk_addr, exit_ptr]);
 
     let rt_flush_ref = module.declare_func_in_func(rt_flush_id, builder.func);
     builder.ins().call(rt_flush_ref, &[]);
 
+    let exit_code = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), exit_ptr, 0);
     builder.ins().return_(&[exit_code]);
     builder.finalize(module.target_config());
 

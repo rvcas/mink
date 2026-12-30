@@ -4,7 +4,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Endianness, InstBuilder, MemFlagsData, Signature, SourceLoc, StackSlot,
-    StackSlotData, StackSlotKind, Type, Value, types,
+    StackSlotData, StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
@@ -241,6 +241,8 @@ pub struct RuntimeIds {
     pub gc_push_frame: ClifFuncId,
     pub gc_pop_frame: ClifFuncId,
     pub gc_safepoint: ClifFuncId,
+    pub gc_stop_world: DataId,
+    pub gc_mark_active: DataId,
     pub gc_collect: ClifFuncId,
     pub write_barrier: ClifFuncId,
     pub write_barrier_range: ClifFuncId,
@@ -336,6 +338,22 @@ fn declare_rt_fn<M: Module>(
     }
 }
 
+fn declare_rt_data<M: Module>(
+    module: &mut M,
+    name: &str,
+    diagnostics: &mut DiagnosticBag,
+) -> Option<DataId> {
+    match module.declare_data(name, Linkage::Import, true, false) {
+        Ok(id) => Some(id),
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::error(format!("failed to declare `{name}`: {err}")).with_code("E0300"),
+            );
+            None
+        }
+    }
+}
+
 pub fn declare_runtime_helpers<M: Module>(
     module: &mut M,
     diagnostics: &mut DiagnosticBag,
@@ -354,6 +372,8 @@ pub fn declare_runtime_helpers<M: Module>(
         gc_push_frame: declare_rt_fn(module, cc, "mink_rt_gc_push_frame", &[p], None, diagnostics)?,
         gc_pop_frame: declare_rt_fn(module, cc, "mink_rt_gc_pop_frame", &[], None, diagnostics)?,
         gc_safepoint: declare_rt_fn(module, cc, "mink_rt_gc_safepoint", &[], None, diagnostics)?,
+        gc_stop_world: declare_rt_data(module, "mink_rt_gc_stop_world", diagnostics)?,
+        gc_mark_active: declare_rt_data(module, "mink_rt_gc_mark_active", diagnostics)?,
         gc_collect: declare_rt_fn(module, cc, "mink_rt_gc_collect", &[], None, diagnostics)?,
         write_barrier: declare_rt_fn(
             module,
@@ -2962,12 +2982,11 @@ pub(crate) fn lower_function<M: Module>(
             builder.switch_to_block(clif_blocks[bb_idx]);
         }
 
-        // Cooperative GC safepoint poll on every loop back-edge header.
+        // Cooperative GC safepoint poll on every loop back-edge header (inline atomic load + cold call).
         if loop_headers[bb_idx] {
             let hdr_span = bb.stmt_spans.first().copied().unwrap_or(bb.term_span);
             set_span_srcloc(&mut builder, hdr_span, fn_decl_srcloc, &mut srclocs);
-            let sp_ref = module.declare_func_in_func(rt.gc_safepoint, builder.func);
-            builder.ins().call(sp_ref, &[]);
+            emit_inline_safepoint(module, rt, &mut builder);
         }
 
         for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
@@ -3913,6 +3932,103 @@ fn emit_type_desc_ptr<M: Module>(
     builder.ins().iconst(types::I64, 0)
 }
 
+fn emit_inline_safepoint<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    let gv = module.declare_data_in_func(rt.gc_stop_world, builder.func);
+    let addr = builder.ins().symbol_value(types::I64, gv);
+    let flag = builder
+        .ins()
+        .atomic_load(types::I8, MemFlagsData::trusted(), addr);
+    let cold_bb = builder.create_block();
+    let cont_bb = builder.create_block();
+    builder.set_cold_block(cold_bb);
+    builder.ins().brif(flag, cold_bb, &[], cont_bb, &[]);
+    builder.seal_block(cold_bb);
+    builder.switch_to_block(cold_bb);
+    let sp_ref = module.declare_func_in_func(rt.gc_safepoint, builder.func);
+    builder.ins().call(sp_ref, &[]);
+    builder.ins().jump(cont_bb, &[]);
+    builder.seal_block(cont_bb);
+    builder.switch_to_block(cont_bb);
+}
+
+fn emit_inline_mark_guard<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    builder: &mut FunctionBuilder<'_>,
+    emit_slow: impl FnOnce(&mut M, &RuntimeIds, &mut FunctionBuilder<'_>),
+) {
+    let gv = module.declare_data_in_func(rt.gc_mark_active, builder.func);
+    let addr = builder.ins().symbol_value(types::I64, gv);
+    let flag = builder
+        .ins()
+        .atomic_load(types::I8, MemFlagsData::trusted(), addr);
+    let cold_bb = builder.create_block();
+    let cont_bb = builder.create_block();
+    builder.set_cold_block(cold_bb);
+    builder.ins().brif(flag, cold_bb, &[], cont_bb, &[]);
+    builder.seal_block(cold_bb);
+    builder.switch_to_block(cold_bb);
+    emit_slow(module, rt, builder);
+    builder.ins().jump(cont_bb, &[]);
+    builder.seal_block(cont_bb);
+    builder.switch_to_block(cont_bb);
+}
+
+fn emit_inline_bounds_check<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    idx: Value,
+    len: Value,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    // `len >= 0` for all slices, arrays, and strings; unsigned `idx >= len`
+    // simultaneously catches `idx < 0` (MSB set -> >= 2^63) and `idx >= len`.
+    let oob = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+    let cold_bb = builder.create_block();
+    let cont_bb = builder.create_block();
+    builder.set_cold_block(cold_bb);
+    builder.ins().brif(oob, cold_bb, &[], cont_bb, &[]);
+    builder.seal_block(cold_bb);
+    builder.switch_to_block(cold_bb);
+    let bc_ref = module.declare_func_in_func(rt.bounds_check, builder.func);
+    builder.ins().call(bc_ref, &[idx, len]);
+    builder.ins().trap(TrapCode::unwrap_user(1));
+    builder.seal_block(cont_bb);
+    builder.switch_to_block(cont_bb);
+}
+
+fn emit_inline_slice_bounds_check<M: Module>(
+    module: &mut M,
+    rt: &RuntimeIds,
+    lo: Value,
+    hi: Value,
+    cap: Value,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    // With `cap >= 0`, `(lo as u64) > (hi as u64) || (hi as u64) > (cap as u64)`
+    // catches `lo < 0`, `hi < 0`, `lo > hi`, and `hi > cap` in two compares.
+    let bad_lo = builder.ins().icmp(IntCC::UnsignedGreaterThan, lo, hi);
+    let bad_hi = builder.ins().icmp(IntCC::UnsignedGreaterThan, hi, cap);
+    let oob = builder.ins().bor(bad_lo, bad_hi);
+    let cold_bb = builder.create_block();
+    let cont_bb = builder.create_block();
+    builder.set_cold_block(cold_bb);
+    builder.ins().brif(oob, cold_bb, &[], cont_bb, &[]);
+    builder.seal_block(cold_bb);
+    builder.switch_to_block(cold_bb);
+    let bc_ref = module.declare_func_in_func(rt.slice_bounds_check, builder.func);
+    builder.ins().call(bc_ref, &[lo, hi, cap]);
+    builder.ins().trap(TrapCode::unwrap_user(1));
+    builder.seal_block(cont_bb);
+    builder.switch_to_block(cont_bb);
+}
+
 fn emit_write_barrier_scalar<M: Module>(
     module: &mut M,
     rt: &RuntimeIds,
@@ -3920,8 +4036,10 @@ fn emit_write_barrier_scalar<M: Module>(
     new_val: Value,
     builder: &mut FunctionBuilder<'_>,
 ) {
-    let fref = module.declare_func_in_func(rt.write_barrier, builder.func);
-    builder.ins().call(fref, &[slot_addr, new_val]);
+    emit_inline_mark_guard(module, rt, builder, |module, rt, builder| {
+        let fref = module.declare_func_in_func(rt.write_barrier, builder.func);
+        builder.ins().call(fref, &[slot_addr, new_val]);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3937,11 +4055,13 @@ fn emit_write_barrier_range<M: Module>(
     if ptr_bitmap == 0 || size == 0 {
         return;
     }
-    let dst = dst_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
-    let sz = builder.ins().iconst(types::I64, size as i64);
-    let bm = builder.ins().iconst(types::I64, ptr_bitmap as i64);
-    let fref = module.declare_func_in_func(rt.write_barrier_range, builder.func);
-    builder.ins().call(fref, &[dst, src_addr, sz, bm]);
+    emit_inline_mark_guard(module, rt, builder, |module, rt, builder| {
+        let dst = dst_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+        let sz = builder.ins().iconst(types::I64, size as i64);
+        let bm = builder.ins().iconst(types::I64, ptr_bitmap as i64);
+        let fref = module.declare_func_in_func(rt.write_barrier_range, builder.func);
+        builder.ins().call(fref, &[dst, src_addr, sz, bm]);
+    });
 }
 
 fn emit_write_barrier_layout<M: Module>(
@@ -3967,16 +4087,18 @@ fn emit_write_barrier_layout<M: Module>(
         );
         return;
     }
-    let dst = dst_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
-    let desc_ptr = emit_type_desc_ptr(module, layout, builder);
-    let rt_fid = declare_lazy_rt_fn(
-        module,
-        "mink_rt_write_barrier_desc",
-        &[types::I64, types::I64, types::I64],
-        None,
-    );
-    let fref = module.declare_func_in_func(rt_fid, builder.func);
-    builder.ins().call(fref, &[dst, src_addr, desc_ptr]);
+    emit_inline_mark_guard(module, rt, builder, |module, _rt, builder| {
+        let dst = dst_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+        let desc_ptr = emit_type_desc_ptr(module, layout, builder);
+        let rt_fid = declare_lazy_rt_fn(
+            module,
+            "mink_rt_write_barrier_desc",
+            &[types::I64, types::I64, types::I64],
+            None,
+        );
+        let fref = module.declare_func_in_func(rt_fid, builder.func);
+        builder.ins().call(fref, &[dst, src_addr, desc_ptr]);
+    });
 }
 
 fn place_may_be_heap(place: &Place, backings: &[LocalBacking]) -> bool {
@@ -4232,8 +4354,7 @@ fn lower_place_addr<M: Module>(
                     builder,
                 )
                 .expect("index must be scalar int");
-                let bc_ref = module.declare_func_in_func(rt.bounds_check, builder.func);
-                builder.ins().call(bc_ref, &[idx_val, len]);
+                emit_inline_bounds_check(module, rt, idx_val, len, builder);
                 let elem_size = lctx.layout_of(elem_ty).size as i64;
                 addr = if elem_size == 0 {
                     data_ptr
@@ -4738,8 +4859,7 @@ fn lower_assign<M: Module>(
                     None => len,
                 };
                 let cap = builder.ins().load(types::I64, flags, base_addr, 16);
-                let bc_ref = module.declare_func_in_func(rt.slice_bounds_check, builder.func);
-                builder.ins().call(bc_ref, &[lo, hi, cap]);
+                emit_inline_slice_bounds_check(module, rt, lo, hi, cap, builder);
                 let esize = lctx.layout_of(elem_ty).size as i64;
                 let byte_off = if esize == 1 {
                     lo
@@ -4768,8 +4888,7 @@ fn lower_assign<M: Module>(
                         .expect("slice high bound must be scalar"),
                     None => len,
                 };
-                let bc_ref = module.declare_func_in_func(rt.slice_bounds_check, builder.func);
-                builder.ins().call(bc_ref, &[lo, hi, len]);
+                emit_inline_slice_bounds_check(module, rt, lo, hi, len, builder);
                 let esize = lctx.layout_of(elem_ty).size as i64;
                 let raw_ptr = if esize == 0 {
                     base_addr
@@ -4806,8 +4925,7 @@ fn lower_assign<M: Module>(
                         .expect("slice high bound must be scalar"),
                     None => len,
                 };
-                let bc_ref = module.declare_func_in_func(rt.slice_bounds_check, builder.func);
-                builder.ins().call(bc_ref, &[lo, hi, len]);
+                emit_inline_slice_bounds_check(module, rt, lo, hi, len, builder);
                 let new_ptr = builder.ins().iadd(ptr, lo);
                 let new_len = builder.ins().isub(hi, lo);
                 if dst_is_heap {
@@ -5416,8 +5534,7 @@ fn lower_scalar_rvalue<M: Module>(
             let ptr = builder.ins().load(types::I64, flags, base_addr, 0);
             let len = builder.ins().load(types::I64, flags, base_addr, 8);
             let idx = lower_scalar_operand(index, func, lctx, module, rt, backings, builder)?;
-            let bc_ref = module.declare_func_in_func(rt.bounds_check, builder.func);
-            builder.ins().call(bc_ref, &[idx, len]);
+            emit_inline_bounds_check(module, rt, idx, len, builder);
             let byte_addr = builder.ins().iadd(ptr, idx);
             Some(builder.ins().load(types::I8, flags, byte_addr, 0))
         }

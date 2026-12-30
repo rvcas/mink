@@ -158,7 +158,11 @@ fn record_thread_alloc(actual_size: usize) {
 
 /// Global flag set during concurrent mark (between STW mark-setup and STW mark-term).
 /// When `true`, new allocations are allocated Black and the hybrid write barrier is active.
-pub(crate) static GC_MARK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Polled inline by JIT/AOT write barrier fast paths before calling into the runtime.
+#[unsafe(no_mangle)]
+pub static mink_rt_gc_mark_active: AtomicBool = AtomicBool::new(false);
+const _: () = assert!(std::mem::size_of::<AtomicBool>() == 1);
+pub(crate) use mink_rt_gc_mark_active as GC_MARK_ACTIVE;
 pub(crate) static GC_ALLOC_BLACK: AtomicBool = AtomicBool::new(false);
 
 pub(crate) static GC_COLLECTIONS: AtomicU64 = AtomicU64::new(0);

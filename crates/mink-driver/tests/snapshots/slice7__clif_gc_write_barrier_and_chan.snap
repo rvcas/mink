@@ -23,6 +23,7 @@ function u0:0(i64, i64, i64) system_v {
     ss3 = explicit_slot 8, align = 8
     gv0 = symbol colocated userextname0
     gv1 = symbol colocated userextname1
+    gv2 = symbol userextname3
     sig0 = (i64) system_v
     sig1 = (i64, i64) system_v
     sig2 = (i64, i64) system_v
@@ -61,15 +62,23 @@ block0(v0: i64, v1: i64, v2: i64):
     v17 = load.i64 v16
     v18 = iconst.i64 8
     v19 = iadd v17, v18  ; v18 = 8
+    v20 = symbol_value.i64 gv2
+    v21 = atomic_load.i8 notrap aligned v20
+    brif v21, block1, block2
+
+block1 cold:
     call fn1(v19, v1)
-    store v1, v19
-    v20 = stack_addr.i64 ss1
-    v21 = load.i64 v20
-    v22 = stack_addr.i64 ss3
-    v23 = stack_addr.i64 ss0
-    v24 = load.i64 v23
-    store v24, v22
-    call fn2(v21, v22)
+    jump block2
+
+block2:
+    store.i64 v1, v19
+    v22 = stack_addr.i64 ss1
+    v23 = load.i64 v22
+    v24 = stack_addr.i64 ss3
+    v25 = stack_addr.i64 ss0
+    v26 = load.i64 v25
+    store v26, v24
+    call fn2(v23, v24)
     call fn3()
     return
 }

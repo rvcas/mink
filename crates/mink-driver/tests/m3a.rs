@@ -1602,22 +1602,33 @@ fn aot_c_main_wrapper_brackets_pkg_init_and_main_with_mutator_scope() {
             .unwrap_or_else(|| panic!("expected `{target}` relocation in C `main`, got: {names:?}"))
     };
     let init_args_pos = pos("mink_rt_init_args");
-    let enter_mut_pos = pos("mink_rt_gc_enter_mutator");
-    let pkg_init_pos = pos("mink_pkg_init");
-    let user_main_pos = pos("mink_fn_main");
-    let leave_mut_pos = pos("mink_rt_gc_leave_mutator");
+    let thunk_pos = pos("__mink_main_thunk");
+    let run_main_pos = pos("mink_rt_run_main");
     let flush_pos = pos("mink_rt_flush_stdio");
 
     assert!(
-        init_args_pos < enter_mut_pos
-            && enter_mut_pos < pkg_init_pos
-            && pkg_init_pos < user_main_pos
-            && user_main_pos < leave_mut_pos
-            && leave_mut_pos < flush_pos,
+        init_args_pos < thunk_pos && thunk_pos < run_main_pos && run_main_pos < flush_pos,
         "unexpected C `main` call ordering in AOT .o relocations: {names:?}"
     );
 
-    // Also verify AOT link against `libmink_rt.a` resolves both new mutator symbols cleanly
+    let thunk_calls = object_fn_reloc_symbols(&obj_file, "__mink_main_thunk");
+    let thunk_names: Vec<&str> = thunk_calls.iter().map(String::as_str).collect();
+    let tpos = |target: &str| {
+        thunk_names
+            .iter()
+            .position(|&n| n == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected `{target}` relocation in `__mink_main_thunk`, got: {thunk_names:?}"
+                )
+            })
+    };
+    assert!(
+        tpos("mink_pkg_init") < tpos("mink_fn_main"),
+        "expected `mink_pkg_init` before `mink_fn_main` in `__mink_main_thunk`, got: {thunk_names:?}"
+    );
+
+    // Also verify AOT link against `libmink_rt.a` resolves `mink_rt_run_main` cleanly
     // (strictly without executing the linked binary).
     let rt_lib = mink_codegen::find_runtime_staticlib()
         .expect("libmink_rt.a should exist; build with `cargo build -p mink-rt`");
@@ -1626,11 +1637,11 @@ fn aot_c_main_wrapper_brackets_pkg_init_and_main_with_mutator_scope() {
     let _ = std::fs::remove_file(&exe_path);
     assert!(
         link_res.is_ok(),
-        "AOT link failed to resolve mink_rt_gc_enter_mutator/leave_mutator: {:?}",
+        "AOT link failed to resolve mink_rt_run_main: {:?}",
         link_res.err()
     );
 
-    // Also verify the no-globals path (`pkg_init == None`) still brackets `mink_fn_main`.
+    // Also verify the no-globals path (`pkg_init == None`) still runs `mink_fn_main` via `mink_rt_run_main`.
     let no_globals_src = r#"
         package main
 
@@ -1655,12 +1666,13 @@ fn aot_c_main_wrapper_brackets_pkg_init_and_main_with_mutator_scope() {
                 )
             })
     };
-    assert_eq!(count_reloc_symbol(&calls_no_glob, "mink_pkg_init"), 0);
     assert!(
-        pos_ng("mink_rt_init_args") < pos_ng("mink_rt_gc_enter_mutator")
-            && pos_ng("mink_rt_gc_enter_mutator") < pos_ng("mink_fn_main")
-            && pos_ng("mink_fn_main") < pos_ng("mink_rt_gc_leave_mutator")
-            && pos_ng("mink_rt_gc_leave_mutator") < pos_ng("mink_rt_flush_stdio"),
+        pos_ng("mink_rt_init_args") < pos_ng("__mink_main_thunk")
+            && pos_ng("__mink_main_thunk") < pos_ng("mink_rt_run_main")
+            && pos_ng("mink_rt_run_main") < pos_ng("mink_rt_flush_stdio"),
         "unexpected no-globals C `main` call ordering: {calls_no_glob:?}"
     );
+    let thunk_no_glob = object_fn_reloc_symbols(&obj_file_no_glob, "__mink_main_thunk");
+    assert_eq!(count_reloc_symbol(&thunk_no_glob, "mink_pkg_init"), 0);
+    assert_eq!(count_reloc_symbol(&thunk_no_glob, "mink_fn_main"), 1);
 }

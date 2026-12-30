@@ -56,12 +56,13 @@ pub use gc::{
     MinkGcFrame, MinkGcRootSlot, MutatorGuard, global_root_count_for_owner, mink_rt_gc_collect,
     mink_rt_gc_enter_mutator, mink_rt_gc_enter_syscall, mink_rt_gc_leave_mutator,
     mink_rt_gc_leave_syscall, mink_rt_gc_pop_frame, mink_rt_gc_push_frame,
-    mink_rt_gc_register_global, mink_rt_gc_safepoint, mink_rt_gc_unregister_globals,
-    mink_rt_write_barrier, mink_rt_write_barrier_desc, mink_rt_write_barrier_range,
+    mink_rt_gc_register_global, mink_rt_gc_safepoint, mink_rt_gc_stop_world,
+    mink_rt_gc_unregister_globals, mink_rt_write_barrier, mink_rt_write_barrier_desc,
+    mink_rt_write_barrier_range,
 };
 pub use heap::{
-    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc, set_gc_percent,
-    set_min_gc_threshold, thread_alloc_stats,
+    AllocStats, GcStats, MinkTypeDesc, SCALAR_PTR_DESC, gc_stats, mink_rt_alloc,
+    mink_rt_gc_mark_active, set_gc_percent, set_min_gc_threshold, thread_alloc_stats,
 };
 pub use map::{
     KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_entries, mink_rt_map_get,
@@ -88,7 +89,7 @@ pub use panic::{
     clear_last_panic_trace, format_panic_trace, last_panic_trace, mink_rt_panic_enter,
     mink_rt_panic_leave, mink_rt_panic_raise, mink_rt_panic_recover, mink_rt_panic_rethrow,
 };
-pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, sched_stats};
+pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, mink_rt_run_main, sched_stats};
 pub use slice::{
     MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_alloc_desc,
     mink_rt_slice_append, mink_rt_slice_append_desc, mink_rt_slice_bounds_check,
@@ -157,6 +158,14 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_gc_push_frame", mink_rt_gc_push_frame as *const u8),
         ("mink_rt_gc_pop_frame", mink_rt_gc_pop_frame as *const u8),
         ("mink_rt_gc_safepoint", mink_rt_gc_safepoint as *const u8),
+        (
+            "mink_rt_gc_stop_world",
+            (&raw const mink_rt_gc_stop_world).cast::<u8>(),
+        ),
+        (
+            "mink_rt_gc_mark_active",
+            (&raw const mink_rt_gc_mark_active).cast::<u8>(),
+        ),
         ("mink_rt_gc_collect", mink_rt_gc_collect as *const u8),
         (
             "mink_rt_gc_enter_mutator",
@@ -193,6 +202,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ),
         ("mink_rt_go_spawn", mink_rt_go_spawn as *const u8),
         ("mink_rt_gosched", mink_rt_gosched as *const u8),
+        ("mink_rt_run_main", mink_rt_run_main as *const u8),
         ("mink_rt_chan_new", mink_rt_chan_new as *const u8),
         ("mink_rt_chan_new_desc", mink_rt_chan_new_desc as *const u8),
         ("mink_rt_chan_len", mink_rt_chan_len as *const u8),

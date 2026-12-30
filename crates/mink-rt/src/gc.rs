@@ -66,10 +66,25 @@ unsafe impl Sync for MutatorState {}
 
 struct StwState {
     stw_requested: bool,
-    active_mutators: usize,
 }
 
-static GC_STOP_WORLD: AtomicBool = AtomicBool::new(false);
+/// Packed atomic mutator state for lock-free `enter_mutator` / `leave_mutator` fast paths:
+/// - MSB (`STW_REQUESTED_BIT`): set while STW GC is requested or active.
+/// - Low bits (`ACTIVE_MASK`): number of OS threads currently inside active Mink mutator state.
+const STW_REQUESTED_BIT: usize = 1usize << (usize::BITS - 1);
+const ACTIVE_MASK: usize = !STW_REQUESTED_BIT;
+static MUTATOR_STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// Global STW flag polled inline at loop back-edges by JIT/AOT codegen.
+#[unsafe(no_mangle)]
+pub static mink_rt_gc_stop_world: AtomicBool = AtomicBool::new(false);
+const _: () = assert!(std::mem::size_of::<AtomicBool>() == 1);
+use mink_rt_gc_stop_world as GC_STOP_WORLD;
+
+#[inline]
+pub(crate) fn stop_world_requested() -> bool {
+    GC_STOP_WORLD.load(Ordering::Relaxed)
+}
 static BG_GC_PENDING: AtomicBool = AtomicBool::new(false);
 
 static GC_CYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -87,7 +102,6 @@ fn stw_sync() -> &'static (Mutex<StwState>, Condvar) {
         (
             Mutex::new(StwState {
                 stw_requested: false,
-                active_mutators: 0,
             }),
             Condvar::new(),
         )
@@ -219,6 +233,43 @@ struct ThreadGcLocal {
     active: bool,
 }
 
+#[inline]
+fn enter_mutator_counter() {
+    loop {
+        let prev = MUTATOR_STATE.fetch_add(1, Ordering::AcqRel);
+        if prev & STW_REQUESTED_BIT == 0 {
+            return;
+        }
+        // STW was requested concurrently: roll back our increment immediately and notify
+        // `start_stw` if we dropped active count back to 0.
+        let prev_sub = MUTATOR_STATE.fetch_sub(1, Ordering::AcqRel);
+        if prev_sub == (STW_REQUESTED_BIT | 1) {
+            let (lock, cv) = stw_sync();
+            let _guard = lock.lock().expect("stw lock poisoned");
+            cv.notify_all();
+        }
+        let (lock, cv) = stw_sync();
+        let mut st = lock.lock().expect("stw lock poisoned");
+        while st.stw_requested {
+            st = cv.wait(st).expect("stw condvar wait failed");
+        }
+    }
+}
+
+#[inline]
+fn leave_mutator_counter() {
+    let prev = MUTATOR_STATE.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(
+        (prev & ACTIVE_MASK) > 0,
+        "leave_mutator_counter underflow: prev={prev:#x}"
+    );
+    if prev == (STW_REQUESTED_BIT | 1) {
+        let (lock, cv) = stw_sync();
+        let _guard = lock.lock().expect("stw lock poisoned");
+        cv.notify_all();
+    }
+}
+
 impl Drop for ThreadGcLocal {
     fn drop(&mut self) {
         // Clear `root_top` BEFORE decrementing `active_mutators` so STW Phase 1 can never
@@ -228,12 +279,7 @@ impl Drop for ThreadGcLocal {
             .store(ptr::null_mut(), Ordering::Release);
         if self.active {
             self.active = false;
-            let (lock, cv) = stw_sync();
-            let mut st = lock.lock().expect("stw lock poisoned");
-            st.active_mutators = st.active_mutators.saturating_sub(1);
-            if st.stw_requested && st.active_mutators == 0 {
-                cv.notify_all();
-            }
+            leave_mutator_counter();
         }
         let mut list = mutators_list().lock().expect("mutators lock poisoned");
         if let Some(pos) = list.iter().position(|m| Arc::ptr_eq(m, &self.state)) {
@@ -286,12 +332,7 @@ pub(crate) fn enter_mutator() {
         if tls.active {
             return;
         }
-        let (lock, cv) = stw_sync();
-        let mut st = lock.lock().expect("stw lock poisoned");
-        while st.stw_requested {
-            st = cv.wait(st).expect("stw condvar wait failed");
-        }
-        st.active_mutators += 1;
+        enter_mutator_counter();
         tls.active = true;
     });
 }
@@ -306,12 +347,7 @@ pub(crate) fn leave_mutator() {
             return;
         }
         tls.active = false;
-        let (lock, cv) = stw_sync();
-        let mut st = lock.lock().expect("stw lock poisoned");
-        st.active_mutators = st.active_mutators.saturating_sub(1);
-        if st.stw_requested && st.active_mutators == 0 {
-            cv.notify_all();
-        }
+        leave_mutator_counter();
     });
 }
 
@@ -808,7 +844,8 @@ fn start_stw() {
     let mut st = lock.lock().expect("stw lock poisoned");
     st.stw_requested = true;
     GC_STOP_WORLD.store(true, Ordering::SeqCst);
-    while st.active_mutators > 0 {
+    MUTATOR_STATE.fetch_or(STW_REQUESTED_BIT, Ordering::SeqCst);
+    while (MUTATOR_STATE.load(Ordering::SeqCst) & ACTIVE_MASK) > 0 {
         st = cv.wait(st).expect("stw wait failed");
     }
 }
@@ -817,6 +854,7 @@ fn end_stw() {
     let (lock, cv) = stw_sync();
     let mut st = lock.lock().expect("stw lock poisoned");
     st.stw_requested = false;
+    MUTATOR_STATE.fetch_and(ACTIVE_MASK, Ordering::SeqCst);
     GC_STOP_WORLD.store(false, Ordering::SeqCst);
     cv.notify_all();
 }
@@ -1090,16 +1128,9 @@ mod tests {
         let state = Arc::new(MutatorState {
             root_top: AtomicPtr::new(&mut valid_frame as *mut MinkGcFrame),
         });
-        {
-            // Enter active-mutator accounting while no STW is in progress BEFORE exposing `state`
-            // in `MUTATORS`, matching the exact invariant of `with_tls_mutator` + `enter_mutator`.
-            let (lock, cv) = stw_sync();
-            let mut st = lock.lock().expect("stw lock poisoned");
-            while st.stw_requested {
-                st = cv.wait(st).expect("stw condvar wait failed");
-            }
-            st.active_mutators += 1;
-        }
+        // Enter active-mutator accounting while no STW is in progress BEFORE exposing `state`
+        // in `MUTATORS`, matching the exact invariant of `with_tls_mutator` + `enter_mutator`.
+        enter_mutator_counter();
         mutators_list()
             .lock()
             .expect("mutators lock poisoned")
