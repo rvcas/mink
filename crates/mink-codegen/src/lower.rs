@@ -1833,7 +1833,17 @@ pub fn define_all_go_thunks<M: Module>(
 enum LocalBacking {
     None,
     Reg(Variable),
+    /// GC-rooted scalar pointer local cached in an SSA register and mirrored to `StackSlot`.
+    RootedReg(Variable, StackSlot),
     Stack(StackSlot),
+    /// Non-address-taken slice local whose `(ptr, len, cap)` are cached in SSA registers and
+    /// mirrored to `slot` (which is registered as a GC root when live across safepoints).
+    RootedSlice {
+        slot: StackSlot,
+        ptr: Variable,
+        len: Variable,
+        cap: Variable,
+    },
     Heap(Variable),
     /// Escaped heap local whose pointer is stored in a GC-rooted 8-byte stack slot.
     HeapSlot(StackSlot),
@@ -1898,35 +1908,102 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+/// Identifies true CFG cycle-closing loop headers via iterative 3-color DFS from block 0.
+///
+/// Only edges `u -> v` where `v` is currently on the active DFS stack (a genuine back-edge)
+/// mark `v` as a loop header, avoiding spurious safepoints on forward `if`-merge blocks whose
+/// block index happens to be lower than a predecessor.
 fn find_loop_headers(func: &MirFunction) -> Vec<bool> {
-    let mut is_header = vec![false; func.blocks.len()];
-    for (bb_idx, bb) in func.blocks.iter().enumerate() {
-        match bb.term {
-            Terminator::Goto(t) if t.index() <= bb_idx => {
-                is_header[t.index()] = true;
+    let n = func.blocks.len();
+    let mut is_header = vec![false; n];
+    if n == 0 {
+        return is_header;
+    }
+    // 0 = unvisited, 1 = on stack (gray), 2 = finished (black).
+    let mut color = vec![0u8; n];
+    let mut stack: Vec<(usize, u8)> = Vec::with_capacity(n.min(64));
+
+    let push_succs = |bb_idx: usize, out: &mut [Option<usize>; 2]| -> usize {
+        match func.blocks[bb_idx].term {
+            Terminator::Goto(t)
+            | Terminator::Call { next: t, .. }
+            | Terminator::CallIndirect { next: t, .. }
+            | Terminator::VtableCall { next: t, .. }
+            | Terminator::CallExtern { next: t, .. } => {
+                out[0] = Some(t.index());
+                1
             }
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
-                if then_bb.index() <= bb_idx {
-                    is_header[then_bb.index()] = true;
-                }
-                if else_bb.index() <= bb_idx {
-                    is_header[else_bb.index()] = true;
-                }
+                out[0] = Some(then_bb.index());
+                out[1] = Some(else_bb.index());
+                2
             }
-            Terminator::Call { next, .. }
-            | Terminator::CallIndirect { next, .. }
-            | Terminator::VtableCall { next, .. }
-            | Terminator::CallExtern { next, .. }
-                if next.index() <= bb_idx =>
-            {
-                is_header[next.index()] = true;
+            Terminator::Return(_) | Terminator::PanicRaise { .. } | Terminator::Unreachable => 0,
+        }
+    };
+
+    for root in 0..n {
+        if color[root] != 0 {
+            continue;
+        }
+        color[root] = 1;
+        stack.push((root, 0));
+        while let Some((u, next_edge)) = stack.pop() {
+            let mut succs = [None, None];
+            let count = push_succs(u, &mut succs);
+            if (next_edge as usize) < count {
+                stack.push((u, next_edge + 1));
+                let v = succs[next_edge as usize].unwrap();
+                match color[v] {
+                    0 => {
+                        color[v] = 1;
+                        stack.push((v, 0));
+                    }
+                    1 => {
+                        is_header[v] = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u] = 2;
             }
-            _ => {}
         }
     }
     is_header
+}
+
+/// Returns a per-local mask of locals whose own header address is taken directly
+/// (e.g. `&s` via `Rvalue::AddrOf(Place { base: Local(lid), projections: [] })` or
+/// `MirSelectCase::Recv` writing directly to a local slot). Taking `&s[i]` only takes the
+/// address of an element inside the backing buffer and does NOT mark `s` header-aliased.
+fn compute_slice_header_addr_taken(func: &MirFunction) -> Vec<bool> {
+    let mut taken = vec![false; func.locals.len()];
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            if let MirStmt::Assign { rvalue, .. } = stmt {
+                match rvalue {
+                    Rvalue::AddrOf(place) => {
+                        if let PlaceBase::Local(lid) = place.base
+                            && place.projections.is_empty()
+                        {
+                            taken[lid.index()] = true;
+                        }
+                    }
+                    Rvalue::Select { cases, .. } => {
+                        for c in cases {
+                            if let MirSelectCase::Recv { dst: Some(lid), .. } = c {
+                                taken[lid.index()] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    taken
 }
 
 fn std_intrinsic_may_safepoint(kind: StdIntrinsic) -> bool {
@@ -2701,6 +2778,7 @@ pub(crate) fn lower_function<M: Module>(
     } else {
         vec![false; func.locals.len()]
     };
+    let slice_addr_taken = compute_slice_header_addr_taken(func);
 
     let mut backings: Vec<LocalBacking> = Vec::with_capacity(func.locals.len());
     let mut gc_roots: Vec<(StackSlot, TypeLayout)> = Vec::new();
@@ -2749,7 +2827,22 @@ pub(crate) fn lower_function<M: Module>(
                     if root_this && layout.has_pointers() {
                         gc_roots.push((slot, layout.clone()));
                     }
-                    LocalBacking::Stack(slot)
+                    if !has_panic_frame
+                        && !slice_addr_taken[idx]
+                        && matches!(lctx.types.underlying_kind(local.ty), TyKind::Slice(_))
+                    {
+                        let ptr = builder.declare_var(types::I64);
+                        let len = builder.declare_var(types::I64);
+                        let cap = builder.declare_var(types::I64);
+                        LocalBacking::RootedSlice {
+                            slot,
+                            ptr,
+                            len,
+                            cap,
+                        }
+                    } else {
+                        LocalBacking::Stack(slot)
+                    }
                 }
             }
             Storage::Register => match clif_scalar_type(local.ty, lctx.types) {
@@ -2757,7 +2850,11 @@ pub(crate) fn lower_function<M: Module>(
                     if root_this && layout.has_pointers() {
                         let slot = create_stack_slot(&mut builder, &scalar_ptr_layout);
                         gc_roots.push((slot, scalar_ptr_layout.clone()));
-                        LocalBacking::Stack(slot)
+                        if has_panic_frame {
+                            LocalBacking::Stack(slot)
+                        } else {
+                            LocalBacking::RootedReg(builder.declare_var(ty), slot)
+                        }
                     } else if has_panic_frame {
                         // In functions with `defer`, keep all locals in stack slots so `setjmp`/
                         // `longjmp` panic unwinding never clobbers register-allocated values
@@ -2879,6 +2976,25 @@ pub(crate) fn lower_function<M: Module>(
     }
     let has_gc_frame = !gc_roots.is_empty();
 
+    // Initialize SSA mirror variables for `RootedReg` and `RootedSlice` locals so Cranelift's
+    // SSA construction always sees a dominating definition even on conditional branches.
+    let mut cached_zero_i64: Option<Value> = None;
+    for &b in &backings {
+        match b {
+            LocalBacking::RootedReg(var, _) => {
+                let z = *cached_zero_i64.get_or_insert_with(|| builder.ins().iconst(types::I64, 0));
+                builder.def_var(var, z);
+            }
+            LocalBacking::RootedSlice { ptr, len, cap, .. } => {
+                let z = *cached_zero_i64.get_or_insert_with(|| builder.ins().iconst(types::I64, 0));
+                builder.def_var(ptr, z);
+                builder.def_var(len, z);
+                builder.def_var(cap, z);
+            }
+            _ => {}
+        }
+    }
+
     // Unpack closure capture pointers from `env_ptr` into their GC-rooted `cap_ptr_local`s.
     if let Some(env_ptr) = closure_env_ptr
         && !func.captures.is_empty()
@@ -2905,7 +3021,15 @@ pub(crate) fn lower_function<M: Module>(
             LocalBacking::Reg(var) | LocalBacking::ParamPtr(var) => {
                 builder.def_var(var, incoming);
             }
-            LocalBacking::Stack(slot) | LocalBacking::ParamPtrSlot(slot) => {
+            LocalBacking::RootedReg(var, slot) => {
+                builder.def_var(var, incoming);
+                let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                let flags = default_mem_flags(&mut builder);
+                builder.ins().store(flags, incoming, addr, 0);
+            }
+            LocalBacking::Stack(slot)
+            | LocalBacking::ParamPtrSlot(slot)
+            | LocalBacking::RootedSlice { slot, .. } => {
                 let addr = builder.ins().stack_addr(types::I64, slot, 0);
                 let flags = default_mem_flags(&mut builder);
                 builder.ins().store(flags, incoming, addr, 0);
@@ -3019,6 +3143,9 @@ pub(crate) fn lower_function<M: Module>(
                         &backings,
                         &mut builder,
                     );
+                    if !matches!(rvalue, Rvalue::SliceAppend { .. }) {
+                        sync_rooted_slice_place_from_slot(dst, &backings, &mut builder);
+                    }
                 }
                 MirStmt::MapSet {
                     map,
@@ -3037,28 +3164,65 @@ pub(crate) fn lower_function<M: Module>(
                         &mut builder,
                     )
                     .expect("map handle must be scalar");
-                    let key_ptr = stage_operand_to_ptr(
-                        key,
-                        *key_ty,
-                        func,
-                        &mut lctx,
-                        module,
-                        rt,
-                        &backings,
-                        &mut builder,
-                    );
-                    let val_ptr = stage_operand_to_ptr(
-                        val,
-                        *val_ty,
-                        func,
-                        &mut lctx,
-                        module,
-                        rt,
-                        &backings,
-                        &mut builder,
-                    );
-                    let fref = module.declare_func_in_func(rt.map_set, builder.func);
-                    builder.ins().call(fref, &[map_ptr, key_ptr, val_ptr]);
+                    let kl = lctx.layout_of(*key_ty);
+                    let vl = lctx.layout_of(*val_ty);
+                    if clif_scalar_type(*key_ty, lctx.types) == Some(types::I64)
+                        && clif_scalar_type(*val_ty, lctx.types) == Some(types::I64)
+                        && !kl.has_pointers()
+                        && !vl.has_pointers()
+                    {
+                        let k_val = lower_scalar_operand(
+                            key,
+                            func,
+                            &mut lctx,
+                            module,
+                            rt,
+                            &backings,
+                            &mut builder,
+                        )
+                        .expect("i64 map key must be scalar");
+                        let v_val = lower_scalar_operand(
+                            val,
+                            func,
+                            &mut lctx,
+                            module,
+                            rt,
+                            &backings,
+                            &mut builder,
+                        )
+                        .expect("i64 map val must be scalar");
+                        let rt_fid = declare_lazy_rt_fn(
+                            module,
+                            "mink_rt_map_set_i64",
+                            &[types::I64, types::I64, types::I64],
+                            None,
+                        );
+                        let fref = module.declare_func_in_func(rt_fid, builder.func);
+                        builder.ins().call(fref, &[map_ptr, k_val, v_val]);
+                    } else {
+                        let key_ptr = stage_operand_to_ptr(
+                            key,
+                            *key_ty,
+                            func,
+                            &mut lctx,
+                            module,
+                            rt,
+                            &backings,
+                            &mut builder,
+                        );
+                        let val_ptr = stage_operand_to_ptr(
+                            val,
+                            *val_ty,
+                            func,
+                            &mut lctx,
+                            module,
+                            rt,
+                            &backings,
+                            &mut builder,
+                        );
+                        let fref = module.declare_func_in_func(rt.map_set, builder.func);
+                        builder.ins().call(fref, &[map_ptr, key_ptr, val_ptr]);
+                    }
                 }
                 MirStmt::MapDelete { map, key, key_ty } => {
                     let map_ptr = lower_scalar_operand(
@@ -3128,6 +3292,10 @@ pub(crate) fn lower_function<M: Module>(
                     );
                     let fref = module.declare_func_in_func(rt_fid, builder.func);
                     builder.ins().call(fref, &[map_ptr, keys_addr, vals_addr]);
+                    sync_rooted_slice_local_from_slot(*keys_dst, &backings, &mut builder);
+                    if let Some(vd) = vals_dst {
+                        sync_rooted_slice_local_from_slot(*vd, &backings, &mut builder);
+                    }
                 }
                 MirStmt::GoSpawn { target, args, .. } => {
                     let spec_idx = go_thunks.by_site[&(func_idx, bb_idx, stmt_idx)];
@@ -3460,8 +3628,11 @@ pub(crate) fn lower_function<M: Module>(
                 }
 
                 let call = builder.ins().call(callee_ref, &arg_vals);
-                if !lctx.types.is_aggregate(callee_ret_ty)
-                    && let Some(dst_local) = dst
+                if lctx.types.is_aggregate(callee_ret_ty) {
+                    if let Some(dst_local) = dst {
+                        sync_rooted_slice_local_from_slot(*dst_local, &backings, &mut builder);
+                    }
+                } else if let Some(dst_local) = dst
                     && let Some(&res) = builder.inst_results(call).first()
                 {
                     store_scalar_to_local(*dst_local, res, &backings, &mut builder);
@@ -3553,8 +3724,11 @@ pub(crate) fn lower_function<M: Module>(
                 }
 
                 let call = builder.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
-                if !lctx.types.is_aggregate(*ret_ty)
-                    && let Some(dst_local) = dst
+                if lctx.types.is_aggregate(*ret_ty) {
+                    if let Some(dst_local) = dst {
+                        sync_rooted_slice_local_from_slot(*dst_local, &backings, &mut builder);
+                    }
+                } else if let Some(dst_local) = dst
                     && let Some(&res) = builder.inst_results(call).first()
                 {
                     store_scalar_to_local(*dst_local, res, &backings, &mut builder);
@@ -3660,8 +3834,11 @@ pub(crate) fn lower_function<M: Module>(
                 }
 
                 let call = builder.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
-                if !lctx.types.is_aggregate(ret_ty)
-                    && let Some(dst_local) = dst
+                if lctx.types.is_aggregate(ret_ty) {
+                    if let Some(dst_local) = dst {
+                        sync_rooted_slice_local_from_slot(*dst_local, &backings, &mut builder);
+                    }
+                } else if let Some(dst_local) = dst
                     && let Some(&res) = builder.inst_results(call).first()
                 {
                     store_scalar_to_local(*dst_local, res, &backings, &mut builder);
@@ -4195,13 +4372,50 @@ fn operand_ty(op: &Operand, func: &MirFunction, lctx: &mut LowerCtx<'_>) -> TyId
     }
 }
 
+fn sync_rooted_slice_local_from_slot(
+    id: LocalId,
+    backings: &[LocalBacking],
+    builder: &mut FunctionBuilder<'_>,
+) {
+    if let LocalBacking::RootedSlice {
+        slot,
+        ptr,
+        len,
+        cap,
+    } = backings[id.index()]
+    {
+        let addr = builder.ins().stack_addr(types::I64, slot, 0);
+        let flags = default_mem_flags(builder);
+        let p = builder.ins().load(types::I64, flags, addr, 0);
+        let l = builder.ins().load(types::I64, flags, addr, 8);
+        let c = builder.ins().load(types::I64, flags, addr, 16);
+        builder.def_var(ptr, p);
+        builder.def_var(len, l);
+        builder.def_var(cap, c);
+    }
+}
+
+fn sync_rooted_slice_place_from_slot(
+    place: &Place,
+    backings: &[LocalBacking],
+    builder: &mut FunctionBuilder<'_>,
+) {
+    if place.projections.is_empty()
+        && let PlaceBase::Local(lid) = place.base
+    {
+        sync_rooted_slice_local_from_slot(lid, backings, builder);
+    }
+}
+
 fn lower_local_addr(
     id: LocalId,
     backings: &[LocalBacking],
     builder: &mut FunctionBuilder<'_>,
 ) -> Value {
     match backings[id.index()] {
-        LocalBacking::Stack(slot) => builder.ins().stack_addr(types::I64, slot, 0),
+        LocalBacking::Stack(slot)
+        | LocalBacking::RootedReg(_, slot)
+        | LocalBacking::RootedSlice { slot, .. } => builder.ins().stack_addr(types::I64, slot, 0),
         LocalBacking::Heap(var) | LocalBacking::ParamPtr(var) => builder.use_var(var),
         LocalBacking::HeapSlot(slot) | LocalBacking::ParamPtrSlot(slot) => {
             let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
@@ -4222,7 +4436,13 @@ fn store_scalar_to_local(
 ) {
     match backings[id.index()] {
         LocalBacking::Reg(var) => builder.def_var(var, val),
-        LocalBacking::Stack(slot) => {
+        LocalBacking::RootedReg(var, slot) => {
+            builder.def_var(var, val);
+            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let flags = default_mem_flags(builder);
+            builder.ins().store(flags, val, addr, 0);
+        }
+        LocalBacking::Stack(slot) | LocalBacking::RootedSlice { slot, .. } => {
             let addr = builder.ins().stack_addr(types::I64, slot, 0);
             let flags = default_mem_flags(builder);
             builder.ins().store(flags, val, addr, 0);
@@ -4264,15 +4484,61 @@ fn lower_place_addr<M: Module>(
         PlaceBase::Local(lid) => {
             let mut ty = func.locals[lid.index()].ty;
             let addr = match backings[lid.index()] {
-                LocalBacking::Reg(var) => {
-                    assert!(
-                        matches!(iter.next(), Some(Projection::Deref)),
-                        "cannot take address of register local %{} without deref",
-                        lid.0
-                    );
-                    let peeled = lctx.types.peel_newtype(ty);
-                    ty = lctx.types.pointee(peeled).expect("deref on non-pointer");
-                    builder.use_var(var)
+                LocalBacking::Reg(var) | LocalBacking::RootedReg(var, _) => {
+                    if matches!(iter.peek(), Some(Projection::Deref)) {
+                        iter.next();
+                        let peeled = lctx.types.peel_newtype(ty);
+                        ty = lctx.types.pointee(peeled).expect("deref on non-pointer");
+                        builder.use_var(var)
+                    } else if let LocalBacking::RootedReg(_, slot) = backings[lid.index()] {
+                        builder.ins().stack_addr(types::I64, slot, 0)
+                    } else {
+                        panic!(
+                            "cannot take address of register local %{} without deref",
+                            lid.0
+                        );
+                    }
+                }
+                LocalBacking::RootedSlice { slot, ptr, len, .. } => {
+                    if let Some(&&Projection::Index(idx_local)) = iter.peek() {
+                        iter.next();
+                        let elem_ty = match *lctx.types.underlying_kind(ty) {
+                            TyKind::Slice(e) => e,
+                            _ => TyId::ERROR,
+                        };
+                        let data_ptr = builder.use_var(ptr);
+                        let slice_len = builder.use_var(len);
+                        let idx_val = lower_scalar_operand(
+                            &Operand::Place(Place::local(idx_local)),
+                            func,
+                            lctx,
+                            module,
+                            rt,
+                            backings,
+                            builder,
+                        )
+                        .expect("index must be scalar int");
+                        emit_inline_bounds_check(module, rt, idx_val, slice_len, builder);
+                        let elem_size = lctx.layout_of(elem_ty).size as i64;
+                        let elem_addr = if elem_size == 0 {
+                            data_ptr
+                        } else {
+                            let byte_off = if elem_size == 1 {
+                                idx_val
+                            } else if (elem_size as u64).is_power_of_two() {
+                                builder
+                                    .ins()
+                                    .ishl_imm_u(idx_val, (elem_size as u64).trailing_zeros() as i64)
+                            } else {
+                                builder.ins().imul_imm_s(idx_val, elem_size)
+                            };
+                            builder.ins().iadd(data_ptr, byte_off)
+                        };
+                        ty = elem_ty;
+                        elem_addr
+                    } else {
+                        builder.ins().stack_addr(types::I64, slot, 0)
+                    }
                 }
                 LocalBacking::Stack(slot) => builder.ins().stack_addr(types::I64, slot, 0),
                 LocalBacking::Heap(var) | LocalBacking::ParamPtr(var) => builder.use_var(var),
@@ -4361,6 +4627,10 @@ fn lower_place_addr<M: Module>(
                 } else {
                     let byte_off = if elem_size == 1 {
                         idx_val
+                    } else if (elem_size as u64).is_power_of_two() {
+                        builder
+                            .ins()
+                            .ishl_imm_u(idx_val, (elem_size as u64).trailing_zeros() as i64)
                     } else {
                         builder.ins().imul_imm_s(idx_val, elem_size)
                     };
@@ -4388,7 +4658,8 @@ fn lower_scalar_operand<M: Module>(
         Operand::Place(place) => {
             if place.projections.is_empty()
                 && let PlaceBase::Local(lid) = place.base
-                && let LocalBacking::Reg(var) = backings[lid.index()]
+                && let LocalBacking::Reg(var) | LocalBacking::RootedReg(var, _) =
+                    backings[lid.index()]
             {
                 return Some(builder.use_var(var));
             }
@@ -4802,14 +5073,118 @@ fn lower_assign<M: Module>(
     {
         let dst_addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
         let slice_addr = lower_aggregate_operand(slice, func, lctx, module, rt, backings, builder);
-        let elem_ptr =
-            stage_operand_to_ptr(elem, *elem_ty, func, lctx, module, rt, backings, builder);
+        let flags = default_mem_flags(builder);
+        let (s_ptr, s_len, s_cap) = if let Operand::Place(sp) = slice
+            && sp.projections.is_empty()
+            && let PlaceBase::Local(slid) = sp.base
+            && let LocalBacking::RootedSlice { ptr, len, cap, .. } = backings[slid.index()]
+        {
+            (
+                builder.use_var(ptr),
+                builder.use_var(len),
+                builder.use_var(cap),
+            )
+        } else {
+            (
+                builder.ins().load(types::I64, flags, slice_addr, 0),
+                builder.ins().load(types::I64, flags, slice_addr, 8),
+                builder.ins().load(types::I64, flags, slice_addr, 16),
+            )
+        };
         let layout = lctx.layout_of(*elem_ty);
+        let elem_is_agg = lctx.types.is_aggregate(*elem_ty);
+        let (elem_agg_addr, elem_scalar_val) = if elem_is_agg {
+            (
+                Some(lower_aggregate_operand(
+                    elem, func, lctx, module, rt, backings, builder,
+                )),
+                None,
+            )
+        } else {
+            (
+                None,
+                lower_scalar_operand(elem, func, lctx, module, rt, backings, builder),
+            )
+        };
         if dst_is_heap {
-            let flags = default_mem_flags(builder);
-            let src_buf_ptr = builder.ins().load(types::I64, flags, slice_addr, 0);
-            emit_write_barrier_scalar(module, rt, dst_addr, src_buf_ptr, builder);
+            emit_write_barrier_scalar(module, rt, dst_addr, s_ptr, builder);
         }
+
+        if layout.size == 0 {
+            let elem_ptr = builder.ins().iconst(types::I64, 0);
+            let esize = builder.ins().iconst(types::I64, 0);
+            let ealign = builder.ins().iconst(types::I64, layout.align.max(1) as i64);
+            let ebm = builder.ins().iconst(types::I64, 0);
+            let fref = module.declare_func_in_func(rt.slice_append, builder.func);
+            builder
+                .ins()
+                .call(fref, &[slice_addr, elem_ptr, esize, ealign, ebm, dst_addr]);
+            sync_rooted_slice_place_from_slot(dst, backings, builder);
+            return;
+        }
+
+        let fast_bb = builder.create_block();
+        let slow_bb = builder.create_block();
+        let merge_bb = builder.create_block();
+        builder.set_cold_block(slow_bb);
+        let can_fast = builder.ins().icmp(IntCC::UnsignedLessThan, s_len, s_cap);
+        builder.ins().brif(can_fast, fast_bb, &[], slow_bb, &[]);
+
+        builder.switch_to_block(fast_bb);
+        let esize_i64 = layout.size as i64;
+        let byte_off = if esize_i64 == 1 {
+            s_len
+        } else if (esize_i64 as u64).is_power_of_two() {
+            builder
+                .ins()
+                .ishl_imm_u(s_len, (esize_i64 as u64).trailing_zeros() as i64)
+        } else {
+            builder.ins().imul_imm_s(s_len, esize_i64)
+        };
+        let elem_dst = builder.ins().iadd(s_ptr, byte_off);
+        if let Some(src_addr) = elem_agg_addr {
+            if layout.has_pointers() {
+                emit_write_barrier_layout(module, rt, Some(elem_dst), src_addr, &layout, builder);
+            }
+            copy_memory(
+                builder,
+                target_config,
+                elem_dst,
+                src_addr,
+                layout.size,
+                layout.align,
+            );
+        } else if let Some(val) = elem_scalar_val {
+            if layout.has_pointers() {
+                emit_write_barrier_scalar(module, rt, elem_dst, val, builder);
+            }
+            builder.ins().store(flags, val, elem_dst, 0);
+        }
+        let new_len = builder.ins().iadd_imm_s(s_len, 1);
+        builder.ins().store(flags, s_ptr, dst_addr, 0);
+        builder.ins().store(flags, new_len, dst_addr, 8);
+        builder.ins().store(flags, s_cap, dst_addr, 16);
+        if dst.projections.is_empty()
+            && let PlaceBase::Local(dlid) = dst.base
+            && let LocalBacking::RootedSlice { ptr, len, cap, .. } = backings[dlid.index()]
+        {
+            builder.def_var(ptr, s_ptr);
+            builder.def_var(len, new_len);
+            builder.def_var(cap, s_cap);
+        }
+        builder.ins().jump(merge_bb, &[]);
+
+        builder.switch_to_block(slow_bb);
+        let elem_ptr = if let Some(src_addr) = elem_agg_addr {
+            src_addr
+        } else if let Some(val) = elem_scalar_val {
+            let slot = create_stack_slot(builder, &layout);
+            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            builder.ins().store(flags, val, addr, 0);
+            addr
+        } else {
+            builder.ins().iconst(types::I64, 0)
+        };
         if layout.has_ext_bitmap() {
             let desc_ptr = emit_type_desc_ptr(module, &layout, builder);
             let rt_fid = declare_lazy_rt_fn(
@@ -4831,6 +5206,10 @@ fn lower_assign<M: Module>(
                 .ins()
                 .call(fref, &[slice_addr, elem_ptr, esize, ealign, ebm, dst_addr]);
         }
+        sync_rooted_slice_place_from_slot(dst, backings, builder);
+        builder.ins().jump(merge_bb, &[]);
+
+        builder.switch_to_block(merge_bb);
         return;
     }
 
@@ -5014,22 +5393,52 @@ fn lower_assign<M: Module>(
         };
         let map_ptr = lower_scalar_operand(map, func, lctx, module, rt, backings, builder)
             .expect("map handle must be scalar");
-        let key_ptr = stage_operand_to_ptr(key, *key_ty, func, lctx, module, rt, backings, builder);
+        let kl = lctx.layout_of(*key_ty);
         let vl = lctx.layout_of(*val_ty);
-        if dst_is_heap && vl.has_pointers() {
-            let zero = builder.ins().iconst(types::I64, 0);
-            emit_write_barrier_layout(module, rt, Some(payload_addr), zero, &vl, builder);
-            zero_memory(builder, target_config, payload_addr, vl.size);
-        }
-        let fref = module.declare_func_in_func(rt.map_get, builder.func);
-        let call = builder.ins().call(fref, &[map_ptr, key_ptr, payload_addr]);
-        if dst_is_heap && vl.has_pointers() {
-            emit_write_barrier_layout(module, rt, None, payload_addr, &vl, builder);
-        }
-        let found_i8 = builder.inst_results(call)[0];
-        let tag_i32 = builder.ins().uextend(types::I32, found_i8);
         let flags = default_mem_flags(builder);
-        builder.ins().store(flags, tag_i32, dst_addr, 0);
+        let found_i8 = if clif_scalar_type(*key_ty, lctx.types) == Some(types::I64)
+            && clif_scalar_type(*val_ty, lctx.types) == Some(types::I64)
+            && !kl.has_pointers()
+            && !vl.has_pointers()
+        {
+            let k_val = lower_scalar_operand(key, func, lctx, module, rt, backings, builder)
+                .expect("i64 map key must be scalar");
+            let rt_fid = declare_lazy_rt_fn(
+                module,
+                "mink_rt_map_get_i64",
+                &[types::I64, types::I64, types::I64],
+                Some(types::I8),
+            );
+            let fref = module.declare_func_in_func(rt_fid, builder.func);
+            let call = builder.ins().call(fref, &[map_ptr, k_val, payload_addr]);
+            builder.inst_results(call)[0]
+        } else {
+            let key_ptr =
+                stage_operand_to_ptr(key, *key_ty, func, lctx, module, rt, backings, builder);
+            if dst_is_heap && vl.has_pointers() {
+                let zero = builder.ins().iconst(types::I64, 0);
+                emit_write_barrier_layout(module, rt, Some(payload_addr), zero, &vl, builder);
+                zero_memory(builder, target_config, payload_addr, vl.size);
+            } else if el.is_null_ptr_niche {
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().store(flags, zero, dst_addr, 0);
+            }
+            let fref = module.declare_func_in_func(rt.map_get, builder.func);
+            let call = builder.ins().call(fref, &[map_ptr, key_ptr, payload_addr]);
+            if dst_is_heap && vl.has_pointers() {
+                emit_write_barrier_layout(module, rt, None, payload_addr, &vl, builder);
+            }
+            builder.inst_results(call)[0]
+        };
+        if !el.is_null_ptr_niche {
+            let tag_i32 = builder.ins().uextend(types::I32, found_i8);
+            builder.ins().store(flags, tag_i32, dst_addr, 0);
+        } else {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let cur = builder.ins().load(types::I64, flags, dst_addr, 0);
+            let masked = builder.ins().select(found_i8, cur, zero);
+            builder.ins().store(flags, masked, dst_addr, 0);
+        }
         return;
     }
 
@@ -5045,10 +5454,14 @@ fn lower_assign<M: Module>(
         let ch_ptr = lower_scalar_operand(chan, func, lctx, module, rt, backings, builder)
             .expect("chan handle must be scalar");
         let elem_layout = lctx.layout_of(*elem_ty);
+        let flags = default_mem_flags(builder);
         if dst_is_heap && elem_layout.has_pointers() {
             let zero = builder.ins().iconst(types::I64, 0);
             emit_write_barrier_layout(module, rt, Some(payload_addr), zero, &elem_layout, builder);
             zero_memory(builder, target_config, payload_addr, elem_layout.size);
+        } else if el.is_null_ptr_niche {
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(flags, zero, dst_addr, 0);
         }
         let fref = module.declare_func_in_func(rt.chan_recv, builder.func);
         let call = builder.ins().call(fref, &[ch_ptr, payload_addr]);
@@ -5056,9 +5469,15 @@ fn lower_assign<M: Module>(
             emit_write_barrier_layout(module, rt, None, payload_addr, &elem_layout, builder);
         }
         let ok_i8 = builder.inst_results(call)[0];
-        let tag_i32 = builder.ins().uextend(types::I32, ok_i8);
-        let flags = default_mem_flags(builder);
-        builder.ins().store(flags, tag_i32, dst_addr, 0);
+        if !el.is_null_ptr_niche {
+            let tag_i32 = builder.ins().uextend(types::I32, ok_i8);
+            builder.ins().store(flags, tag_i32, dst_addr, 0);
+        } else {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let cur = builder.ins().load(types::I64, flags, dst_addr, 0);
+            let masked = builder.ins().select(ok_i8, cur, zero);
+            builder.ins().store(flags, masked, dst_addr, 0);
+        }
         return;
     }
 
@@ -5069,6 +5488,20 @@ fn lower_assign<M: Module>(
     {
         let dst_addr = lower_place_addr(dst, func, lctx, module, rt, backings, builder);
         let el = lctx.enum_layout_of(dst_ty);
+        if el.is_null_ptr_niche {
+            let val = if *variant_idx == 0 {
+                builder.ins().iconst(types::I64, 0)
+            } else {
+                lower_scalar_operand(&fields[0], func, lctx, module, rt, backings, builder)
+                    .expect("niche Option[*T] Some payload must be scalar pointer")
+            };
+            if dst_is_heap {
+                emit_write_barrier_scalar(module, rt, dst_addr, val, builder);
+            }
+            let flags = default_mem_flags(builder);
+            builder.ins().store(flags, val, dst_addr, 0);
+            return;
+        }
         let field_tys = lctx
             .types
             .variant_payloads(dst_ty, lctx.enums, lctx.impls)
@@ -5510,16 +5943,54 @@ fn lower_scalar_rvalue<M: Module>(
             place, func, lctx, module, rt, backings, builder,
         )),
         Rvalue::EnumTag(op) => {
+            let op_ty = operand_ty(op, func, lctx);
+            let el = lctx.enum_layout_of(op_ty);
             let addr = lower_aggregate_operand(op, func, lctx, module, rt, backings, builder);
             let flags = default_mem_flags(builder);
-            Some(builder.ins().load(types::I32, flags, addr, 0))
+            if el.is_null_ptr_niche {
+                let ptr_val = builder.ins().load(types::I64, flags, addr, 0);
+                let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, ptr_val, 0);
+                Some(builder.ins().uextend(types::I32, is_some))
+            } else {
+                Some(builder.ins().load(types::I32, flags, addr, 0))
+            }
         }
         Rvalue::StrEq { lhs, rhs, invert } => {
             let lhs_addr = lower_aggregate_operand(lhs, func, lctx, module, rt, backings, builder);
             let rhs_addr = lower_aggregate_operand(rhs, func, lctx, module, rt, backings, builder);
+            let flags = default_mem_flags(builder);
+            let l_len = builder.ins().load(types::I64, flags, lhs_addr, 8);
+            let r_len = builder.ins().load(types::I64, flags, rhs_addr, 8);
+            let same_len = builder.ins().icmp(IntCC::Equal, l_len, r_len);
+            let cmp_bb = builder.create_block();
+            let call_bb = builder.create_block();
+            let merge_bb = builder.create_block();
+            builder.append_block_param(merge_bb, types::I8);
+            let zero8 = builder.ins().iconst(types::I8, 0);
+            let one8 = builder.ins().iconst(types::I8, 1);
+            builder
+                .ins()
+                .brif(same_len, cmp_bb, &[], merge_bb, &[zero8.into()]);
+
+            builder.switch_to_block(cmp_bb);
+            let l_ptr = builder.ins().load(types::I64, flags, lhs_addr, 0);
+            let r_ptr = builder.ins().load(types::I64, flags, rhs_addr, 0);
+            let same_ptr = builder.ins().icmp(IntCC::Equal, l_ptr, r_ptr);
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            let is_empty = builder.ins().icmp(IntCC::Equal, l_len, zero64);
+            let triv_eq = builder.ins().bor(same_ptr, is_empty);
+            builder
+                .ins()
+                .brif(triv_eq, merge_bb, &[one8.into()], call_bb, &[]);
+
+            builder.switch_to_block(call_bb);
             let fref = module.declare_func_in_func(rt.str_eq, builder.func);
             let call = builder.ins().call(fref, &[lhs_addr, rhs_addr]);
-            let eq = builder.inst_results(call)[0];
+            let eq_call = builder.inst_results(call)[0];
+            builder.ins().jump(merge_bb, &[eq_call.into()]);
+
+            builder.switch_to_block(merge_bb);
+            let eq = builder.block_params(merge_bb)[0];
             if *invert {
                 let one = builder.ins().iconst(types::I8, 1);
                 Some(builder.ins().bxor(eq, one))
@@ -5558,6 +6029,13 @@ fn lower_scalar_rvalue<M: Module>(
                 Some(builder.ins().iconst(types::I64, n as i64))
             }
             _ => {
+                if let Operand::Place(tp) = target
+                    && tp.projections.is_empty()
+                    && let PlaceBase::Local(lid) = tp.base
+                    && let LocalBacking::RootedSlice { len, .. } = backings[lid.index()]
+                {
+                    return Some(builder.use_var(len));
+                }
                 let addr =
                     lower_aggregate_operand(target, func, lctx, module, rt, backings, builder);
                 let flags = default_mem_flags(builder);
@@ -5577,6 +6055,13 @@ fn lower_scalar_rvalue<M: Module>(
                 Some(builder.ins().iconst(types::I64, n as i64))
             }
             _ => {
+                if let Operand::Place(tp) = target
+                    && tp.projections.is_empty()
+                    && let PlaceBase::Local(lid) = tp.base
+                    && let LocalBacking::RootedSlice { cap, .. } = backings[lid.index()]
+                {
+                    return Some(builder.use_var(cap));
+                }
                 let addr =
                     lower_aggregate_operand(target, func, lctx, module, rt, backings, builder);
                 let flags = default_mem_flags(builder);
@@ -5672,15 +6157,27 @@ fn lower_scalar_rvalue<M: Module>(
                                 let el = lctx.enum_layout_of(opt_ty);
                                 let payload_off = el.variant_field_offsets[1][0];
                                 let dst_addr = lower_local_addr(*lid, backings, builder);
-                                // Zero 4-byte tag word so writing `u8` at byte 0 yields exact little-endian `u32` tag 0/1.
-                                let z32 = builder.ins().iconst(types::I32, 0);
-                                builder.ins().store(flags, z32, dst_addr, 0);
-                                let p_addr = if payload_off == 0 {
-                                    dst_addr
+                                if el.is_null_ptr_niche {
+                                    // Zero the 8-byte niche Option[*T] slot (`None`) and pass a
+                                    // separate 1-byte scratch `ok_out` so writing `ok` doesn't
+                                    // clobber the received pointer at offset 0.
+                                    builder.ins().store(flags, zero64, dst_addr, 0);
+                                    let ok_slot = builder.create_sized_stack_slot(
+                                        StackSlotData::new(StackSlotKind::ExplicitSlot, 1, 0),
+                                    );
+                                    let ok_addr = builder.ins().stack_addr(types::I64, ok_slot, 0);
+                                    (dst_addr, ok_addr)
                                 } else {
-                                    builder.ins().iadd_imm_s(dst_addr, payload_off as i64)
-                                };
-                                (p_addr, dst_addr)
+                                    // Zero 4-byte tag word so writing `u8` at byte 0 yields exact little-endian `u32` tag 0/1.
+                                    let z32 = builder.ins().iconst(types::I32, 0);
+                                    builder.ins().store(flags, z32, dst_addr, 0);
+                                    let p_addr = if payload_off == 0 {
+                                        dst_addr
+                                    } else {
+                                        builder.ins().iadd_imm_s(dst_addr, payload_off as i64)
+                                    };
+                                    (p_addr, dst_addr)
+                                }
                             } else {
                                 (zero64, zero64)
                             };

@@ -6,10 +6,12 @@
 //! via a strict-leaf `RwLock<MapTable>`, hybrid write barriers executed strictly outside
 //! `table` locks, and automatic reclamation when unreachable.
 
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::slice;
-use std::sync::RwLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
 
 use crate::gc::{
     self, maybe_trigger_gc_on_alloc, mink_rt_write_barrier_range, write_barrier_ptr_bitmap,
@@ -22,11 +24,175 @@ use crate::string::MinkString;
 pub const KEY_KIND_BYTES: i64 = 0;
 pub const KEY_KIND_STRING: i64 = 1;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotState {
-    Empty,
-    Occupied,
-    Tombstone,
+const CTRL_EMPTY: u8 = 0x80;
+const CTRL_TOMB: u8 = 0xFE;
+
+#[inline(always)]
+fn h2_tag(hash: u64) -> u8 {
+    (hash >> 57) as u8 // 0x00..=0x7F (never collides with CTRL_EMPTY / CTRL_TOMB)
+}
+
+#[inline(always)]
+fn hash_u64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (bytes.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let word = unsafe { ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64) };
+        h = (h ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = h.rotate_left(27);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let word = unsafe { ptr::read_unaligned(bytes.as_ptr().add(i) as *const u32) };
+        h = (h ^ u64::from(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 4;
+    }
+    while i < len {
+        h = (h ^ u64::from(bytes[i])).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 1;
+    }
+    h ^ (h >> 31)
+}
+
+/// Lightweight strict-leaf reader-writer spinlock (4 bytes, zero futex/poison overhead).
+///
+/// INVARIANT: Never held across blocking operations, syscalls, GC allocations, or safepoints.
+struct SpinRwLock<T> {
+    state: AtomicU32,
+    data: UnsafeCell<T>,
+}
+
+const RW_WRITER: u32 = 1 << 31;
+
+unsafe impl<T: Send + Sync> Sync for SpinRwLock<T> {}
+unsafe impl<T: Send> Send for SpinRwLock<T> {}
+
+struct SpinReadGuard<'a, T>(&'a SpinRwLock<T>);
+struct SpinWriteGuard<'a, T>(&'a SpinRwLock<T>);
+
+impl<T> Deref for SpinReadGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.data.get() }
+    }
+}
+
+impl<T> Drop for SpinReadGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl<T> Deref for SpinWriteGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.data.get() }
+    }
+}
+
+impl<T> DerefMut for SpinWriteGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.0.data.get() }
+    }
+}
+
+impl<T> Drop for SpinWriteGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.state.store(0, Ordering::Release);
+    }
+}
+
+impl<T> SpinRwLock<T> {
+    #[inline]
+    fn new(val: T) -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self) -> SpinReadGuard<'_, T> {
+        let prev = self.state.fetch_add(1, Ordering::Acquire);
+        if prev & RW_WRITER == 0 {
+            return SpinReadGuard(self);
+        }
+        self.state.fetch_sub(1, Ordering::Relaxed);
+        self.read_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&self) -> SpinReadGuard<'_, T> {
+        let mut spins = 0u32;
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s & RW_WRITER == 0
+                && self
+                    .state
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return SpinReadGuard(self);
+            }
+            spins += 1;
+            if spins <= 32 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+                spins = 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write(&self) -> SpinWriteGuard<'_, T> {
+        if self
+            .state
+            .compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return SpinWriteGuard(self);
+        }
+        self.write_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&self) -> SpinWriteGuard<'_, T> {
+        let mut spins = 0u32;
+        loop {
+            if self.state.load(Ordering::Relaxed) == 0
+                && self
+                    .state
+                    .compare_exchange_weak(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return SpinWriteGuard(self);
+            }
+            spins += 1;
+            if spins <= 32 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+                spins = 0;
+            }
+        }
+    }
 }
 
 /// Immutable type metadata for a `MinkMap` (read lock-free without touching `table`).
@@ -35,10 +201,12 @@ struct MapMeta {
     val_size: usize,
     key_kind: i64,
     val_bitmap: PtrBitmap,
+    has_ptrs: bool,
+    is_fast_u64: bool,
 }
 
 impl MapMeta {
-    #[inline]
+    #[inline(always)]
     fn key_ptr_bitmap(&self) -> u64 {
         if self.key_kind == KEY_KIND_STRING {
             1
@@ -47,21 +215,22 @@ impl MapMeta {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn has_any_pointers(&self) -> bool {
-        self.key_ptr_bitmap() != 0 || self.val_bitmap.has_pointers()
+        self.has_ptrs
     }
 
-    #[inline]
+    #[inline(always)]
     fn key_stride(&self) -> usize {
         self.key_size.max(1)
     }
 
-    #[inline]
+    #[inline(always)]
     fn val_stride(&self) -> usize {
         self.val_size.max(1)
     }
 
+    #[inline(always)]
     unsafe fn key_bytes<'a>(&self, key_ptr: *const u8) -> &'a [u8] {
         if self.key_kind == KEY_KIND_STRING {
             let s = unsafe { &*(key_ptr as *const MinkString) };
@@ -73,19 +242,36 @@ impl MapMeta {
         }
     }
 
+    #[inline(always)]
     unsafe fn hash_key(&self, key_ptr: *const u8) -> u64 {
+        if self.key_kind == KEY_KIND_BYTES && self.key_size == 8 {
+            return hash_u64(unsafe { ptr::read_unaligned(key_ptr as *const u64) });
+        }
         let bytes = unsafe { self.key_bytes(key_ptr) };
-        fnv1a(bytes)
+        hash_bytes(bytes)
     }
 
+    #[inline(always)]
     unsafe fn keys_equal(&self, a: *const u8, b: *const u8) -> bool {
+        if self.key_kind == KEY_KIND_BYTES && self.key_size == 8 {
+            return unsafe {
+                ptr::read_unaligned(a as *const u64) == ptr::read_unaligned(b as *const u64)
+            };
+        }
         let ba = unsafe { self.key_bytes(a) };
         let bb = unsafe { self.key_bytes(b) };
         ba == bb
     }
 }
 
-/// Mutable backing table synchronized by a strict-leaf `RwLock`.
+/// Backing entry storage: interleaved `(u64, u64)` for 8B-key/8B-val maps (4 entries per cache
+/// line), or generic byte arrays for arbitrary key/value layouts.
+enum MapStorage {
+    FastU64(Vec<(u64, u64)>),
+    Generic { keys: Vec<u8>, vals: Vec<u8> },
+}
+
+/// Mutable backing table synchronized by a strict-leaf `SpinRwLock`.
 ///
 /// INVARIANT: Methods on `MapTable` NEVER allocate from the Mink GC heap, NEVER poll GC
 /// safepoints, and NEVER invoke write barriers or acquire `HEAP` / `GRAY_QUEUE`. All
@@ -95,56 +281,188 @@ struct MapTable {
     len: usize,
     used: usize, // occupied + tombstones
     cap: usize,
-    states: Vec<SlotState>,
-    keys: Vec<u8>,
-    vals: Vec<u8>,
+    ctrl: Vec<u8>,
+    storage: MapStorage,
 }
 
 impl MapTable {
     fn new(meta: &MapMeta) -> Self {
         let cap = 8usize;
+        let storage = if meta.is_fast_u64 {
+            MapStorage::FastU64(vec![(0u64, 0u64); cap])
+        } else {
+            MapStorage::Generic {
+                keys: vec![0u8; cap * meta.key_stride()],
+                vals: vec![0u8; cap * meta.val_stride()],
+            }
+        };
         Self {
             len: 0,
             used: 0,
             cap,
-            states: vec![SlotState::Empty; cap],
-            keys: vec![0u8; cap * meta.key_stride()],
-            vals: vec![0u8; cap * meta.val_stride()],
+            ctrl: vec![CTRL_EMPTY; cap],
+            storage,
+        }
+    }
+
+    #[inline(always)]
+    fn slot_key_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
+        match &self.storage {
+            MapStorage::FastU64(entries) => (&entries[slot].0 as *const u64).cast::<u8>(),
+            MapStorage::Generic { keys, .. } => unsafe {
+                keys.as_ptr().add(slot * meta.key_stride())
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn slot_key_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
+        match &mut self.storage {
+            MapStorage::FastU64(entries) => (&mut entries[slot].0 as *mut u64).cast::<u8>(),
+            MapStorage::Generic { keys, .. } => unsafe {
+                keys.as_mut_ptr().add(slot * meta.key_stride())
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn slot_val_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
+        match &self.storage {
+            MapStorage::FastU64(entries) => (&entries[slot].1 as *const u64).cast::<u8>(),
+            MapStorage::Generic { vals, .. } => unsafe {
+                vals.as_ptr().add(slot * meta.val_stride())
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn slot_val_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
+        match &mut self.storage {
+            MapStorage::FastU64(entries) => (&mut entries[slot].1 as *mut u64).cast::<u8>(),
+            MapStorage::Generic { vals, .. } => unsafe {
+                vals.as_mut_ptr().add(slot * meta.val_stride())
+            },
         }
     }
 
     #[inline]
-    fn slot_key_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
-        unsafe { self.keys.as_ptr().add(slot * meta.key_stride()) }
+    fn get_u64(&self, key: u64) -> Option<u64> {
+        let MapStorage::FastU64(entries) = &self.storage else {
+            return None;
+        };
+        let hash = hash_u64(key);
+        let tag = h2_tag(hash);
+        let mask = self.cap - 1;
+        let mut idx = (hash as usize) & mask;
+        let ctrl = self.ctrl.as_ptr();
+        let ent = entries.as_ptr();
+        loop {
+            // SAFETY: `idx < self.cap == self.ctrl.len() == entries.len()`.
+            let c = unsafe { *ctrl.add(idx) };
+            if c == tag {
+                let pair = unsafe { *ent.add(idx) };
+                if pair.0 == key {
+                    return Some(pair.1);
+                }
+            } else if c == CTRL_EMPTY {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     #[inline]
-    fn slot_key_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
-        unsafe { self.keys.as_mut_ptr().add(slot * meta.key_stride()) }
+    fn set_u64(&mut self, key: u64, val: u64) {
+        if (self.used + 1) * 10 >= self.cap * 7 {
+            self.grow_u64();
+        }
+        let MapStorage::FastU64(entries) = &mut self.storage else {
+            return;
+        };
+        let hash = hash_u64(key);
+        let tag = h2_tag(hash);
+        let mask = self.cap - 1;
+        let mut idx = (hash as usize) & mask;
+        let mut first_tombstone: Option<usize> = None;
+        let ctrl = self.ctrl.as_mut_ptr();
+        let ent = entries.as_mut_ptr();
+        loop {
+            // SAFETY: `idx < self.cap`.
+            let c = unsafe { *ctrl.add(idx) };
+            if c == tag {
+                let pair = unsafe { &mut *ent.add(idx) };
+                if pair.0 == key {
+                    pair.1 = val;
+                    return;
+                }
+            } else if c == CTRL_EMPTY {
+                let target = first_tombstone.unwrap_or(idx);
+                if first_tombstone.is_none() {
+                    self.used += 1;
+                }
+                unsafe {
+                    *ctrl.add(target) = tag;
+                    *ent.add(target) = (key, val);
+                }
+                self.len += 1;
+                return;
+            } else if c == CTRL_TOMB && first_tombstone.is_none() {
+                first_tombstone = Some(idx);
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
-    #[inline]
-    fn slot_val_ptr(&self, meta: &MapMeta, slot: usize) -> *const u8 {
-        unsafe { self.vals.as_ptr().add(slot * meta.val_stride()) }
-    }
-
-    #[inline]
-    fn slot_val_mut_ptr(&mut self, meta: &MapMeta, slot: usize) -> *mut u8 {
-        unsafe { self.vals.as_mut_ptr().add(slot * meta.val_stride()) }
+    #[cold]
+    #[inline(never)]
+    fn grow_u64(&mut self) {
+        let new_cap = if self.len * 4 < self.cap && self.cap > 8 {
+            self.cap
+        } else {
+            self.cap * 2
+        };
+        let old_ctrl = std::mem::replace(&mut self.ctrl, vec![CTRL_EMPTY; new_cap]);
+        let old_entries = match &mut self.storage {
+            MapStorage::FastU64(e) => std::mem::replace(e, vec![(0u64, 0u64); new_cap]),
+            MapStorage::Generic { .. } => return,
+        };
+        self.cap = new_cap;
+        self.len = 0;
+        self.used = 0;
+        let mask = new_cap - 1;
+        let MapStorage::FastU64(entries) = &mut self.storage else {
+            return;
+        };
+        for (i, &c) in old_ctrl.iter().enumerate() {
+            if c < 0x80 {
+                let (k, v) = old_entries[i];
+                let hash = hash_u64(k);
+                let tag = h2_tag(hash);
+                let mut idx = (hash as usize) & mask;
+                while self.ctrl[idx] != CTRL_EMPTY {
+                    idx = (idx + 1) & mask;
+                }
+                self.ctrl[idx] = tag;
+                entries[idx] = (k, v);
+                self.len += 1;
+                self.used += 1;
+            }
+        }
     }
 
     unsafe fn find_slot(&self, meta: &MapMeta, key_ptr: *const u8) -> Option<usize> {
+        let hash = unsafe { meta.hash_key(key_ptr) };
+        let tag = h2_tag(hash);
         let mask = self.cap - 1;
-        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         for _ in 0..self.cap {
-            match self.states[idx] {
-                SlotState::Empty => return None,
-                SlotState::Occupied => {
-                    if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
-                        return Some(idx);
-                    }
+            let c = self.ctrl[idx];
+            if c == tag {
+                if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
+                    return Some(idx);
                 }
-                SlotState::Tombstone => {}
+            } else if c == CTRL_EMPTY {
+                return None;
             }
             idx = (idx + 1) & mask;
         }
@@ -159,11 +477,13 @@ impl MapTable {
         key_ptr: *const u8,
         val_ptr: *const u8,
     ) {
+        let hash = unsafe { meta.hash_key(key_ptr) };
+        let tag = h2_tag(hash);
         let mask = self.cap - 1;
-        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
-            if self.states[idx] == SlotState::Empty {
-                self.states[idx] = SlotState::Occupied;
+            if self.ctrl[idx] == CTRL_EMPTY {
+                self.ctrl[idx] = tag;
                 self.len += 1;
                 self.used += 1;
                 unsafe {
@@ -182,22 +502,33 @@ impl MapTable {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     unsafe fn grow(&mut self, meta: &MapMeta) {
+        if meta.is_fast_u64 {
+            self.grow_u64();
+            return;
+        }
         // If most slots are tombstones from deletions, rehash at the same capacity to reclaim them.
         let new_cap = if self.len * 4 < self.cap && self.cap > 8 {
             self.cap
         } else {
             self.cap * 2
         };
-        let old_states = std::mem::replace(&mut self.states, vec![SlotState::Empty; new_cap]);
-        let old_keys = std::mem::replace(&mut self.keys, vec![0u8; new_cap * meta.key_stride()]);
-        let old_vals = std::mem::replace(&mut self.vals, vec![0u8; new_cap * meta.val_stride()]);
+        let old_ctrl = std::mem::replace(&mut self.ctrl, vec![CTRL_EMPTY; new_cap]);
+        let (old_keys, old_vals) = match &mut self.storage {
+            MapStorage::Generic { keys, vals } => (
+                std::mem::replace(keys, vec![0u8; new_cap * meta.key_stride()]),
+                std::mem::replace(vals, vec![0u8; new_cap * meta.val_stride()]),
+            ),
+            MapStorage::FastU64(_) => return,
+        };
         self.cap = new_cap;
         self.len = 0;
         self.used = 0;
 
-        for (i, &state) in old_states.iter().enumerate() {
-            if state == SlotState::Occupied {
+        for (i, &c) in old_ctrl.iter().enumerate() {
+            if c < 0x80 {
                 let kp = unsafe { old_keys.as_ptr().add(i * meta.key_stride()) };
                 let vp = unsafe { old_vals.as_ptr().add(i * meta.val_stride()) };
                 unsafe { self.reinsert_no_barrier(meta, kp, vp) };
@@ -213,62 +544,79 @@ impl MapTable {
         capture_old: bool,
         old_ptrs: &mut Vec<usize>,
     ) {
+        if meta.is_fast_u64 && !capture_old {
+            let k = unsafe { ptr::read_unaligned(key_ptr as *const u64) };
+            let v = unsafe { ptr::read_unaligned(val_ptr as *const u64) };
+            self.set_u64(k, v);
+            return;
+        }
         if (self.used + 1) * 10 >= self.cap * 7 {
             unsafe { self.grow(meta) };
         }
+        let hash = unsafe { meta.hash_key(key_ptr) };
+        let tag = h2_tag(hash);
         let mask = self.cap - 1;
-        let mut idx = (unsafe { meta.hash_key(key_ptr) } as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
         for _ in 0..self.cap {
-            match self.states[idx] {
-                SlotState::Empty => {
-                    let target = first_tombstone.unwrap_or(idx);
-                    if first_tombstone.is_none() {
-                        self.used += 1;
+            let c = self.ctrl[idx];
+            if c == CTRL_EMPTY {
+                let target = first_tombstone.unwrap_or(idx);
+                if first_tombstone.is_none() {
+                    self.used += 1;
+                }
+                self.ctrl[target] = tag;
+                self.len += 1;
+                unsafe {
+                    if meta.key_size > 0 {
+                        let dst_k = self.slot_key_mut_ptr(meta, target);
+                        ptr::copy_nonoverlapping(key_ptr, dst_k, meta.key_size);
                     }
-                    self.states[target] = SlotState::Occupied;
-                    self.len += 1;
-                    unsafe {
-                        if meta.key_size > 0 {
-                            let dst_k = self.slot_key_mut_ptr(meta, target);
-                            ptr::copy_nonoverlapping(key_ptr, dst_k, meta.key_size);
+                    if meta.val_size > 0 {
+                        let dst_v = self.slot_val_mut_ptr(meta, target);
+                        ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
+                    }
+                }
+                return;
+            } else if c == tag {
+                if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
+                    if meta.val_size > 0 {
+                        if capture_old && meta.val_bitmap.has_pointers() {
+                            meta.val_bitmap.trace(
+                                self.slot_val_ptr(meta, idx) as usize,
+                                meta.val_size,
+                                old_ptrs,
+                            );
                         }
-                        if meta.val_size > 0 {
-                            let dst_v = self.slot_val_mut_ptr(meta, target);
+                        let dst_v = self.slot_val_mut_ptr(meta, idx);
+                        unsafe {
                             ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
                         }
                     }
                     return;
                 }
-                SlotState::Occupied => {
-                    if unsafe { meta.keys_equal(self.slot_key_ptr(meta, idx), key_ptr) } {
-                        if meta.val_size > 0 {
-                            if capture_old && meta.val_bitmap.has_pointers() {
-                                meta.val_bitmap.trace(
-                                    self.slot_val_ptr(meta, idx) as usize,
-                                    meta.val_size,
-                                    old_ptrs,
-                                );
-                            }
-                            let dst_v = self.slot_val_mut_ptr(meta, idx);
-                            unsafe {
-                                ptr::copy_nonoverlapping(val_ptr, dst_v, meta.val_size);
-                            }
-                        }
-                        return;
-                    }
-                }
-                SlotState::Tombstone => {
-                    if first_tombstone.is_none() {
-                        first_tombstone = Some(idx);
-                    }
-                }
+            } else if c == CTRL_TOMB && first_tombstone.is_none() {
+                first_tombstone = Some(idx);
             }
             idx = (idx + 1) & mask;
         }
     }
 
     unsafe fn get(&self, meta: &MapMeta, key_ptr: *const u8, out_val_ptr: *mut u8) -> u8 {
+        if meta.is_fast_u64 {
+            let k = unsafe { ptr::read_unaligned(key_ptr as *const u64) };
+            return if let Some(v) = self.get_u64(k) {
+                if !out_val_ptr.is_null() {
+                    unsafe { ptr::write_unaligned(out_val_ptr as *mut u64, v) };
+                }
+                1
+            } else {
+                if !out_val_ptr.is_null() {
+                    unsafe { ptr::write_unaligned(out_val_ptr as *mut u64, 0) };
+                }
+                0
+            };
+        }
         if let Some(slot) = unsafe { self.find_slot(meta, key_ptr) } {
             if meta.val_size > 0 && !out_val_ptr.is_null() {
                 unsafe {
@@ -316,7 +664,7 @@ impl MapTable {
                     );
                 }
             }
-            self.states[slot] = SlotState::Tombstone;
+            self.ctrl[slot] = CTRL_TOMB;
             self.len -= 1;
         }
     }
@@ -327,8 +675,8 @@ impl MapTable {
         if k_bitmap == 0 && !val_has_ptrs {
             return;
         }
-        for (i, &state) in self.states.iter().enumerate() {
-            if state != SlotState::Occupied {
+        for (i, &c) in self.ctrl.iter().enumerate() {
+            if c >= 0x80 {
                 continue;
             }
             if k_bitmap != 0 && meta.key_size > 0 {
@@ -349,21 +697,25 @@ impl MapTable {
 
 struct MinkMap {
     meta: MapMeta,
-    table: RwLock<MapTable>,
+    table: SpinRwLock<MapTable>,
 }
 
 impl MinkMap {
     fn new(key_size: usize, val_size: usize, key_kind: i64, val_bitmap: PtrBitmap) -> Self {
+        let has_ptrs = key_kind == KEY_KIND_STRING || val_bitmap.has_pointers();
+        let is_fast_u64 = key_kind == KEY_KIND_BYTES && key_size == 8 && val_size == 8;
         let meta = MapMeta {
             key_size,
             val_size,
             key_kind,
             val_bitmap,
+            has_ptrs,
+            is_fast_u64,
         };
         let table = MapTable::new(&meta);
         Self {
             meta,
-            table: RwLock::new(table),
+            table: SpinRwLock::new(table),
         }
     }
 }
@@ -375,21 +727,12 @@ unsafe fn trace_mink_map(ptr: *mut u8, out_ptrs: &mut Vec<usize>) {
     }
     // Safe to take blocking `.read()` lock: `gc.rs` invokes `trace_fn` strictly outside
     // `HEAP`, and `MinkMap::table` is a strict leaf lock (never held across barriers or STW).
-    let table = m.table.read().expect("mink map read lock poisoned");
+    let table = m.table.read();
     table.trace(&m.meta, out_ptrs);
 }
 
 unsafe fn drop_mink_map(ptr: *mut u8) {
     let _ = unsafe { Box::from_raw(ptr as *mut MinkMap) };
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 fn alloc_map_with_bitmap(
@@ -464,8 +807,46 @@ pub unsafe extern "C" fn mink_rt_map_len(map: *const u8) -> i64 {
         return 0;
     }
     let m = unsafe { &*(map as *const MinkMap) };
-    let table = m.table.read().expect("mink map read lock poisoned");
+    let table = m.table.read();
     table.len as i64
+}
+
+/// Specialized fast-path insert/update for 8-byte non-pointer `map[int]int` (and `u64`/`i64`).
+///
+/// # Safety
+/// `map` must be a valid pointer returned by [`mink_rt_map_new`] with 8-byte byte keys & values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mink_rt_map_set_i64(map: *mut u8, key: u64, val: u64) {
+    if map.is_null() {
+        return;
+    }
+    let m = unsafe { &*(map as *const MinkMap) };
+    let mut table = m.table.write();
+    table.set_u64(key, val);
+}
+
+/// Specialized fast-path lookup for 8-byte non-pointer `map[int]int` (and `u64`/`i64`).
+///
+/// # Safety
+/// `map` must be a valid pointer returned by [`mink_rt_map_new`] and `out_val` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mink_rt_map_get_i64(map: *const u8, key: u64, out_val: *mut u64) -> u8 {
+    if map.is_null() {
+        return 0;
+    }
+    let m = unsafe { &*(map as *const MinkMap) };
+    let table = m.table.read();
+    if let Some(v) = table.get_u64(key) {
+        if !out_val.is_null() {
+            unsafe { ptr::write_unaligned(out_val, v) };
+        }
+        1
+    } else {
+        if !out_val.is_null() {
+            unsafe { ptr::write_unaligned(out_val, 0) };
+        }
+        0
+    }
 }
 
 /// Inserts or updates `(key, val)` in `map`.
@@ -477,12 +858,18 @@ pub unsafe extern "C" fn mink_rt_map_set(map: *mut u8, key_ptr: *const u8, val_p
     if map.is_null() {
         return;
     }
-    let _mutator = gc::ActiveMutatorGuard::enter();
     let m = unsafe { &*(map as *const MinkMap) };
+    if !m.meta.has_any_pointers() {
+        let mut table = m.table.write();
+        let mut empty = Vec::new();
+        unsafe { table.set(&m.meta, key_ptr, val_ptr, false, &mut empty) };
+        return;
+    }
+    let _mutator = gc::ActiveMutatorGuard::enter();
     let mut old_ptrs = Vec::new();
     let mark_active;
     {
-        let mut table = m.table.write().expect("mink map write lock poisoned");
+        let mut table = m.table.write();
         mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
         unsafe { table.set(&m.meta, key_ptr, val_ptr, mark_active, &mut old_ptrs) };
     }
@@ -521,13 +908,17 @@ pub unsafe extern "C" fn mink_rt_map_get(
     if map.is_null() {
         return 0;
     }
-    let _mutator = gc::ActiveMutatorGuard::enter();
     let m = unsafe { &*(map as *const MinkMap) };
+    if !m.meta.has_any_pointers() {
+        let table = m.table.read();
+        return unsafe { table.get(&m.meta, key_ptr, out_val_ptr) };
+    }
+    let _mutator = gc::ActiveMutatorGuard::enter();
     let mut old_ptrs = Vec::new();
     let mark_active;
     let found;
     {
-        let table = m.table.read().expect("mink map read lock poisoned");
+        let table = m.table.read();
         mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
         if mark_active
             && !out_val_ptr.is_null()
@@ -575,11 +966,17 @@ pub unsafe extern "C" fn mink_rt_map_delete(map: *mut u8, key_ptr: *const u8) {
     if map.is_null() {
         return;
     }
-    let _mutator = gc::ActiveMutatorGuard::enter();
     let m = unsafe { &*(map as *const MinkMap) };
+    if !m.meta.has_any_pointers() {
+        let mut table = m.table.write();
+        let mut empty = Vec::new();
+        unsafe { table.delete(&m.meta, key_ptr, false, &mut empty) };
+        return;
+    }
+    let _mutator = gc::ActiveMutatorGuard::enter();
     let mut old_ptrs = Vec::new();
     {
-        let mut table = m.table.write().expect("mink map write lock poisoned");
+        let mut table = m.table.write();
         let mark_active = GC_MARK_ACTIVE.load(Ordering::Relaxed);
         unsafe { table.delete(&m.meta, key_ptr, mark_active, &mut old_ptrs) };
     }
@@ -632,7 +1029,7 @@ pub unsafe extern "C" fn mink_rt_map_entries(
 
     // Phase A (strict leaf lock): copy raw occupied key/value bytes out of the table.
     let (count, key_bytes, val_bytes) = {
-        let table = m.table.read().expect("mink map read lock poisoned");
+        let table = m.table.read();
         let n = table.len;
         let mut kb = Vec::with_capacity(n * key_size);
         let mut vb = if want_vals {
@@ -641,7 +1038,7 @@ pub unsafe extern "C" fn mink_rt_map_entries(
             Vec::new()
         };
         for slot in 0..table.cap {
-            if table.states[slot] == SlotState::Occupied {
+            if table.ctrl[slot] < 0x80 {
                 if key_size > 0 {
                     let kp = table.slot_key_ptr(&m.meta, slot);
                     kb.extend_from_slice(unsafe { slice::from_raw_parts(kp, key_size) });
@@ -931,7 +1328,7 @@ mod tests {
 
         let cap_after_grow = {
             let m = unsafe { &*(map_ptr as *const MinkMap) };
-            m.table.read().expect("map read lock poisoned").cap
+            m.table.read().cap
         };
         assert!(
             cap_after_grow >= 8192,
@@ -991,7 +1388,7 @@ mod tests {
 
         let cap = {
             let m = unsafe { &*(map_ptr as *const MinkMap) };
-            m.table.read().expect("map read lock poisoned").cap
+            m.table.read().cap
         };
         assert!(
             cap >= 8192,

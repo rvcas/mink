@@ -74,6 +74,9 @@ pub struct EnumLayout {
     pub variant_field_offsets: Vec<Vec<u32>>,
     pub ptr_bitmap: u64,
     pub ext_ptr_bitmap: Vec<u64>,
+    /// True when `Option[*T]` uses null-pointer niche optimization (`size = 8`, `0 == None`,
+    /// non-null pointer at offset `0` == `Some(*T)`).
+    pub is_null_ptr_niche: bool,
     pub size_overflowed: bool,
     pub gc_bitmap_truncated: bool,
     pub layout_aborted: bool,
@@ -1434,6 +1437,7 @@ fn aborted_enum_layout(assoc_overflowed: bool) -> EnumLayout {
         variant_field_offsets: Vec::new(),
         ptr_bitmap: 0,
         ext_ptr_bitmap: Vec::new(),
+        is_null_ptr_niche: false,
         size_overflowed: false,
         gc_bitmap_truncated: false,
         layout_aborted: true,
@@ -1844,6 +1848,7 @@ fn finish_enum_layout(variant_layouts: &[TypeLayout]) -> EnumLayout {
         variant_field_offsets,
         ptr_bitmap,
         ext_ptr_bitmap,
+        is_null_ptr_niche: false,
         size_overflowed,
         gc_bitmap_truncated,
         layout_aborted: false,
@@ -2230,6 +2235,19 @@ fn try_start_ty(
                 variant_layouts: Vec::with_capacity(var_cap),
             });
             StartResult::Pushed
+        }
+        TyKind::Option(inner) if matches!(types.kind(inner), TyKind::Ptr(_)) => {
+            StartResult::Ready(TypeLayout {
+                size: 8,
+                align: 8,
+                field_offsets: Vec::new(),
+                ptr_bitmap: 1,
+                ext_ptr_bitmap: Vec::new(),
+                size_overflowed: false,
+                gc_bitmap_truncated: false,
+                layout_aborted: false,
+                assoc_overflowed: false,
+            })
         }
         TyKind::Option(_) | TyKind::Result(_, _) => {
             if let Some(Some(cached)) = cache.get(&ty) {
@@ -2661,6 +2679,38 @@ pub fn enum_layout_of_cached(
             }
             _ => break,
         }
+    }
+
+    if let TyKind::Option(inner) = *types.kind(peeled)
+        && matches!(types.kind(inner), TyKind::Ptr(_))
+    {
+        let el = EnumLayout {
+            size: 8,
+            align: 8,
+            payload_offset: 0,
+            variant_field_offsets: vec![vec![], vec![0]],
+            ptr_bitmap: 1,
+            ext_ptr_bitmap: Vec::new(),
+            is_null_ptr_niche: true,
+            size_overflowed: false,
+            gc_bitmap_truncated: false,
+            layout_aborted: false,
+            assoc_overflowed: false,
+        };
+        cache.layouts.entry(peeled).or_insert_with(|| {
+            Some(TypeLayout {
+                size: 8,
+                align: 8,
+                field_offsets: Vec::new(),
+                ptr_bitmap: 1,
+                ext_ptr_bitmap: Vec::new(),
+                size_overflowed: false,
+                gc_bitmap_truncated: false,
+                layout_aborted: false,
+                assoc_overflowed: false,
+            })
+        });
+        return el;
     }
 
     let (variants, var_ov) = types

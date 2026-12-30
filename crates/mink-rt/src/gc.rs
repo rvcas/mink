@@ -16,8 +16,8 @@ use std::thread;
 
 use crate::heap::{
     CustomTraceEntry, GC_ALLOC_BLACK, GC_CACHE_EPOCH, GC_COLLECTIONS, GC_LIVE_BYTES,
-    GC_MARK_ACTIVE, GC_MIN_THRESHOLD, GC_NEXT_THRESHOLD, GC_PERCENT, GC_WB_SHADES, GrayItem,
-    MinkTypeDesc, PtrBitmap, global_heap, trace_desc,
+    GC_MARK_ACTIVE, GC_MIN_THRESHOLD, GC_NEXT_THRESHOLD, GC_PERCENT, GC_SWEEPING, GC_WB_SHADES,
+    GrayItem, MinkTypeDesc, PtrBitmap, global_heap, trace_desc,
 };
 use crate::sched;
 
@@ -1094,25 +1094,23 @@ fn run_gc_cycle() {
     // Release STW — mutators now execute CONCURRENTLY with the marker!
     end_stw();
 
-    // --- Phase 2: Concurrent Tri-Color Marking on dedicated marker thread ---
-    let marker_done = AtomicUsize::new(0);
-    thread::scope(|s| {
-        s.spawn(|| {
-            drain_gray_worklist_concurrent();
-            marker_done.store(1, Ordering::Release);
-        });
-    });
-    debug_assert_eq!(marker_done.load(Ordering::Acquire), 1);
+    // --- Phase 2: Concurrent Tri-Color Marking ---
+    // Runs directly on the GC coordinator thread (no extra OS thread spawn/join per cycle).
+    drain_gray_worklist_concurrent();
 
     // --- Phase 3: STW Mark Termination ---
+    // Set `GC_SWEEPING` and bump `GC_CACHE_EPOCH` while all mutators are paused so every
+    // thread-local black-span `mcache` is invalidated before Phase 4 sweep touches any span.
     start_stw();
     drain_gray_worklist_concurrent();
     GC_MARK_ACTIVE.store(false, Ordering::SeqCst);
+    GC_SWEEPING.store(true, Ordering::SeqCst);
+    GC_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     end_stw();
 
     // --- Phase 4: Sweep ---
-    // `GC_ALLOC_BLACK` remains `true` until `sweep_all()` completes under the heap lock so any
-    // object allocated between `end_stw()` and acquiring `HEAP` is born black and never swept.
+    // `GC_ALLOC_BLACK` and `GC_SWEEPING` remain `true` until `sweep_all()` completes under `HEAP`
+    // so any allocation during sweep goes through `HEAP` lock and is born black.
     {
         let mut heap = global_heap().lock().expect("mink heap lock poisoned");
         let (_freed_objs, _freed_bytes, live_bytes) = heap.sweep_all();
@@ -1121,6 +1119,8 @@ fn run_gc_cycle() {
         let next_goal = (live_bytes as usize).saturating_mul(100 + pct) / 100;
         GC_NEXT_THRESHOLD.store(next_goal.max(min_thresh), Ordering::Release);
         GC_ALLOC_BLACK.store(false, Ordering::SeqCst);
+        GC_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        GC_SWEEPING.store(false, Ordering::SeqCst);
     }
     GC_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
 }

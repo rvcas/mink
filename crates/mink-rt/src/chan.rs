@@ -5,10 +5,13 @@
 //! goroutine-native parking (never blocking an `M` worker OS thread), external OS thread
 //! interop (for `main()` / JIT tests), and deadlock-free canonical-lock-order `select`.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use crate::gc::{self, maybe_trigger_gc_on_alloc, write_barrier_ptr_bitmap};
 use crate::heap::{CustomGcObj, MinkTypeDesc, PtrBitmap, global_heap};
@@ -369,15 +372,104 @@ impl ChanInner {
     }
 }
 
+/// Lightweight strict-leaf spin mutex for `MinkChan` supporting Go-style `goparkunlock`
+/// (locked on a goroutine stack, unlocked immediately on `M`'s OS stack after `mink_switch_context`).
+struct ChanSpinMutex<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for ChanSpinMutex<T> {}
+unsafe impl<T: Send> Send for ChanSpinMutex<T> {}
+
+struct ChanSpinGuard<'a, T>(&'a ChanSpinMutex<T>);
+
+impl<T> Deref for ChanSpinGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.data.get() }
+    }
+}
+
+impl<T> DerefMut for ChanSpinGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.0.data.get() }
+    }
+}
+
+impl<T> Drop for ChanSpinGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.locked.store(false, Ordering::Release);
+    }
+}
+
+impl<T> ChanSpinMutex<T> {
+    #[inline]
+    fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline(always)]
+    fn lock(&self) -> ChanSpinGuard<'_, T> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return ChanSpinGuard(self);
+        }
+        self.lock_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) -> ChanSpinGuard<'_, T> {
+        let mut spins = 0u32;
+        loop {
+            while self.locked.load(Ordering::Relaxed) {
+                spins += 1;
+                if spins <= 32 {
+                    std::hint::spin_loop();
+                } else {
+                    thread::yield_now();
+                    spins = 0;
+                }
+            }
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return ChanSpinGuard(self);
+            }
+        }
+    }
+
+    /// Releases a lock transferred via `std::mem::forget(guard)` (Go `goparkunlock`).
+    ///
+    /// # Safety
+    /// Caller must currently hold the lock.
+    #[inline(always)]
+    unsafe fn unlock_raw(&self) {
+        self.locked.store(false, Ordering::Release);
+    }
+}
+
 struct MinkChan {
-    inner: Mutex<ChanInner>,
+    inner: ChanSpinMutex<ChanInner>,
 }
 
 unsafe fn trace_mink_chan(ptr: *mut u8, out_ptrs: &mut Vec<usize>) {
     let ch = unsafe { &*(ptr as *const MinkChan) };
     // Safe to use blocking `.lock()`: `gc.rs` invokes custom `trace_fn` strictly outside `HEAP`,
     // and channel operations never hold `ch.inner` across STW or GC cycle locks.
-    let guard = ch.inner.lock().expect("chan lock poisoned");
+    let guard = ch.inner.lock();
     guard.trace(out_ptrs);
 }
 
@@ -428,7 +520,7 @@ unsafe extern "C" {
 fn alloc_chan_with_bitmap(esize: usize, cap: usize, elem_bitmap: PtrBitmap) -> *mut u8 {
     maybe_trigger_gc_on_alloc();
     let ch = Box::new(MinkChan {
-        inner: Mutex::new(ChanInner::new(esize, cap, elem_bitmap)),
+        inner: ChanSpinMutex::new(ChanInner::new(esize, cap, elem_bitmap)),
     });
     let raw = Box::into_raw(ch) as *mut u8;
     let approx = std::mem::size_of::<MinkChan>() + cap * esize.max(1);
@@ -483,7 +575,7 @@ pub unsafe extern "C" fn mink_rt_chan_len(ch: *const u8) -> i64 {
         return 0;
     }
     let c = unsafe { &*(ch as *const MinkChan) };
-    let guard = c.inner.lock().expect("chan lock poisoned");
+    let guard = c.inner.lock();
     guard.count as i64
 }
 
@@ -497,78 +589,16 @@ pub unsafe extern "C" fn mink_rt_chan_cap(ch: *const u8) -> i64 {
         return 0;
     }
     let c = unsafe { &*(ch as *const MinkChan) };
-    let guard = c.inner.lock().expect("chan lock poisoned");
+    let guard = c.inner.lock();
     guard.cap as i64
 }
 
-struct SendParkCtx {
-    ch: *const MinkChan,
-    val_ptr: *const u8,
-    waiter: DirectWaiter,
-}
-
-fn chan_send_on_park(g_ptr: *mut Goroutine, raw_ctx: *mut u8) {
-    // SAFETY: `raw_ctx` points to a live `SendParkCtx` pinned on parked `g_ptr`'s stack.
-    let ctx = unsafe { &*(raw_ctx as *const SendParkCtx) };
-    ctx.waiter.g_ptr.store(g_ptr, Ordering::Release);
-    gc::enter_mutator();
-    let reschedule = {
-        let ch_ref = unsafe { &*ctx.ch };
-        let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
-        match unsafe { guard.try_send(ctx.val_ptr) } {
-            Ok(true) => true,
-            Err(()) => {
-                ctx.waiter.closed_send_panic.store(true, Ordering::Release);
-                true
-            }
-            Ok(false) => {
-                guard.sendq.push_back(ChanWaiter {
-                    token: WaiterToken::Direct(&raw const ctx.waiter),
-                    case_idx: 0,
-                    val_ptr: ctx.val_ptr as *mut u8,
-                    ok_out: ptr::null_mut(),
-                });
-                false
-            }
-        }
-    }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
-    gc::leave_mutator();
-    if reschedule {
-        sched::schedule_goroutine_next(g_ptr);
-    }
-}
-
-struct RecvParkCtx {
-    ch: *const MinkChan,
-    dst_ptr: *mut u8,
-    ok_out: *mut u8,
-    waiter: DirectWaiter,
-}
-
-fn chan_recv_on_park(g_ptr: *mut Goroutine, raw_ctx: *mut u8) {
-    // SAFETY: `raw_ctx` points to a live `RecvParkCtx` pinned on parked `g_ptr`'s stack.
-    let ctx = unsafe { &*(raw_ctx as *const RecvParkCtx) };
-    ctx.waiter.g_ptr.store(g_ptr, Ordering::Release);
-    gc::enter_mutator();
-    let reschedule = {
-        let ch_ref = unsafe { &*ctx.ch };
-        let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
-        if let Some(ok) = unsafe { guard.try_recv(ctx.dst_ptr) } {
-            unsafe { *ctx.ok_out = u8::from(ok) };
-            true
-        } else {
-            guard.recvq.push_back(ChanWaiter {
-                token: WaiterToken::Direct(&raw const ctx.waiter),
-                case_idx: 0,
-                val_ptr: ctx.dst_ptr,
-                ok_out: ctx.ok_out,
-            });
-            false
-        }
-    }; // `ch.inner` lock strictly dropped before `gc::leave_mutator()`!
-    gc::leave_mutator();
-    if reschedule {
-        sched::schedule_goroutine_next(g_ptr);
+/// Go-style `goparkunlock` callback executed on `M`'s OS stack immediately after `G`'s context
+/// and GC roots are saved, releasing `ch.inner` so a partner goroutine can safely wake `G`.
+fn chan_unlock_on_park(_g_ptr: *mut Goroutine, raw_ch: *mut u8) {
+    // SAFETY: `raw_ch` is the `MinkChan` whose spin lock was transferred via `mem::forget(guard)`.
+    unsafe {
+        (*(raw_ch as *const MinkChan)).inner.unlock_raw();
     }
 }
 
@@ -578,35 +608,41 @@ unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
     let _mutator = gc::ActiveMutatorGuard::enter();
     let c = unsafe { &*(ch as *const MinkChan) };
 
-    // Fast path: try immediate send without parking.
-    {
-        let mut guard = c.inner.lock().expect("chan lock poisoned");
+    if sched::can_park_goroutine() {
+        let waiter = DirectWaiter::new();
+        waiter
+            .g_ptr
+            .store(sched::current_g_ptr(), Ordering::Relaxed);
+        let mut guard = c.inner.lock();
         match unsafe { guard.try_send(val_ptr) } {
             Ok(true) => return Ok(()),
             Err(()) => return Err(()),
-            Ok(false) => {}
+            Ok(false) => {
+                guard.sendq.push_back(ChanWaiter {
+                    token: WaiterToken::Direct(&raw const waiter),
+                    case_idx: 0,
+                    val_ptr: val_ptr as *mut u8,
+                    ok_out: ptr::null_mut(),
+                });
+                // Transfer lock ownership to `chan_unlock_on_park` (Go `goparkunlock`):
+                // `c.inner` stays locked across `mink_switch_context` so no receiver can wake
+                // this goroutine before its stack/registers are saved!
+                std::mem::forget(guard);
+            }
         }
-    }
-
-    if sched::can_park_goroutine() {
-        let mut ctx = SendParkCtx {
-            ch: c as *const MinkChan,
-            val_ptr,
-            waiter: DirectWaiter::new(),
-        };
-        // SAFETY: `ctx` stays pinned on this goroutine's stack until woken, and neither
-        // `chan_send_on_park` nor any waker touches `ctx` after rescheduling this goroutine.
+        // SAFETY: `waiter` stays pinned on this goroutine's stack until woken, and `c.inner` is
+        // unlocked on `M`'s stack immediately after `mink_switch_context`.
         unsafe {
-            sched::park_current_raw(chan_send_on_park, (&raw mut ctx).cast::<u8>());
+            sched::park_current_raw(chan_unlock_on_park, (c as *const MinkChan) as *mut u8);
         }
-        if ctx.waiter.closed_send_panic.load(Ordering::Acquire) {
+        if waiter.closed_send_panic.load(Ordering::Acquire) {
             return Err(());
         }
         Ok(())
     } else {
         let (tok, sync) = ChanWaitToken::new_os_thread();
         {
-            let mut guard = c.inner.lock().expect("chan lock poisoned");
+            let mut guard = c.inner.lock();
             match unsafe { guard.try_send(val_ptr) } {
                 Ok(true) => return Ok(()),
                 Err(()) => return Err(()),
@@ -646,7 +682,7 @@ pub(crate) unsafe extern "C" fn mink_rt_chan_send_impl(ch: *mut u8, val_ptr: *co
 pub(crate) unsafe fn try_send_nonblocking(ch: *mut u8, val_ptr: *const u8) -> bool {
     let _mutator = gc::ActiveMutatorGuard::enter();
     let c = unsafe { &*(ch as *const MinkChan) };
-    let mut guard = c.inner.lock().expect("chan lock poisoned");
+    let mut guard = c.inner.lock();
     matches!(unsafe { guard.try_send(val_ptr) }, Ok(true))
 }
 
@@ -662,33 +698,34 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
     let _mutator = gc::ActiveMutatorGuard::enter();
     let c = unsafe { &*(ch as *const MinkChan) };
 
-    // Fast path: try immediate receive.
-    {
-        let mut guard = c.inner.lock().expect("chan lock poisoned");
+    if sched::can_park_goroutine() {
+        let mut ok_flag: u8 = 0;
+        let waiter = DirectWaiter::new();
+        waiter
+            .g_ptr
+            .store(sched::current_g_ptr(), Ordering::Relaxed);
+        let mut guard = c.inner.lock();
         if let Some(ok) = unsafe { guard.try_recv(dst_ptr) } {
             return u8::from(ok);
         }
-    }
-
-    if sched::can_park_goroutine() {
-        let mut ok_flag: u8 = 0;
-        let mut ctx = RecvParkCtx {
-            ch: c as *const MinkChan,
-            dst_ptr,
+        guard.recvq.push_back(ChanWaiter {
+            token: WaiterToken::Direct(&raw const waiter),
+            case_idx: 0,
+            val_ptr: dst_ptr,
             ok_out: &raw mut ok_flag,
-            waiter: DirectWaiter::new(),
-        };
-        // SAFETY: `ctx` and `ok_flag` stay pinned on this goroutine's stack until woken, and
-        // neither `chan_recv_on_park` nor any waker touches them after rescheduling this goroutine.
+        });
+        std::mem::forget(guard);
+        // SAFETY: `waiter` and `ok_flag` stay pinned on this goroutine's stack until woken, and
+        // `c.inner` is unlocked on `M`'s stack immediately after `mink_switch_context`.
         unsafe {
-            sched::park_current_raw(chan_recv_on_park, (&raw mut ctx).cast::<u8>());
+            sched::park_current_raw(chan_unlock_on_park, (c as *const MinkChan) as *mut u8);
         }
         ok_flag
     } else {
         let (tok, sync) = ChanWaitToken::new_os_thread();
         let mut ok_flag: u8 = 0;
         {
-            let mut guard = c.inner.lock().expect("chan lock poisoned");
+            let mut guard = c.inner.lock();
             if let Some(ok) = unsafe { guard.try_recv(dst_ptr) } {
                 return u8::from(ok);
             }
@@ -706,7 +743,7 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
 
 /// Implementation body called by the `mink_rt_chan_close` assembly shim.
 /// Returns `0` on success or `1` when closing an already-closed channel so all Rust RAII guards
-/// (`MutexGuard`, `ActiveMutatorGuard`, `Vec`s) drop cleanly before `mink_rt_panic_raise`.
+/// (`ChanSpinGuard`, `ActiveMutatorGuard`, `Vec`s) drop cleanly before `mink_rt_panic_raise`.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn mink_rt_chan_close_impl(ch: *mut u8) -> i64 {
     let c = unsafe { &*(ch as *const MinkChan) };
@@ -717,7 +754,7 @@ pub(crate) unsafe extern "C" fn mink_rt_chan_close_impl(ch: *mut u8) -> i64 {
     {
         let _mutator = gc::ActiveMutatorGuard::enter();
         {
-            let mut guard = c.inner.lock().expect("chan lock poisoned");
+            let mut guard = c.inner.lock();
             if guard.closed {
                 return 1;
             }
@@ -777,17 +814,17 @@ enum SelectPoll<R> {
 /// while still holding all channel locks and returns `SelectPoll::Parked(...)`.
 fn select_with_sorted_locks<R>(
     cases: &[MinkSelectCase],
-    on_none_ready: impl FnOnce(&mut [(usize, std::sync::MutexGuard<'_, ChanInner>)]) -> R,
+    on_none_ready: impl FnOnce(&mut [(usize, ChanSpinGuard<'_, ChanInner>)]) -> R,
 ) -> SelectPoll<R> {
     let mut unique_addrs: Vec<usize> = cases.iter().map(|c| c.ch as usize).collect();
     unique_addrs.sort_unstable();
     unique_addrs.dedup();
 
-    let mut guards: Vec<(usize, std::sync::MutexGuard<'_, ChanInner>)> =
+    let mut guards: Vec<(usize, ChanSpinGuard<'_, ChanInner>)> =
         Vec::with_capacity(unique_addrs.len());
     for addr in unique_addrs {
         let ch_ref = unsafe { &*(addr as *const MinkChan) };
-        guards.push((addr, ch_ref.inner.lock().expect("chan lock poisoned")));
+        guards.push((addr, ch_ref.inner.lock()));
     }
 
     // Build randomized permutation of `0..cases.len()` for fair tie-breaking.
@@ -831,7 +868,7 @@ fn cleanup_select_waiters(cases: &[MinkSelectCase], token: &Arc<ChanWaitToken>) 
     unique_addrs.dedup();
     for addr in unique_addrs {
         let ch_ref = unsafe { &*(addr as *const MinkChan) };
-        let mut guard = ch_ref.inner.lock().expect("chan lock poisoned");
+        let mut guard = ch_ref.inner.lock();
         guard.recvq.retain(|w| !w.token.is_same_shared(token));
         guard.sendq.retain(|w| !w.token.is_same_shared(token));
     }
@@ -904,32 +941,32 @@ unsafe fn select_checked(
                 })
                 .collect();
             let tok = ChanWaitToken::new_goroutine(g_ptr);
-            gc::enter_mutator();
-            let poll = select_with_sorted_locks(&rebuilt, |guards| {
-                // Store parked token BEFORE exposing waiters & releasing channel locks so
-                // `result_holder` is guaranteed populated before any waker resumes `g_ptr`.
-                *holder_cb.lock().expect("select holder poisoned") =
-                    Some(SelectParkOutcome::Parked(Arc::clone(&tok)));
-                for (idx, c) in rebuilt.iter().enumerate() {
-                    let g_pos = guards
-                        .binary_search_by_key(&(c.ch as usize), |&(addr, _)| addr)
-                        .expect("channel guard must exist");
-                    let inner = &mut guards[g_pos].1;
-                    let waiter = ChanWaiter {
-                        token: WaiterToken::Shared(Arc::clone(&tok)),
-                        case_idx: idx,
-                        val_ptr: c.val_ptr,
-                        ok_out: c.ok_out,
-                    };
-                    if c.kind == SELECT_RECV {
-                        inner.recvq.push_back(waiter);
-                    } else {
-                        inner.sendq.push_back(waiter);
+            let poll = {
+                let _guard = gc::ActiveMutatorGuard::enter();
+                select_with_sorted_locks(&rebuilt, |guards| {
+                    // Store parked token BEFORE exposing waiters & releasing channel locks so
+                    // `result_holder` is guaranteed populated before any waker resumes `g_ptr`.
+                    *holder_cb.lock().expect("select holder poisoned") =
+                        Some(SelectParkOutcome::Parked(Arc::clone(&tok)));
+                    for (idx, c) in rebuilt.iter().enumerate() {
+                        let g_pos = guards
+                            .binary_search_by_key(&(c.ch as usize), |&(addr, _)| addr)
+                            .expect("channel guard must exist");
+                        let inner = &mut guards[g_pos].1;
+                        let waiter = ChanWaiter {
+                            token: WaiterToken::Shared(Arc::clone(&tok)),
+                            case_idx: idx,
+                            val_ptr: c.val_ptr,
+                            ok_out: c.ok_out,
+                        };
+                        if c.kind == SELECT_RECV {
+                            inner.recvq.push_back(waiter);
+                        } else {
+                            inner.sendq.push_back(waiter);
+                        }
                     }
-                }
-            });
-            // All channel locks are strictly dropped before leaving GC mutator state!
-            gc::leave_mutator();
+                })
+            };
             match poll {
                 SelectPoll::Ready(winner) => {
                     *holder_cb.lock().expect("select holder poisoned") =
@@ -1067,7 +1104,7 @@ mod tests {
         loop {
             let queued = {
                 let c = unsafe { &*(ch as *const MinkChan) };
-                let g = c.inner.lock().expect("chan lock poisoned");
+                let g = c.inner.lock();
                 g.sendq.len()
             };
             if queued == 1 {
@@ -1196,7 +1233,7 @@ mod tests {
         loop {
             let queued = {
                 let c = unsafe { &*(ch_send as *const MinkChan) };
-                c.inner.lock().expect("chan lock poisoned").sendq.len()
+                c.inner.lock().sendq.len()
             };
             if queued == 1 {
                 break;
@@ -1226,7 +1263,7 @@ mod tests {
         // Verify sibling idle channel waiter was cleaned up on resume.
         let idle_remaining = {
             let c = unsafe { &*(ch_idle as *const MinkChan) };
-            c.inner.lock().expect("chan lock poisoned").recvq.len()
+            c.inner.lock().recvq.len()
         };
         assert_eq!(idle_remaining, 0);
     }
@@ -1399,16 +1436,12 @@ mod tests {
             let (tok, _sync) = ChanWaitToken::new_os_thread();
             {
                 let c = unsafe { &*(ch as *const MinkChan) };
-                c.inner
-                    .lock()
-                    .expect("chan lock")
-                    .recvq
-                    .push_back(ChanWaiter {
-                        token: WaiterToken::Shared(tok),
-                        case_idx: 0,
-                        val_ptr: &mut recv_slot as *mut *mut u8 as *mut u8,
-                        ok_out: &mut ok_out as *mut u8,
-                    });
+                c.inner.lock().recvq.push_back(ChanWaiter {
+                    token: WaiterToken::Shared(tok),
+                    case_idx: 0,
+                    val_ptr: &mut recv_slot as *mut *mut u8 as *mut u8,
+                    ok_out: &mut ok_out as *mut u8,
+                });
             }
             clear_marks();
 

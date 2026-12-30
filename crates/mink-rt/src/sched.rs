@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
@@ -474,6 +474,8 @@ struct MachineTls {
     m_ctx: CpuContext,
     current_g: *mut Goroutine,
     yield_action: YieldAction,
+    /// Set by `exit_syscall_slow_switch` when `G` already left GC mutator state before switching to `M`.
+    mutator_left: bool,
     rng_state: u64,
     /// Lock-free per-`M` cache of finished `Goroutine` structs + warm stacks (Go's `p.gFree`).
     gfree: Vec<GPtr>,
@@ -491,12 +493,97 @@ thread_local! {
     static TLS_SYSCALL: RefCell<Vec<SyscallFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Logical processor (`P`) with a lock-free `runnext` single-slot fast path and local run queue
-/// for cache-local scheduling and work stealing.
+const LOCAL_RUNQ_LEN: usize = 256;
+const LOCAL_RUNQ_MASK: usize = LOCAL_RUNQ_LEN - 1;
+
+/// Logical processor (`P`) with a lock-free `runnext` single-slot fast path and a lock-free
+/// 256-slot Go-style circular ring buffer (`runq_head`, `runq_tail`, `runq`).
 struct Processor {
     /// Go-style single-slot LIFO handoff (checked before `runq`, lock-free).
     runnext: AtomicPtr<Goroutine>,
-    runq: Mutex<VecDeque<GPtr>>,
+    runq_head: AtomicU32,
+    runq_tail: AtomicU32,
+    runq: [AtomicPtr<Goroutine>; LOCAL_RUNQ_LEN],
+}
+
+impl Processor {
+    fn new() -> Self {
+        Self {
+            runnext: AtomicPtr::new(ptr::null_mut()),
+            runq_head: AtomicU32::new(0),
+            runq_tail: AtomicU32::new(0),
+            runq: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+        }
+    }
+
+    /// Lock-free single-producer push onto this `P`'s local ring buffer (owner `M` only).
+    /// Returns `false` if full (`256` entries).
+    #[inline]
+    fn push_local(&self, g_ptr: *mut Goroutine) -> bool {
+        let h = self.runq_head.load(Ordering::Acquire);
+        let t = self.runq_tail.load(Ordering::Relaxed);
+        if t.wrapping_sub(h) < LOCAL_RUNQ_LEN as u32 {
+            self.runq[(t as usize) & LOCAL_RUNQ_MASK].store(g_ptr, Ordering::Relaxed);
+            self.runq_tail.store(t.wrapping_add(1), Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Lock-free pop from the head of this `P`'s local ring buffer (owner `M` only).
+    #[inline]
+    fn pop_local(&self) -> Option<*mut Goroutine> {
+        loop {
+            let h = self.runq_head.load(Ordering::Acquire);
+            let t = self.runq_tail.load(Ordering::Relaxed);
+            if t == h {
+                return None;
+            }
+            let g = self.runq[(h as usize) & LOCAL_RUNQ_MASK].load(Ordering::Relaxed);
+            if self
+                .runq_head
+                .compare_exchange_weak(h, h.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(g);
+            }
+        }
+    }
+
+    /// Lock-free steal of half of this `P`'s ring buffer into `out` (Go's `runqgrab`).
+    /// Safe to call from any stealing `M` or from the owning `M` during overflow spill.
+    #[inline]
+    fn steal_half(&self, out: &mut [*mut Goroutine; LOCAL_RUNQ_LEN / 2]) -> usize {
+        loop {
+            let h = self.runq_head.load(Ordering::Acquire);
+            let t = self.runq_tail.load(Ordering::Acquire);
+            let n = t.wrapping_sub(h);
+            if n == 0 {
+                return 0;
+            }
+            if n > LOCAL_RUNQ_LEN as u32 {
+                // Transient inconsistent `(h, t)` snapshot under rapid wrap; retry.
+                continue;
+            }
+            let take = (n - n / 2) as usize; // ceil(n / 2)
+            for (i, slot) in out.iter_mut().take(take).enumerate() {
+                *slot = self.runq[(h.wrapping_add(i as u32) as usize) & LOCAL_RUNQ_MASK]
+                    .load(Ordering::Relaxed);
+            }
+            if self
+                .runq_head
+                .compare_exchange_weak(
+                    h,
+                    h.wrapping_add(take as u32),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return take;
+            }
+        }
+    }
 }
 
 struct WakeState {
@@ -549,6 +636,7 @@ impl WakeState {
 struct Scheduler {
     processors: Vec<Processor>,
     global_runq: Mutex<VecDeque<GPtr>>,
+    global_runq_len: AtomicUsize,
     /// Global overflow pool of recycled `Dead` goroutines + warm stacks (bounded by `MAX_GLOBAL_GFREE`).
     global_gfree: Mutex<Vec<GPtr>>,
     wake_state: Mutex<WakeState>,
@@ -647,15 +735,11 @@ fn init_scheduler() -> Scheduler {
         .clamp(2, 8);
     MAX_WORKERS.store(max_p, Ordering::Relaxed);
     IDLE_PS_COUNT.store(max_p, Ordering::SeqCst);
-    let processors = (0..max_p)
-        .map(|_| Processor {
-            runnext: AtomicPtr::new(ptr::null_mut()),
-            runq: Mutex::new(VecDeque::new()),
-        })
-        .collect();
+    let processors = (0..max_p).map(|_| Processor::new()).collect();
     Scheduler {
         processors,
         global_runq: Mutex::new(VecDeque::new()),
+        global_runq_len: AtomicUsize::new(0),
         global_gfree: Mutex::new(Vec::new()),
         wake_state: Mutex::new(WakeState {
             idle_ps: (0..max_p).rev().collect(),
@@ -897,6 +981,7 @@ fn prepare_exit_syscall_slow_switch() -> (*mut CpuContext, *const CpuContext) {
         g.panic_state = saved_panic;
         g.set_status(GStatus::Runnable);
         m.yield_action = YieldAction::Requeue;
+        m.mutator_left = true;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
     });
     gc::leave_mutator();
@@ -1081,16 +1166,27 @@ fn schedule_goroutine_impl(g_ptr: *mut Goroutine, prefer_next: bool) {
             && let Some(p_idx) = m.p_index
         {
             let proc = &sched.processors[p_idx];
-            if prefer_next {
+            let to_push = if prefer_next {
                 let displaced = proc.runnext.swap(g_ptr, Ordering::AcqRel);
-                if !displaced.is_null() {
-                    let mut local = proc.runq.lock().expect("local runq poisoned");
-                    local.push_back(GPtr(displaced));
+                if displaced.is_null() {
+                    return true;
                 }
+                displaced
             } else {
-                let mut local = proc.runq.lock().expect("local runq poisoned");
-                local.push_back(GPtr(g_ptr));
+                g_ptr
+            };
+            if proc.push_local(to_push) {
+                return true;
             }
+            // Local 256-slot ring buffer is full: spill half + `to_push` to `global_runq` (Go's `runqputslow`).
+            let mut spilled = [ptr::null_mut(); LOCAL_RUNQ_LEN / 2];
+            let n = proc.steal_half(&mut spilled);
+            let mut global = sched.global_runq.lock().expect("global runq poisoned");
+            for &gp in &spilled[..n] {
+                global.push_back(GPtr(gp));
+            }
+            global.push_back(GPtr(to_push));
+            sched.global_runq_len.store(global.len(), Ordering::Release);
             true
         } else {
             false
@@ -1100,8 +1196,19 @@ fn schedule_goroutine_impl(g_ptr: *mut Goroutine, prefer_next: bool) {
     if !pushed_local {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
         global.push_back(GPtr(g_ptr));
+        sched.global_runq_len.store(global.len(), Ordering::Release);
     }
     wake_or_spawn_worker(sched);
+}
+
+/// Returns the raw `*mut Goroutine` currently executing on this worker `M` (or null outside `M`).
+#[inline(never)]
+pub(crate) fn current_g_ptr() -> *mut Goroutine {
+    TLS_MACHINE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or(ptr::null_mut(), |m| m.current_g)
+    })
 }
 
 /// Enqueues a runnable goroutine onto the current `P`'s local run queue (when called from an `M`
@@ -1124,11 +1231,12 @@ fn prepare_park_action(action: YieldAction) -> (*mut CpuContext, *const CpuConte
         can_park_goroutine(),
         "park_current called outside goroutine or while detached in syscall"
     );
-    // Save `G`'s GC root chain, panic state, and transition `G` out of `Running` BEFORE calling
-    // `gc::leave_mutator()` so STW never sees a gap where neither `M` nor `G` owns the roots.
+    // Save `G`'s GC root chain, panic state, and transition `G` out of `Running` BEFORE switching
+    // to `M`. `M` remains an active mutator across the switch so back-to-back goroutine handoffs
+    // pay ZERO global `MUTATOR_STATE` atomic RMWs (`worker_loop` leaves mutator only on STW or idle).
     let saved_root = gc::swap_root_top(ptr::null_mut());
     let saved_panic = panic::swap_panic_state(PanicState::default());
-    let ctxs = TLS_MACHINE.with(|cell| {
+    TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("park_current called outside M");
         let g = unsafe { &mut *m.current_g };
@@ -1137,9 +1245,7 @@ fn prepare_park_action(action: YieldAction) -> (*mut CpuContext, *const CpuConte
         g.set_status(GStatus::Parked);
         m.yield_action = action;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    });
-    gc::leave_mutator();
-    ctxs
+    })
 }
 
 /// Parks the currently executing goroutine `G` off its stack, invoking `on_park(g_ptr)` on `M`'s
@@ -1175,7 +1281,7 @@ pub(crate) unsafe fn park_current_raw(on_park: fn(*mut Goroutine, *mut u8), ctx:
 fn prepare_gosched() -> (*mut CpuContext, *const CpuContext) {
     let saved_root = gc::swap_root_top(ptr::null_mut());
     let saved_panic = panic::swap_panic_state(PanicState::default());
-    let ctxs = TLS_MACHINE.with(|cell| {
+    TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("gosched called outside M");
         let g = unsafe { &mut *m.current_g };
@@ -1184,9 +1290,7 @@ fn prepare_gosched() -> (*mut CpuContext, *const CpuContext) {
         g.set_status(GStatus::Runnable);
         m.yield_action = YieldAction::Requeue;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    });
-    gc::leave_mutator();
-    ctxs
+    })
 }
 
 /// Cooperatively yields the currently executing goroutine back to its `P` run queue.
@@ -1224,10 +1328,9 @@ fn fetch_goroutine_entry() -> (extern "C" fn(*mut u8), *mut u8) {
 /// final context switch back to its current OS worker `M`.
 #[inline(never)]
 fn prepare_finish_current_goroutine() -> (*mut CpuContext, *const CpuContext) {
-    // Tear down `G` BEFORE leaving mutator state so STW never scans a dead stack.
     let _ = gc::swap_root_top(ptr::null_mut());
     let _ = panic::swap_panic_state(PanicState::default());
-    let ctxs = TLS_MACHINE.with(|cell| {
+    TLS_MACHINE.with(|cell| {
         let mut opt = cell.borrow_mut();
         let m = opt.as_mut().expect("goroutine finish outside M");
         let g = unsafe { &mut *m.current_g };
@@ -1236,9 +1339,7 @@ fn prepare_finish_current_goroutine() -> (*mut CpuContext, *const CpuContext) {
         g.set_status(GStatus::Dead);
         m.yield_action = YieldAction::Finish;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    });
-    gc::leave_mutator();
-    ctxs
+    })
 }
 
 /// Finalizes a returning goroutine on whichever OS worker `M` it ended up on.
@@ -1489,106 +1590,84 @@ fn find_runnable(
     allow_steal_runnext: bool,
 ) -> Option<*mut Goroutine> {
     // 1. Every 61 ticks, check the global queue first to prevent starvation (Go's exact rule).
-    if ticks.is_multiple_of(61) {
+    if ticks.is_multiple_of(61) && sched.global_runq_len.load(Ordering::Acquire) > 0 {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
         if let Some(GPtr(g)) = global.pop_front() {
+            sched.global_runq_len.store(global.len(), Ordering::Release);
             RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
             return Some(g);
         }
+        sched.global_runq_len.store(0, Ordering::Release);
     }
 
+    let local_p = &sched.processors[p_idx];
+
     // 2a. Lock-free local `P.runnext` fast path (zero mutex!).
-    let next = sched.processors[p_idx]
-        .runnext
-        .swap(ptr::null_mut(), Ordering::AcqRel);
+    let next = local_p.runnext.swap(ptr::null_mut(), Ordering::AcqRel);
     if !next.is_null() {
         RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
         return Some(next);
     }
 
-    // 2b. Pop from local P run queue.
-    {
-        let mut local = sched.processors[p_idx]
-            .runq
-            .lock()
-            .expect("local runq poisoned");
-        if let Some(GPtr(g)) = local.pop_front() {
-            RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
-            return Some(g);
-        }
+    // 2b. Lock-free pop from local P ring buffer.
+    if let Some(g) = local_p.pop_local() {
+        RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        return Some(g);
     }
 
-    // 3. Batch-pull from global run queue into local P.
-    let active_workers = WORKER_COUNT.load(Ordering::Acquire).max(1);
-    {
+    // 3. Batch-pull from global run queue into local P (skip lock completely when empty).
+    if sched.global_runq_len.load(Ordering::Acquire) > 0 {
+        let active_workers = WORKER_COUNT.load(Ordering::Acquire).max(1);
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
         if let Some(GPtr(first)) = global.pop_front() {
-            let share = (global.len() / active_workers).clamp(0, 16);
-            if share > 0 {
-                let mut local = sched.processors[p_idx]
-                    .runq
-                    .lock()
-                    .expect("local runq poisoned");
-                for _ in 0..share {
-                    if let Some(extra) = global.pop_front() {
-                        local.push_back(extra);
+            let share = (global.len() / active_workers).clamp(0, 64);
+            for _ in 0..share {
+                if let Some(GPtr(extra)) = global.pop_front() {
+                    if !local_p.push_local(extra) {
+                        global.push_front(GPtr(extra));
+                        break;
                     }
+                } else {
+                    break;
                 }
             }
+            sched.global_runq_len.store(global.len(), Ordering::Release);
             RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
             return Some(first);
         }
+        sched.global_runq_len.store(0, Ordering::Release);
     }
 
-    // 4. Work-steal half of another P's local run queue in pseudo-random victim order.
-    // Scan all `sched.processors.len()` so work on any P handed off during syscalls is reachable.
+    // 4. Lock-free work-steal of half of another P's ring buffer in pseudo-random victim order.
     let n = sched.processors.len();
     if n > 1 {
         let start = (xorshift64(rng) as usize) % n;
+        let mut stolen = [ptr::null_mut(); LOCAL_RUNQ_LEN / 2];
         for step in 0..n {
             let victim = (start + step) % n;
             if victim == p_idx {
                 continue;
             }
-            let mut vq = sched.processors[victim]
-                .runq
-                .lock()
-                .expect("victim runq poisoned");
-            let vlen = vq.len();
-            if vlen > 0 {
-                let steal_n = vlen.div_ceil(2);
-                let mut stolen = Vec::with_capacity(steal_n);
-                for _ in 0..steal_n {
-                    if let Some(item) = vq.pop_back() {
-                        stolen.push(item);
+            let vp = &sched.processors[victim];
+            let count = vp.steal_half(&mut stolen);
+            if count > 0 {
+                let first = stolen[0];
+                for &extra in &stolen[1..count] {
+                    if !local_p.push_local(extra) {
+                        let mut global = sched.global_runq.lock().expect("global runq poisoned");
+                        global.push_back(GPtr(extra));
+                        sched.global_runq_len.store(global.len(), Ordering::Release);
                     }
                 }
-                drop(vq);
-                if let Some(GPtr(first)) = stolen.pop() {
-                    if !stolen.is_empty() {
-                        let mut local = sched.processors[p_idx]
-                            .runq
-                            .lock()
-                            .expect("local runq poisoned");
-                        for item in stolen {
-                            local.push_back(item);
-                        }
-                    }
+                TOTAL_STEALS.fetch_add(1, Ordering::Relaxed);
+                RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+                return Some(first);
+            } else if allow_steal_runnext {
+                let stolen_next = vp.runnext.swap(ptr::null_mut(), Ordering::AcqRel);
+                if !stolen_next.is_null() {
                     TOTAL_STEALS.fetch_add(1, Ordering::Relaxed);
                     RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
-                    return Some(first);
-                }
-            } else {
-                drop(vq);
-                if allow_steal_runnext {
-                    let stolen_next = sched.processors[victim]
-                        .runnext
-                        .swap(ptr::null_mut(), Ordering::AcqRel);
-                    if !stolen_next.is_null() {
-                        TOTAL_STEALS.fetch_add(1, Ordering::Relaxed);
-                        RUNNABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
-                        return Some(stolen_next);
-                    }
+                    return Some(stolen_next);
                 }
             }
         }
@@ -1673,6 +1752,7 @@ fn worker_loop(initial_p: usize) {
             m_ctx: CpuContext::default(),
             current_g: ptr::null_mut(),
             yield_action: YieldAction::None,
+            mutator_left: false,
             rng_state: 0x9e37_79b9_7f4a_7c15u64
                 ^ ((initial_p as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
             gfree: Vec::with_capacity(LOCAL_GFREE_CAP),
@@ -1681,20 +1761,32 @@ fn worker_loop(initial_p: usize) {
 
     let sched = get_scheduler();
     let mut ticks = 0u64;
+    let mut mutator_active = false;
 
     loop {
+        if mutator_active && gc::stop_world_requested() {
+            gc::leave_mutator();
+            mutator_active = false;
+        }
+
         let p_opt = TLS_MACHINE.with(|cell| cell.borrow().as_ref().unwrap().p_index);
         let p_idx = match p_opt {
             Some(p) => p,
-            None => match acquire_p_or_park_or_retire(sched) {
-                Some(p) => {
-                    TLS_MACHINE.with(|cell| {
-                        cell.borrow_mut().as_mut().unwrap().p_index = Some(p);
-                    });
-                    p
+            None => {
+                if mutator_active {
+                    gc::leave_mutator();
+                    mutator_active = false;
                 }
-                None => break,
-            },
+                match acquire_p_or_park_or_retire(sched) {
+                    Some(p) => {
+                        TLS_MACHINE.with(|cell| {
+                            cell.borrow_mut().as_mut().unwrap().p_index = Some(p);
+                        });
+                        p
+                    }
+                    None => break,
+                }
+            }
         };
 
         ticks = ticks.wrapping_add(1);
@@ -1706,6 +1798,12 @@ fn worker_loop(initial_p: usize) {
         });
 
         if next_g.is_none() {
+            // Leaving active mutator state before flushing `gfree`, spinning, or parking so STW GC
+            // is never delayed by an idle worker.
+            if mutator_active {
+                gc::leave_mutator();
+                mutator_active = false;
+            }
             // Queue is currently empty — flush any thread-local `gfree` goroutines to
             // `global_gfree` before spinning/parking so other threads (including non-M callers
             // like JIT `main`) immediately reuse warm stacks instead of allocating fresh ones.
@@ -1772,15 +1870,18 @@ fn worker_loop(initial_p: usize) {
             }
         };
 
-        // Enter active mutator state FIRST (blocks if STW is in progress while `G` is still
-        // `Runnable`, so STW scans `g.gc_root_top`). Only once active do we claim `G`'s root chain
-        // (clearing `g.gc_root_top`) and mark `G` as `Running`.
-        gc::enter_mutator();
+        // Enter active mutator state ONLY when transitioning from idle/STW (back-to-back switches
+        // stay active continuously with zero global `MUTATOR_STATE` atomic RMWs).
+        if !mutator_active {
+            gc::enter_mutator();
+            mutator_active = true;
+        }
         let (m_ctx_ptr, g_ctx_ptr, g_root_top, g_panic) = TLS_MACHINE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let m = opt.as_mut().unwrap();
             m.current_g = g_ptr;
             m.yield_action = YieldAction::None;
+            m.mutator_left = false;
             let g = unsafe { &mut *g_ptr };
             g.set_status(GStatus::Running);
             let root = std::mem::replace(&mut g.gc_root_top, ptr::null_mut());
@@ -1799,13 +1900,18 @@ fn worker_loop(initial_p: usize) {
             mink_switch_context(m_ctx_ptr, g_ctx_ptr);
         }
 
-        // Back on `M`'s OS stack (`G` already saved `gc_root_top`, updated status, and left mutator).
-        let action = TLS_MACHINE.with(|cell| {
+        // Back on `M`'s OS stack (`G` already saved `gc_root_top` and updated status).
+        let (action, left) = TLS_MACHINE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let m = opt.as_mut().unwrap();
             m.current_g = ptr::null_mut();
-            std::mem::replace(&mut m.yield_action, YieldAction::None)
+            let act = std::mem::replace(&mut m.yield_action, YieldAction::None);
+            let left = std::mem::replace(&mut m.mutator_left, false);
+            (act, left)
         });
+        if left {
+            mutator_active = false;
+        }
 
         match action {
             YieldAction::None => {}
@@ -1839,6 +1945,10 @@ fn worker_loop(initial_p: usize) {
                 }
             }
         }
+    }
+
+    if mutator_active {
+        gc::leave_mutator();
     }
 
     // Retiring temporary extra `M` worker: return any cached goroutines to `global_gfree`,

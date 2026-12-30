@@ -37,7 +37,7 @@ use crate::lower::{
 };
 use crate::options::{CodegenOptions, OptLevel, validate_target_triple};
 
-const CACHE_FORMAT_VERSION: u32 = 3;
+const CACHE_FORMAT_VERSION: u32 = 4;
 const CRANELIFT_CACHE_TAG: &str = "cranelift-0.139.1";
 const MAX_CGU_PREFIX_LEN: usize = 48;
 
@@ -948,6 +948,7 @@ impl<'a> CanonicalTypeHasher<'a> {
         h.update_u32(el.size);
         h.update_u32(el.align);
         h.update_u32(el.payload_offset);
+        h.update_bool(el.is_null_ptr_niche);
         h.update_u64(el.variant_field_offsets.len() as u64);
         for vf in &el.variant_field_offsets {
             h.update_u64(vf.len() as u64);

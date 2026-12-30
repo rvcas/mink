@@ -41,7 +41,7 @@ function u0:0(i64) -> f64 system_v {
     fn5 = u0:4 sig6
 
 block0(v0: i64):
-    v44 -> v0
+    v43 -> v0
     v1 = stack_addr.i64 ss0
     v2 = iconst.i64 0
     store v2, v1  ; v2 = 0
@@ -70,56 +70,55 @@ block0(v0: i64):
     store v14, v7+48
     store v15, v7+56
     call fn0(v7)
-    v16 = symbol_value.i64 gv3
-    v17 = iconst.i64 8
+    v16 = iconst.i64 0
+    v17 = symbol_value.i64 gv3
     v18 = iconst.i64 8
-    v19 = call fn1(v17, v18, v16)  ; v17 = 8, v18 = 8
-    v20 = stack_addr.i64 ss0
-    store v19, v20
-    v21 = f64const 0x1.4000000000000p1
-    v22 = stack_addr.i64 ss0
-    v23 = load.i64 v22
-    store v21, v23  ; v21 = 0x1.4000000000000p1
-    v24 = stack_addr.i64 ss0
-    v25 = load.i64 v24
-    v26 = stack_addr.i64 ss2
-    store v25, v26
-    v27 = stack_addr.i64 ss3
-    v28 = func_addr.i64 fn2
-    v29 = symbol_value.i64 gv4
-    v30 = iconst.i64 8
+    v19 = iconst.i64 8
+    v20 = call fn1(v18, v19, v17)  ; v18 = 8, v19 = 8
+    v21 = stack_addr.i64 ss0
+    store v20, v21
+    v22 = f64const 0x1.4000000000000p1
+    v23 = stack_addr.i64 ss0
+    v24 = load.i64 v23
+    store v22, v24  ; v22 = 0x1.4000000000000p1
+    v25 = stack_addr.i64 ss0
+    v26 = load.i64 v25
+    v27 = stack_addr.i64 ss2
+    store v26, v27
+    v28 = stack_addr.i64 ss3
+    v29 = func_addr.i64 fn2
+    v30 = symbol_value.i64 gv4
     v31 = iconst.i64 8
-    v32 = call fn3(v30, v31, v29)  ; v30 = 8, v31 = 8
-    v33 = stack_addr.i64 ss2
-    v34 = load.i64 v33
-    v35 = symbol_value.i64 gv5
-    v36 = atomic_load.i8 notrap aligned v35
-    brif v36, block2, block3
+    v32 = iconst.i64 8
+    v33 = call fn3(v31, v32, v30)  ; v31 = 8, v32 = 8
+    v34 = symbol_value.i64 gv5
+    v35 = atomic_load.i8 notrap aligned v34
+    brif v35, block2, block3
 
 block2 cold:
-    call fn4(v32, v34)
+    call fn4(v33, v26)
     jump block3
 
 block3:
-    store.i64 v34, v32
-    store.i64 v28, v27
-    store.i64 v32, v27+8
-    v37 = stack_addr.i64 ss1
-    v38 = stack_addr.i64 ss3
-    v39 = load.i64 v38
-    store v39, v37
-    v40 = load.i64 v38+8
-    store v40, v37+8
-    v41 = stack_addr.i64 ss1
-    v42 = load.i64 v41
-    v43 = load.i64 v41+8
-    v45 = call_indirect sig5, v42(v43, v0)
-    v46 -> v45
+    store.i64 v26, v33
+    store.i64 v29, v28
+    store.i64 v33, v28+8
+    v36 = stack_addr.i64 ss1
+    v37 = stack_addr.i64 ss3
+    v38 = load.i64 v37
+    store v38, v36
+    v39 = load.i64 v37+8
+    store v39, v36+8
+    v40 = stack_addr.i64 ss1
+    v41 = load.i64 v40
+    v42 = load.i64 v40+8
+    v44 = call_indirect sig5, v41(v42, v0)
+    v45 -> v44
     jump block1
 
 block1:
     call fn5()
-    return v46
+    return v45
 }
 
 ; fn Scale__closure_1

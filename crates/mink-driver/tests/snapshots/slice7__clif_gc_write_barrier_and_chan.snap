@@ -34,6 +34,8 @@ function u0:0(i64, i64, i64) system_v {
     fn3 = u0:3 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
+    v23 -> v0
+    v21 -> v2
     v3 = stack_addr.i64 ss0
     v4 = iconst.i64 0
     store v4, v3  ; v4 = 0
@@ -54,31 +56,26 @@ block0(v0: i64, v1: i64, v2: i64):
     store v12, v7+32
     store v13, v7+40
     call fn0(v7)
-    v14 = stack_addr.i64 ss0
-    store v0, v14
-    v15 = stack_addr.i64 ss1
-    store v2, v15
-    v16 = stack_addr.i64 ss0
-    v17 = load.i64 v16
-    v18 = iconst.i64 8
-    v19 = iadd v17, v18  ; v18 = 8
-    v20 = symbol_value.i64 gv2
-    v21 = atomic_load.i8 notrap aligned v20
-    brif v21, block1, block2
+    v14 = iconst.i64 0
+    v15 = stack_addr.i64 ss0
+    store v0, v15
+    v16 = stack_addr.i64 ss1
+    store v2, v16
+    v17 = iconst.i64 8
+    v18 = iadd v0, v17  ; v17 = 8
+    v19 = symbol_value.i64 gv2
+    v20 = atomic_load.i8 notrap aligned v19
+    brif v20, block1, block2
 
 block1 cold:
-    call fn1(v19, v1)
+    call fn1(v18, v1)
     jump block2
 
 block2:
-    store.i64 v1, v19
-    v22 = stack_addr.i64 ss1
-    v23 = load.i64 v22
-    v24 = stack_addr.i64 ss3
-    v25 = stack_addr.i64 ss0
-    v26 = load.i64 v25
-    store v26, v24
-    call fn2(v23, v24)
+    store.i64 v1, v18
+    v22 = stack_addr.i64 ss3
+    store.i64 v0, v22
+    call fn2(v2, v22)
     call fn3()
     return
 }
