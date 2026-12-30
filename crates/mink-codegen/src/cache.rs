@@ -37,7 +37,7 @@ use crate::lower::{
 };
 use crate::options::{CodegenOptions, OptLevel, validate_target_triple};
 
-const CACHE_FORMAT_VERSION: u32 = 4;
+const CACHE_FORMAT_VERSION: u32 = 5;
 const CRANELIFT_CACHE_TAG: &str = "cranelift-0.139.1";
 const MAX_CGU_PREFIX_LEN: usize = 48;
 
@@ -2209,6 +2209,7 @@ fn compile_single_cgu(
             srclocs,
         );
         let clif_id = func_ids[func_idx].expect("owned CGU function must be declared");
+        crate::aot::mark_aot_colocated_calls(&module, &mut ctx.func);
         if let Err(err) = module.define_function(clif_id, &mut ctx) {
             diagnostics.push(
                 Diagnostic::error(format!(

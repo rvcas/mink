@@ -669,6 +669,34 @@ impl MapTable {
         }
     }
 
+    #[inline]
+    fn delete_u64(&mut self, key: u64) {
+        if self.cap == 0 {
+            return;
+        }
+        let h = hash_u64(key);
+        let tag = h2_tag(h);
+        let mask = self.cap - 1;
+        let mut idx = (h as usize) & mask;
+        let ctrl_ptr = self.ctrl.as_mut_ptr();
+        let MapStorage::FastU64(ref entries) = self.storage else {
+            return;
+        };
+        let ent_ptr = entries.as_ptr();
+        loop {
+            let c = unsafe { *ctrl_ptr.add(idx) };
+            if c == CTRL_EMPTY {
+                return;
+            }
+            if c == tag && unsafe { (*ent_ptr.add(idx)).0 } == key {
+                unsafe { *ctrl_ptr.add(idx) = CTRL_TOMB };
+                self.len -= 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     fn trace(&self, meta: &MapMeta, out_ptrs: &mut Vec<usize>) {
         let k_bitmap = meta.key_ptr_bitmap();
         let val_has_ptrs = meta.val_bitmap.has_pointers();
@@ -847,6 +875,26 @@ pub unsafe extern "C" fn mink_rt_map_get_i64(map: *const u8, key: u64, out_val: 
         }
         0
     }
+}
+
+/// Specialized fast-path delete for 8-byte non-pointer `map[int]V` (and `u64`/`i64` keys)
+/// whose values also contain no pointers (no write barriers or stack staging).
+///
+/// # Safety
+/// `map` must be a valid pointer returned by [`mink_rt_map_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mink_rt_map_delete_i64(map: *mut u8, key: u64) {
+    if map.is_null() {
+        return;
+    }
+    let m = unsafe { &*(map as *const MinkMap) };
+    if m.meta.is_fast_u64 {
+        let mut table = m.table.write();
+        table.delete_u64(key);
+        return;
+    }
+    let key_bytes = key.to_ne_bytes();
+    unsafe { mink_rt_map_delete(map, key_bytes.as_ptr()) };
 }
 
 /// Inserts or updates `(key, val)` in `map`.

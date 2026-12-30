@@ -1340,6 +1340,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                         source: cur_source,
                         ty,
                         local_in_closure: cap_local,
+                        by_val: false,
                     });
                     frame
                         .capture_map
@@ -1356,6 +1357,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             source: cur_source,
             ty,
             local_in_closure: cap_ptr_local,
+            by_val: false,
         });
         self.capture_map
             .insert((name, ctx), (capture_idx, cap_ptr_local, ty, origin));

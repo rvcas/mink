@@ -608,16 +608,15 @@ unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
     let _mutator = gc::ActiveMutatorGuard::enter();
     let c = unsafe { &*(ch as *const MinkChan) };
 
-    if sched::can_park_goroutine() {
+    let g_ptr = sched::parkable_current_g();
+    if !g_ptr.is_null() {
         let waiter = DirectWaiter::new();
-        waiter
-            .g_ptr
-            .store(sched::current_g_ptr(), Ordering::Relaxed);
         let mut guard = c.inner.lock();
         match unsafe { guard.try_send(val_ptr) } {
             Ok(true) => return Ok(()),
             Err(()) => return Err(()),
             Ok(false) => {
+                waiter.g_ptr.store(g_ptr, Ordering::Relaxed);
                 guard.sendq.push_back(ChanWaiter {
                     token: WaiterToken::Direct(&raw const waiter),
                     case_idx: 0,
@@ -698,16 +697,15 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
     let _mutator = gc::ActiveMutatorGuard::enter();
     let c = unsafe { &*(ch as *const MinkChan) };
 
-    if sched::can_park_goroutine() {
+    let g_ptr = sched::parkable_current_g();
+    if !g_ptr.is_null() {
         let mut ok_flag: u8 = 0;
         let waiter = DirectWaiter::new();
-        waiter
-            .g_ptr
-            .store(sched::current_g_ptr(), Ordering::Relaxed);
         let mut guard = c.inner.lock();
         if let Some(ok) = unsafe { guard.try_recv(dst_ptr) } {
             return u8::from(ok);
         }
+        waiter.g_ptr.store(g_ptr, Ordering::Relaxed);
         guard.recvq.push_back(ChanWaiter {
             token: WaiterToken::Direct(&raw const waiter),
             case_idx: 0,

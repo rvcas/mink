@@ -1,52 +1,73 @@
 package sync
 
 type Mutex struct {
-    ch chan int
+    // 0 = unlocked, 1 = locked (no waiters), 2 = locked (waiters present).
+    state i32
+    sema  chan int
 }
 
 fn NewMutex() Mutex {
-    return Mutex{ch: make(chan int, 1)}
+    return Mutex{
+        state: i32(0),
+        sema:  make(chan int, 1),
+    }
 }
 
 impl Mutex {
     fn Lock(*self) {
-        self.ch <- 1
+        if __mink_atomic_cas_i32(&self.state, i32(0), i32(1)) {
+            return
+        }
+        for {
+            old := __mink_atomic_swap_i32(&self.state, i32(2))
+            if old == i32(0) {
+                return
+            }
+            _ = <-self.sema
+        }
     }
 
     fn Unlock(*self) {
-        <-self.ch
+        if __mink_atomic_swap_i32(&self.state, i32(0)) == i32(2) {
+            select {
+                self.sema <- 1 => {}
+                default => {}
+            }
+        }
     }
 }
 
 type WaitGroup struct {
-    mu      Mutex
-    count   int
-    waiters []chan int
+    // High 32 bits: signed counter; Low 32 bits: unsigned waiter count.
+    state u64
+    sema  chan int
 }
 
 fn NewWaitGroup() WaitGroup {
     return WaitGroup{
-        mu:      NewMutex(),
-        count:   0,
-        waiters: []chan int{},
+        state: u64(0),
+        sema:  make(chan int, 1),
     }
 }
 
 impl WaitGroup {
     fn Add(*self, delta int) {
-        self.mu.Lock()
-        self.count += delta
-        if self.count < 0 {
-            self.mu.Unlock()
+        shifted := u64(delta) << u64(32)
+        state := __mink_atomic_add_u64(&self.state, shifted)
+        v := i32(state >> u64(32))
+        w := u32(state)
+        if v < i32(0) {
             panic("sync: negative WaitGroup counter")
         }
-        if self.count == 0 {
-            for _, w := range self.waiters {
-                close(w)
-            }
-            self.waiters = []chan int{}
+        if v > i32(0) || w == u32(0) {
+            return
         }
-        self.mu.Unlock()
+        __mink_atomic_store_u64(&self.state, u64(0))
+        i := u32(0)
+        for i < w {
+            self.sema <- 1
+            i += u32(1)
+        }
     }
 
     fn Done(*self) {
@@ -54,14 +75,16 @@ impl WaitGroup {
     }
 
     fn Wait(*self) {
-        self.mu.Lock()
-        if self.count == 0 {
-            self.mu.Unlock()
-            return
+        for {
+            state := __mink_atomic_load_u64(&self.state)
+            v := i32(state >> u64(32))
+            if v == i32(0) {
+                return
+            }
+            if __mink_atomic_cas_u64(&self.state, state, state + u64(1)) {
+                _ = <-self.sema
+                return
+            }
         }
-        w := make(chan int, 1)
-        self.waiters = append(self.waiters, w)
-        self.mu.Unlock()
-        <-w
     }
 }

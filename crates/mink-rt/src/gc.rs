@@ -388,10 +388,19 @@ pub(crate) fn is_mutator_active_fast() -> bool {
 pub(crate) fn swap_root_top(new_top: *mut MinkGcFrame) -> *mut MinkGcFrame {
     let fast_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
     if !fast_ptr.is_null() {
-        // SAFETY: `fast_ptr` points to the live `Arc<MutatorState>::root_top` for this thread.
-        return unsafe { (*fast_ptr).swap(new_top, Ordering::AcqRel) };
+        // SAFETY: `fast_ptr` points to the live `Arc<MutatorState>::root_top` for this thread,
+        // and only this thread writes to its own `root_top` (STW GC only reads after parking).
+        unsafe {
+            let old = (*fast_ptr).load(Ordering::Relaxed);
+            (*fast_ptr).store(new_top, Ordering::Release);
+            return old;
+        }
     }
-    with_tls_mutator(|tls| tls.state.root_top.swap(new_top, Ordering::AcqRel))
+    with_tls_mutator(|tls| {
+        let old = tls.state.root_top.load(Ordering::Relaxed);
+        tls.state.root_top.store(new_top, Ordering::Release);
+        old
+    })
 }
 
 /// Captures the current thread's `(root_top, frame_depth)` for panic-unwind frame restoration.

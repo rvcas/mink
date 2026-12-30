@@ -99,7 +99,7 @@ block0(v0: i64, v1: i64):
     v34 = iconst.i64 42
     store v34, v33  ; v34 = 42
     call fn3(v27, v32, v33)
-    v35 = stack_addr.i64 ss5
+    v35 = stack_addr.i64 ss4
     v36 = iconst.i64 8
     v37 = iadd v35, v36  ; v36 = 8
     v38 = stack_addr.i64 ss0
@@ -107,36 +107,30 @@ block0(v0: i64, v1: i64):
     v40 = uextend.i32 v39
     store v40, v35
     v41 = stack_addr.i64 ss4
-    v42 = stack_addr.i64 ss5
-    v43 = load.i64 v42
-    store v43, v41
-    v44 = load.i64 v42+8
-    store v44, v41+8
-    v45 = stack_addr.i64 ss4
-    v46 = load.i32 v45
-    v47 = iconst.i32 1
-    v48 = icmp eq v46, v47  ; v47 = 1
-    brif v48, block2, block1
+    v42 = load.i32 v41
+    v43 = iconst.i32 1
+    v44 = icmp eq v42, v43  ; v43 = 1
+    brif v44, block2, block1
 
 block1:
-    v49 = stack_addr.i64 ss4
-    v50 = load.i32 v49
-    v51 = iconst.i32 0
-    v52 = icmp eq v50, v51  ; v51 = 0
-    brif v52, block3, block4
+    v45 = stack_addr.i64 ss4
+    v46 = load.i32 v45
+    v47 = iconst.i32 0
+    v48 = icmp eq v46, v47  ; v47 = 0
+    brif v48, block3, block4
 
 block2:
-    v53 = stack_addr.i64 ss4
-    v54 = iconst.i64 8
-    v55 = iadd v53, v54  ; v54 = 8
-    v56 = load.i64 v55
+    v49 = stack_addr.i64 ss4
+    v50 = iconst.i64 8
+    v51 = iadd v49, v50  ; v50 = 8
+    v52 = load.i64 v51
     call fn5()
-    return v56
+    return v52
 
 block3:
-    v57 = iconst.i64 0
+    v53 = iconst.i64 0
     call fn6()
-    return v57  ; v57 = 0
+    return v53  ; v53 = 0
 
 block4:
     trap user1

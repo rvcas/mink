@@ -65,9 +65,9 @@ pub use heap::{
     mink_rt_gc_mark_active, set_gc_percent, set_min_gc_threshold, thread_alloc_stats,
 };
 pub use map::{
-    KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_entries, mink_rt_map_get,
-    mink_rt_map_get_i64, mink_rt_map_len, mink_rt_map_new, mink_rt_map_new_desc, mink_rt_map_set,
-    mink_rt_map_set_i64,
+    KEY_KIND_BYTES, KEY_KIND_STRING, mink_rt_map_delete, mink_rt_map_delete_i64,
+    mink_rt_map_entries, mink_rt_map_get, mink_rt_map_get_i64, mink_rt_map_len, mink_rt_map_new,
+    mink_rt_map_new_desc, mink_rt_map_set, mink_rt_map_set_i64,
 };
 pub use math::{
     mink_rt_math_acos, mink_rt_math_asin, mink_rt_math_atan, mink_rt_math_atan2, mink_rt_math_cbrt,
@@ -248,6 +248,10 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("mink_rt_map_get", mink_rt_map_get as *const u8),
         ("mink_rt_map_get_i64", mink_rt_map_get_i64 as *const u8),
         ("mink_rt_map_delete", mink_rt_map_delete as *const u8),
+        (
+            "mink_rt_map_delete_i64",
+            mink_rt_map_delete_i64 as *const u8,
+        ),
         ("mink_rt_map_entries", mink_rt_map_entries as *const u8),
         ("mink_rt_fmt_print", mink_rt_fmt_print as *const u8),
         ("mink_rt_fmt_println", mink_rt_fmt_println as *const u8),

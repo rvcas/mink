@@ -96,10 +96,13 @@ pub enum CaptureSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureInfo {
     pub source: CaptureSource,
-    /// Value type `T` of the captured variable; the closure env stores a `*T` GC pointer.
+    /// Value type `T` of the captured variable.
     pub ty: TyId,
-    /// Hidden pointer local (`*T`) in the closure's `func_locals` holding the loaded heap cell ptr.
+    /// Hidden local in the closure's `func_locals`: `*T` when `!by_val`, or `T` directly when `by_val`.
     pub local_in_closure: LocalId,
+    /// True when the captured scalar/handle variable is never mutated or address-taken and can be
+    /// copied by value straight into the closure env without allocating a GC heap cell.
+    pub by_val: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

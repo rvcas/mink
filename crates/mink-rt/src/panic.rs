@@ -204,10 +204,27 @@ pub(crate) struct PanicState {
 // between `M` worker threads only when its owning goroutine is parked off-stack.
 unsafe impl Send for PanicState {}
 
+impl PanicState {
+    #[inline]
+    pub(crate) fn is_non_empty(&self) -> bool {
+        !self.frame_top.is_null()
+            || self.panicking
+            || self.trace_capture_id != 0
+            || self.message.is_some()
+            || !self.backtrace.is_empty()
+    }
+}
+
 thread_local! {
+    static TLS_PANIC_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TLS_PANIC: RefCell<PanicState> = RefCell::new(PanicState::default());
     static TLS_LAST_PANIC_TRACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static TLS_OS_STACK_BOUNDS: Cell<Option<Option<(usize, usize)>>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn sync_panic_active(st: &PanicState) {
+    TLS_PANIC_ACTIVE.with(|c| c.set(st.is_non_empty()));
 }
 
 static NEXT_CAPTURE_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -226,15 +243,46 @@ fn record_scoped_trace(scope_id: u64, trace: String) {
     }
 }
 
-/// Swaps the current thread's [`PanicState`] with `incoming` (used on goroutine context switch).
+/// Fast-path save of the calling thread's panic state on goroutine context switch.
+/// Returns `None` in 1 TLS byte load when no `defer` frame, panic, or trace capture is active.
 #[inline(never)]
-pub(crate) fn swap_panic_state(incoming: PanicState) -> PanicState {
-    TLS_PANIC.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), incoming))
+pub(crate) fn take_panic_state_if_active() -> Option<Box<PanicState>> {
+    if !TLS_PANIC_ACTIVE.with(Cell::get) {
+        return None;
+    }
+    TLS_PANIC_ACTIVE.with(|c| c.set(false));
+    let st = TLS_PANIC.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if st.is_non_empty() {
+        Some(Box::new(st))
+    } else {
+        None
+    }
+}
+
+/// Fast-path restore of a goroutine's saved panic state on context switch.
+/// Skips `TLS_PANIC` completely when both incoming and current states are empty.
+#[inline(never)]
+pub(crate) fn restore_panic_state(incoming: Option<Box<PanicState>>) {
+    if let Some(st) = incoming {
+        let non_empty = st.is_non_empty();
+        TLS_PANIC.with(|cell| {
+            *cell.borrow_mut() = *st;
+        });
+        TLS_PANIC_ACTIVE.with(|c| c.set(non_empty));
+    } else if TLS_PANIC_ACTIVE.with(Cell::get) {
+        TLS_PANIC.with(|cell| {
+            *cell.borrow_mut() = PanicState::default();
+        });
+        TLS_PANIC_ACTIVE.with(|c| c.set(false));
+    }
 }
 
 /// Returns the current thread/goroutine's active scoped trace capture ID (`0` if none).
 #[inline(never)]
 pub(crate) fn current_trace_capture_id() -> u64 {
+    if !TLS_PANIC_ACTIVE.try_with(Cell::get).unwrap_or(false) {
+        return 0;
+    }
     TLS_PANIC
         .try_with(|cell| cell.borrow().trace_capture_id)
         .unwrap_or(0)
@@ -290,6 +338,7 @@ impl CaptureScopeGuard {
             let mut st = cell.borrow_mut();
             let prev = st.trace_capture_id;
             st.trace_capture_id = scope_id;
+            sync_panic_active(&st);
             prev
         });
         Self {
@@ -303,7 +352,9 @@ impl CaptureScopeGuard {
     fn finish(mut self) -> Vec<String> {
         self.active = false;
         TLS_PANIC.with(|cell| {
-            cell.borrow_mut().trace_capture_id = self.prev_id;
+            let mut st = cell.borrow_mut();
+            st.trace_capture_id = self.prev_id;
+            sync_panic_active(&st);
         });
         let mut map = scoped_trace_captures()
             .lock()
@@ -317,7 +368,9 @@ impl Drop for CaptureScopeGuard {
     fn drop(&mut self) {
         if self.active {
             let _ = TLS_PANIC.try_with(|cell| {
-                cell.borrow_mut().trace_capture_id = self.prev_id;
+                let mut st = cell.borrow_mut();
+                st.trace_capture_id = self.prev_id;
+                sync_panic_active(&st);
             });
             if let Ok(mut map) = scoped_trace_captures().lock() {
                 map.remove(&self.scope_id);
@@ -1277,6 +1330,7 @@ extern "C" fn mink_rt_panic_push_frame(frame: *mut MinkPanicFrame) -> i64 {
         }
         st.frame_top = frame;
     });
+    TLS_PANIC_ACTIVE.with(|c| c.set(true));
     0
 }
 
@@ -1290,6 +1344,7 @@ pub extern "C" fn mink_rt_panic_leave() {
             // SAFETY: `st.frame_top` was pushed by `mink_rt_panic_enter`.
             st.frame_top = unsafe { (*st.frame_top).prev };
         }
+        sync_panic_active(&st);
     });
 }
 
@@ -1302,6 +1357,7 @@ fn unwind_or_abort() -> ! {
             // SAFETY: `top` is a live `MinkPanicFrame` on the current call stack.
             st.frame_top = unsafe { (*top).prev };
         }
+        sync_panic_active(&st);
         top
     });
 
@@ -1347,6 +1403,7 @@ fn raise_panic_with_caller(msg: String, caller_fp: usize, caller_ret_addr: usize
             st.backtrace = frames;
             st.trace_capture_id
         });
+        TLS_PANIC_ACTIVE.with(|c| c.set(true));
         if scope_id != 0 {
             record_scoped_trace(scope_id, formatted);
         }
@@ -1412,7 +1469,9 @@ pub unsafe extern "C" fn mink_rt_panic_recover(out_str: *mut MinkString) -> u8 {
         if st.panicking {
             st.panicking = false;
             st.backtrace.clear();
-            Some(st.message.take().unwrap_or_default())
+            let msg = Some(st.message.take().unwrap_or_default());
+            sync_panic_active(&st);
+            msg
         } else {
             None
         }

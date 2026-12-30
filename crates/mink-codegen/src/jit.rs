@@ -287,6 +287,9 @@ fn make_jit_flags_for_opt(opt_level: OptLevel) -> settings::Flags {
     flag_builder
         .set("is_pic", is_pic)
         .expect("valid is_pic setting");
+    flag_builder
+        .set("log2_min_function_alignment", "4")
+        .expect("valid log2_min_function_alignment setting");
     configure_opt_level(&mut flag_builder, opt_level);
     configure_probestack(&mut flag_builder);
     configure_frame_pointers(&mut flag_builder);

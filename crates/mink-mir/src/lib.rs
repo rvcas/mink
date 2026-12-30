@@ -4879,16 +4879,37 @@ impl<'a> FnBuilder<'a> {
         self.with_span(span, |this| this.lower_frozen_place_inner(id))
     }
 
+    fn capture_is_by_val(&self, capture_idx: u32) -> bool {
+        self.orig_func
+            .and_then(|orig| {
+                self.typed.functions[orig.index()]
+                    .captures
+                    .get(capture_idx as usize)
+            })
+            .is_some_and(|c| c.by_val)
+    }
+
+    fn capture_place(&self, cap_ptr_local: LocalId, capture_idx: u32) -> Place {
+        if self.capture_is_by_val(capture_idx) {
+            Place::local(cap_ptr_local)
+        } else {
+            Place {
+                base: PlaceBase::Local(cap_ptr_local),
+                projections: vec![Projection::Deref],
+            }
+        }
+    }
+
     fn lower_frozen_place_inner(&mut self, id: ExprId) -> Place {
         match self.ast.expr_kind(id) {
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 match self.typed.expr_resolutions[id.index()] {
                     Some(Resolution::Local(lid)) => Place::local(lid),
                     Some(Resolution::Global(gid)) => Place::global(self.resolve_global(gid)),
-                    Some(Resolution::Capture { cap_ptr_local, .. }) => Place {
-                        base: PlaceBase::Local(cap_ptr_local),
-                        projections: vec![Projection::Deref],
-                    },
+                    Some(Resolution::Capture {
+                        cap_ptr_local,
+                        capture_idx,
+                    }) => self.capture_place(cap_ptr_local, capture_idx),
                     _ => Place::local(LocalId(0)),
                 }
             }
@@ -6424,10 +6445,10 @@ impl<'a> FnBuilder<'a> {
                 match self.typed.expr_resolutions[id.index()] {
                     Some(Resolution::Local(lid)) => Place::local(lid),
                     Some(Resolution::Global(gid)) => Place::global(self.resolve_global(gid)),
-                    Some(Resolution::Capture { cap_ptr_local, .. }) => Place {
-                        base: PlaceBase::Local(cap_ptr_local),
-                        projections: vec![Projection::Deref],
-                    },
+                    Some(Resolution::Capture {
+                        cap_ptr_local,
+                        capture_idx,
+                    }) => self.capture_place(cap_ptr_local, capture_idx),
                     _ => Place::local(LocalId(0)),
                 }
             }
@@ -6668,7 +6689,10 @@ impl<'a> FnBuilder<'a> {
         match self.ast.expr_kind(id) {
             ExprKind::Ident(_) | ExprKind::SelfValue => {
                 match self.typed.expr_resolutions[id.index()] {
-                    Some(Resolution::Global(_) | Resolution::Capture { .. }) => true,
+                    Some(Resolution::Global(_)) => true,
+                    Some(Resolution::Capture { capture_idx, .. }) => {
+                        !self.capture_is_by_val(capture_idx)
+                    }
                     Some(Resolution::Local(lid)) => self.is_aliased_user_local(&Place::local(lid)),
                     _ => false,
                 }
@@ -7051,10 +7075,10 @@ impl<'a> FnBuilder<'a> {
                     Some(Resolution::Global(gid)) => {
                         Operand::Place(Place::global(self.resolve_global(gid)))
                     }
-                    Some(Resolution::Capture { cap_ptr_local, .. }) => Operand::Place(Place {
-                        base: PlaceBase::Local(cap_ptr_local),
-                        projections: vec![Projection::Deref],
-                    }),
+                    Some(Resolution::Capture {
+                        cap_ptr_local,
+                        capture_idx,
+                    }) => Operand::Place(self.capture_place(cap_ptr_local, capture_idx)),
                     Some(Resolution::Func(_)) => {
                         let callee = if let Some(&ext_id) =
                             self.plan.extern_value_targets.get(&(self.mono_id, id))
@@ -7897,14 +7921,18 @@ impl<'a> FnBuilder<'a> {
                 for cap in cap_infos {
                     match cap.source {
                         CaptureSource::Local(outer_lid) => {
-                            let concrete_cap_ty = self.sub_ty(cap.ty, self.ast.expr_span(id));
-                            let ptr_ty = self.types.ptr(concrete_cap_ty);
-                            let tmp = self.new_temp(ptr_ty);
-                            self.push_stmt(MirStmt::Assign {
-                                dst: Place::local(tmp),
-                                rvalue: Rvalue::AddrOf(Place::local(outer_lid)),
-                            });
-                            cap_ops.push(Operand::Place(Place::local(tmp)));
+                            if cap.by_val {
+                                cap_ops.push(Operand::Place(Place::local(outer_lid)));
+                            } else {
+                                let concrete_cap_ty = self.sub_ty(cap.ty, self.ast.expr_span(id));
+                                let ptr_ty = self.types.ptr(concrete_cap_ty);
+                                let tmp = self.new_temp(ptr_ty);
+                                self.push_stmt(MirStmt::Assign {
+                                    dst: Place::local(tmp),
+                                    rvalue: Rvalue::AddrOf(Place::local(outer_lid)),
+                                });
+                                cap_ops.push(Operand::Place(Place::local(tmp)));
+                            }
                         }
                         CaptureSource::OuterCapture(outer_idx) => {
                             let orig = self
@@ -8452,10 +8480,10 @@ impl<'a> FnBuilder<'a> {
                 let place = match *res {
                     Resolution::Local(lid) => Place::local(lid),
                     Resolution::Global(gid) => Place::global(self.resolve_global(gid)),
-                    Resolution::Capture { cap_ptr_local, .. } => Place {
-                        base: PlaceBase::Local(cap_ptr_local),
-                        projections: vec![Projection::Deref],
-                    },
+                    Resolution::Capture {
+                        cap_ptr_local,
+                        capture_idx,
+                    } => self.capture_place(cap_ptr_local, capture_idx),
                     _ => return None,
                 };
                 let base_ty = match place.base {

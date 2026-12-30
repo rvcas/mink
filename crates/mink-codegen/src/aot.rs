@@ -48,6 +48,9 @@ pub(crate) fn make_object_module_with_options(
     flag_builder
         .set("is_pic", "true")
         .expect("valid is_pic setting");
+    flag_builder
+        .set("log2_min_function_alignment", "4")
+        .expect("valid log2_min_function_alignment setting");
     configure_opt_level(&mut flag_builder, opt_level);
     configure_probestack(&mut flag_builder);
     configure_frame_pointers(&mut flag_builder);
@@ -109,6 +112,47 @@ pub(crate) fn make_object_module_with_options(
         obj_builder.unwind_info(true);
     }
     Some(ObjectModule::new(obj_builder))
+}
+
+/// Marks statically linked `mink_rt_*`, `mink_fn_*`, and `__mink_*` imports as colocated on ELF
+/// and Mach-O AOT objects so Cranelift emits direct 5-byte `call rel32` instructions instead of
+/// `lea sym@GOTPCREL(%rip), %rax; call *%rax` indirect register calls.
+pub(crate) fn mark_aot_colocated_calls(
+    module: &ObjectModule,
+    func: &mut cranelift_codegen::ir::Function,
+) {
+    let binfmt = module.isa().triple().binary_format;
+    if !matches!(binfmt, TripleBinaryFormat::Elf | TripleBinaryFormat::Macho) {
+        return;
+    }
+    let decls = module.declarations();
+    let to_mark: Vec<_> = func
+        .dfg
+        .ext_funcs
+        .iter()
+        .filter_map(|(fref, ext)| {
+            if ext.colocated {
+                return None;
+            }
+            if let cranelift_codegen::ir::ExternalName::User(name_ref) = ext.name {
+                let user = &func.params.user_named_funcs()[name_ref];
+                if user.namespace == 0 {
+                    let fid = cranelift_module::FuncId::from_u32(user.index);
+                    if let Some(name) = decls.get_function_decl(fid).name.as_deref()
+                        && (name.starts_with("mink_rt_")
+                            || name.starts_with("mink_fn_")
+                            || name.starts_with("__mink_"))
+                    {
+                        return Some(fref);
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    for fref in to_mark {
+        func.dfg.ext_funcs[fref].colocated = true;
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +318,7 @@ pub fn compile_to_object_with_options(
             srclocs,
         );
         let clif_id = func_ids[i].expect("function must be declared");
+        mark_aot_colocated_calls(&module, &mut ctx.func);
         if let Err(err) = module.define_function(clif_id, &mut ctx) {
             diagnostics.push(
                 Diagnostic::error(format!(

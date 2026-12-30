@@ -13,7 +13,7 @@
 //!   temporary extra `M`s up to `max_workers * 4` and retiring them when idle).
 
 use std::arch::global_asm;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ptr;
@@ -423,8 +423,9 @@ pub(crate) struct Goroutine {
     arg_ptr: *mut u8,
     /// Saved precise GC root frame head whenever this `G` is NOT currently executing on an `M`.
     gc_root_top: *mut MinkGcFrame,
-    /// Saved per-goroutine panic/recover state whenever this `G` is NOT executing on an `M`.
-    panic_state: PanicState,
+    /// Saved per-goroutine panic/recover state whenever this `G` is NOT executing on an `M`
+    /// (`None` in the common zero-defer/non-panicking case so switches pay zero copy cost).
+    panic_state: Option<Box<PanicState>>,
     /// Index of this `Goroutine` inside `ALL_GOROUTINES` (maintained under its mutex for O(1) removal).
     all_idx: usize,
     status: AtomicU8,
@@ -476,6 +477,8 @@ struct MachineTls {
     yield_action: YieldAction,
     /// Set by `exit_syscall_slow_switch` when `G` already left GC mutator state before switching to `M`.
     mutator_left: bool,
+    /// Mirror of `TLS_SYSCALL.len()` so hot-path channel checks need only one TLS load.
+    in_syscall_depth: u32,
     rng_state: u64,
     /// Lock-free per-`M` cache of finished `Goroutine` structs + warm stacks (Go's `p.gFree`).
     gfree: Vec<GPtr>,
@@ -489,8 +492,18 @@ struct SyscallFrame {
 }
 
 thread_local! {
-    static TLS_MACHINE: RefCell<Option<MachineTls>> = const { RefCell::new(None) };
+    /// Raw pointer to the active worker `M`'s stack-pinned `MachineTls` (`null` outside workers).
+    /// Eliminates `RefCell` borrow tracking and `Option` checks on every goroutine/channel switch.
+    static TLS_M: Cell<*mut MachineTls> = const { Cell::new(ptr::null_mut()) };
     static TLS_SYSCALL: RefCell<Vec<SyscallFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+struct TlsMGuard;
+
+impl Drop for TlsMGuard {
+    fn drop(&mut self) {
+        let _ = TLS_M.try_with(|c| c.set(ptr::null_mut()));
+    }
 }
 
 const LOCAL_RUNQ_LEN: usize = 256;
@@ -711,10 +724,14 @@ pub fn sched_stats() -> SchedStats {
 /// or `None` when called on an OS thread.
 #[inline(never)]
 pub(crate) fn current_goroutine_stack_bounds() -> Option<(usize, usize)> {
-    TLS_MACHINE
+    TLS_M
         .try_with(|cell| {
-            let opt = cell.borrow();
-            let m = opt.as_ref()?;
+            let m_ptr = cell.get();
+            if m_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `m_ptr` points to `worker_loop`'s live `MachineTls` on this OS thread.
+            let m = unsafe { &*m_ptr };
             if m.current_g.is_null() {
                 return None;
             }
@@ -887,6 +904,10 @@ pub(crate) fn enter_syscall() {
                 marked_g_syscall: false,
             });
         });
+        let m_ptr = TLS_M.with(Cell::get);
+        if !m_ptr.is_null() {
+            unsafe { (*m_ptr).in_syscall_depth += 1 };
+        }
         // Leave GC mutator strictly AFTER releasing the `TLS_SYSCALL` borrow!
         if was_active {
             gc::leave_mutator();
@@ -896,18 +917,20 @@ pub(crate) fn enter_syscall() {
 
     // Outermost entry: transition G -> Syscall and detach P BEFORE leaving mutator state
     // so STW sees consistent G/M root ownership.
-    let (detached_p, marked_g) = TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        if let Some(m) = opt.as_mut()
-            && !m.current_g.is_null()
-        {
+    let m_ptr = TLS_M.with(Cell::get);
+    let (detached_p, marked_g) = if !m_ptr.is_null() {
+        let m = unsafe { &mut *m_ptr };
+        m.in_syscall_depth += 1;
+        if !m.current_g.is_null() {
             // SAFETY: `m.current_g` is exclusively executing on this `M`.
             unsafe { (*m.current_g).set_status(GStatus::Syscall) };
             (m.p_index.take(), true)
         } else {
             (None, false)
         }
-    });
+    } else {
+        (None, false)
+    };
 
     TLS_SYSCALL.with(|cell| {
         cell.borrow_mut().push(SyscallFrame {
@@ -933,34 +956,38 @@ pub(crate) fn enter_syscall() {
 /// `mink_switch_context` inside [`exit_syscall`] under `--release`.
 #[inline(never)]
 fn pop_syscall_frame() -> (Option<SyscallFrame>, bool) {
-    TLS_SYSCALL.with(|cell| {
+    let res = TLS_SYSCALL.with(|cell| {
         let mut stack = cell.borrow_mut();
         let Some(frame) = stack.pop() else {
             return (None, false);
         };
         (Some(frame), stack.is_empty())
-    })
+    });
+    if res.0.is_some() {
+        let m_ptr = TLS_M.with(Cell::get);
+        if !m_ptr.is_null() {
+            unsafe { (*m_ptr).in_syscall_depth = (*m_ptr).in_syscall_depth.saturating_sub(1) };
+        }
+    }
+    res
 }
 
 /// Fast-path syscall exit on a goroutine that immediately reacquired `p_idx`.
 #[inline(never)]
 fn finish_exit_syscall_fast(p_idx: usize, was_mutator_active: bool) {
-    TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut().expect("exit_syscall fast path outside M");
-        m.p_index = Some(p_idx);
-    });
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "exit_syscall fast path outside M");
+    unsafe {
+        (*m_ptr).p_index = Some(p_idx);
+    }
     if was_mutator_active {
         gc::enter_mutator();
     }
-    TLS_MACHINE.with(|cell| {
-        let opt = cell.borrow();
-        let m = opt.as_ref().expect("exit_syscall fast path outside M");
-        if !m.current_g.is_null() {
-            // SAFETY: `m.current_g` is exclusively executing on this `M`.
-            unsafe { (*m.current_g).set_status(GStatus::Running) };
-        }
-    });
+    let m = unsafe { &*m_ptr };
+    if !m.current_g.is_null() {
+        // SAFETY: `m.current_g` is exclusively executing on this `M`.
+        unsafe { (*m.current_g).set_status(GStatus::Running) };
+    }
 }
 
 /// Pre-switch preparation for slow-path syscall exit (`exitsyscall0`), executing strictly
@@ -972,18 +999,19 @@ fn prepare_exit_syscall_slow_switch() -> (*mut CpuContext, *const CpuContext) {
     // `worker_loop` never parks/retires an active mutator!
     gc::enter_mutator();
     let saved_root = gc::swap_root_top(ptr::null_mut());
-    let saved_panic = panic::swap_panic_state(PanicState::default());
-    let ctxs = TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut().expect("exit_syscall slow path outside M");
-        let g = unsafe { &mut *m.current_g };
+    let saved_panic = panic::take_panic_state_if_active();
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "exit_syscall slow path outside M");
+    let ctxs = unsafe {
+        let m = &mut *m_ptr;
+        let g = &mut *m.current_g;
         g.gc_root_top = saved_root;
         g.panic_state = saved_panic;
         g.set_status(GStatus::Runnable);
         m.yield_action = YieldAction::Requeue;
         m.mutator_left = true;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    });
+    };
     gc::leave_mutator();
     ctxs
 }
@@ -1095,11 +1123,10 @@ impl Drop for SyscallGuard {
 /// Marked `#[inline(never)]` so LLVM never hoists TLS addresses across goroutine migration points.
 #[inline(never)]
 pub(crate) fn is_on_goroutine() -> bool {
-    TLS_MACHINE
+    TLS_M
         .try_with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .is_some_and(|m| !m.current_g.is_null())
+            let m_ptr = cell.get();
+            !m_ptr.is_null() && unsafe { !(*m_ptr).current_g.is_null() }
         })
         .unwrap_or(false)
 }
@@ -1121,7 +1148,29 @@ pub(crate) fn is_in_syscall() -> bool {
 /// or park off-stack via [`park_current`].
 #[inline(never)]
 pub(crate) fn can_park_goroutine() -> bool {
-    is_on_goroutine() && !is_in_syscall()
+    !parkable_current_g().is_null()
+}
+
+/// Single-TLS-load hot-path helper: returns the active `*mut Goroutine` if and only if the caller
+/// is executing a goroutine attached to an `M` and NOT inside a blocking syscall (otherwise null).
+#[inline(never)]
+pub(crate) fn parkable_current_g() -> *mut Goroutine {
+    TLS_M
+        .try_with(|cell| {
+            let m_ptr = cell.get();
+            if m_ptr.is_null() {
+                ptr::null_mut()
+            } else {
+                // SAFETY: `m_ptr` points to `worker_loop`'s live stack-pinned `MachineTls`.
+                let m = unsafe { &*m_ptr };
+                if m.in_syscall_depth == 0 {
+                    m.current_g
+                } else {
+                    ptr::null_mut()
+                }
+            }
+        })
+        .unwrap_or(ptr::null_mut())
 }
 
 /// Enumerates every live goroutine's saved `(gc_root_top, arg_ptr)` for STW GC root scanning.
@@ -1161,23 +1210,22 @@ fn schedule_goroutine_impl(g_ptr: *mut Goroutine, prefer_next: bool) {
     // `wake_or_spawn_worker` / `park_or_retire_holding_p` to guarantee zero missed wakeups.
     RUNNABLE_COUNT.fetch_add(1, Ordering::SeqCst);
 
-    let pushed_local = TLS_MACHINE.with(|cell| {
-        if let Some(m) = cell.borrow().as_ref()
-            && let Some(p_idx) = m.p_index
-        {
-            let proc = &sched.processors[p_idx];
-            let to_push = if prefer_next {
-                let displaced = proc.runnext.swap(g_ptr, Ordering::AcqRel);
-                if displaced.is_null() {
-                    return true;
-                }
-                displaced
-            } else {
-                g_ptr
-            };
-            if proc.push_local(to_push) {
-                return true;
+    let m_ptr = TLS_M.with(Cell::get);
+    let pushed_local = if !m_ptr.is_null()
+        && let Some(p_idx) = unsafe { (*m_ptr).p_index }
+    {
+        let proc = &sched.processors[p_idx];
+        let to_push = if prefer_next {
+            let displaced = proc.runnext.swap(g_ptr, Ordering::AcqRel);
+            if displaced.is_null() {
+                wake_or_spawn_worker(sched);
+                return;
             }
+            displaced
+        } else {
+            g_ptr
+        };
+        if !proc.push_local(to_push) {
             // Local 256-slot ring buffer is full: spill half + `to_push` to `global_runq` (Go's `runqputslow`).
             let mut spilled = [ptr::null_mut(); LOCAL_RUNQ_LEN / 2];
             let n = proc.steal_half(&mut spilled);
@@ -1187,11 +1235,11 @@ fn schedule_goroutine_impl(g_ptr: *mut Goroutine, prefer_next: bool) {
             }
             global.push_back(GPtr(to_push));
             sched.global_runq_len.store(global.len(), Ordering::Release);
-            true
-        } else {
-            false
         }
-    });
+        true
+    } else {
+        false
+    };
 
     if !pushed_local {
         let mut global = sched.global_runq.lock().expect("global runq poisoned");
@@ -1199,16 +1247,6 @@ fn schedule_goroutine_impl(g_ptr: *mut Goroutine, prefer_next: bool) {
         sched.global_runq_len.store(global.len(), Ordering::Release);
     }
     wake_or_spawn_worker(sched);
-}
-
-/// Returns the raw `*mut Goroutine` currently executing on this worker `M` (or null outside `M`).
-#[inline(never)]
-pub(crate) fn current_g_ptr() -> *mut Goroutine {
-    TLS_MACHINE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map_or(ptr::null_mut(), |m| m.current_g)
-    })
 }
 
 /// Enqueues a runnable goroutine onto the current `P`'s local run queue (when called from an `M`
@@ -1235,17 +1273,18 @@ fn prepare_park_action(action: YieldAction) -> (*mut CpuContext, *const CpuConte
     // to `M`. `M` remains an active mutator across the switch so back-to-back goroutine handoffs
     // pay ZERO global `MUTATOR_STATE` atomic RMWs (`worker_loop` leaves mutator only on STW or idle).
     let saved_root = gc::swap_root_top(ptr::null_mut());
-    let saved_panic = panic::swap_panic_state(PanicState::default());
-    TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut().expect("park_current called outside M");
-        let g = unsafe { &mut *m.current_g };
+    let saved_panic = panic::take_panic_state_if_active();
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "park_current called outside M");
+    unsafe {
+        let m = &mut *m_ptr;
+        let g = &mut *m.current_g;
         g.gc_root_top = saved_root;
         g.panic_state = saved_panic;
         g.set_status(GStatus::Parked);
         m.yield_action = action;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    })
+    }
 }
 
 /// Parks the currently executing goroutine `G` off its stack, invoking `on_park(g_ptr)` on `M`'s
@@ -1280,17 +1319,18 @@ pub(crate) unsafe fn park_current_raw(on_park: fn(*mut Goroutine, *mut u8), ctx:
 #[inline(never)]
 fn prepare_gosched() -> (*mut CpuContext, *const CpuContext) {
     let saved_root = gc::swap_root_top(ptr::null_mut());
-    let saved_panic = panic::swap_panic_state(PanicState::default());
-    TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut().expect("gosched called outside M");
-        let g = unsafe { &mut *m.current_g };
+    let saved_panic = panic::take_panic_state_if_active();
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "gosched called outside M");
+    unsafe {
+        let m = &mut *m_ptr;
+        let g = &mut *m.current_g;
         g.gc_root_top = saved_root;
         g.panic_state = saved_panic;
         g.set_status(GStatus::Runnable);
         m.yield_action = YieldAction::Requeue;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    })
+    }
 }
 
 /// Cooperatively yields the currently executing goroutine back to its `P` run queue.
@@ -1316,12 +1356,12 @@ pub extern "C" fn mink_rt_gosched() {
 /// `entry(arg_ptr)` (which may migrate this goroutine to another OS worker `M`).
 #[inline(never)]
 fn fetch_goroutine_entry() -> (extern "C" fn(*mut u8), *mut u8) {
-    TLS_MACHINE.with(|cell| {
-        let opt = cell.borrow();
-        let m = opt.as_ref().expect("goroutine trampoline outside M");
-        let g = unsafe { &*m.current_g };
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "goroutine trampoline outside M");
+    unsafe {
+        let g = &*(*m_ptr).current_g;
         (g.entry, g.arg_ptr)
-    })
+    }
 }
 
 /// Marks the currently executing goroutine `Dead` and detaches its GC/panic state before the
@@ -1329,17 +1369,18 @@ fn fetch_goroutine_entry() -> (extern "C" fn(*mut u8), *mut u8) {
 #[inline(never)]
 fn prepare_finish_current_goroutine() -> (*mut CpuContext, *const CpuContext) {
     let _ = gc::swap_root_top(ptr::null_mut());
-    let _ = panic::swap_panic_state(PanicState::default());
-    TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut().expect("goroutine finish outside M");
-        let g = unsafe { &mut *m.current_g };
+    let _ = panic::take_panic_state_if_active();
+    let m_ptr = TLS_M.with(Cell::get);
+    debug_assert!(!m_ptr.is_null(), "goroutine finish outside M");
+    unsafe {
+        let m = &mut *m_ptr;
+        let g = &mut *m.current_g;
         g.gc_root_top = ptr::null_mut();
-        g.panic_state = PanicState::default();
+        g.panic_state = None;
         g.set_status(GStatus::Dead);
         m.yield_action = YieldAction::Finish;
         (&mut g.ctx as *mut CpuContext, &m.m_ctx as *const CpuContext)
-    })
+    }
 }
 
 /// Finalizes a returning goroutine on whichever OS worker `M` it ended up on.
@@ -1386,18 +1427,16 @@ extern "C" fn goroutine_entry_trampoline() -> ! {
 /// `gfree` cache, refilling in batches from `sched.global_gfree` when empty.
 fn acquire_recycled_g(sched: &Scheduler) -> Option<*mut Goroutine> {
     // 1. Lock-free pop from local M gfree cache (when called from a worker M).
-    let local_hit = TLS_MACHINE.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let m = opt.as_mut()?;
-        m.gfree.pop().map(|GPtr(p)| p)
-    });
-    if local_hit.is_some() {
-        return local_hit;
+    let m_ptr = TLS_M.with(Cell::get);
+    if !m_ptr.is_null()
+        && let Some(GPtr(p)) = unsafe { (*m_ptr).gfree.pop() }
+    {
+        return Some(p);
     }
 
     // 2. Batch-refill from global gfree pool.
     let mut batch = Vec::new();
-    let on_m = TLS_MACHINE.with(|cell| cell.borrow().is_some());
+    let on_m = !m_ptr.is_null();
     {
         let mut global = sched.global_gfree.lock().expect("global gfree poisoned");
         let want = if on_m { GFREE_BATCH } else { 1 };
@@ -1409,12 +1448,8 @@ fn acquire_recycled_g(sched: &Scheduler) -> Option<*mut Goroutine> {
         batch.extend(global.drain(start..));
     }
     let GPtr(first) = batch.pop()?;
-    if !batch.is_empty() {
-        TLS_MACHINE.with(|cell| {
-            if let Some(m) = cell.borrow_mut().as_mut() {
-                m.gfree.extend(batch);
-            }
-        });
+    if !batch.is_empty() && !m_ptr.is_null() {
+        unsafe { (*m_ptr).gfree.extend(batch) };
     }
     Some(first)
 }
@@ -1481,6 +1516,14 @@ pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut 
     let sched = get_scheduler();
     let id = NEXT_G_ID.fetch_add(1, Ordering::Relaxed);
     let trace_id = panic::current_trace_capture_id();
+    let initial_panic = if trace_id != 0 {
+        Some(Box::new(PanicState {
+            trace_capture_id: trace_id,
+            ..PanicState::default()
+        }))
+    } else {
+        None
+    };
 
     let g_ptr = if let Some(recycled) = acquire_recycled_g(sched) {
         // SAFETY: `recycled` is uniquely owned and in `GStatus::Dead` (skipped by STW GC)
@@ -1495,10 +1538,7 @@ pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut 
             g.entry = entry;
             g.arg_ptr = arg_ptr;
             g.gc_root_top = ptr::null_mut();
-            g.panic_state = PanicState {
-                trace_capture_id: trace_id,
-                ..PanicState::default()
-            };
+            g.panic_state = initial_panic;
         }
         crate::stack::record_cached_stack_reused();
         recycled
@@ -1515,10 +1555,7 @@ pub extern "C" fn mink_rt_go_spawn(entry: extern "C" fn(*mut u8), arg_ptr: *mut 
             entry,
             arg_ptr,
             gc_root_top: ptr::null_mut(),
-            panic_state: PanicState {
-                trace_capture_id: trace_id,
-                ..PanicState::default()
-            },
+            panic_state: initial_panic,
             all_idx: 0,
             status: AtomicU8::new(GStatus::Dead as u8),
         });
@@ -1746,18 +1783,20 @@ fn park_or_retire_holding_p(sched: &Scheduler, p_idx: usize, sig_before: u64) ->
 }
 
 fn worker_loop(initial_p: usize) {
-    TLS_MACHINE.with(|cell| {
-        *cell.borrow_mut() = Some(MachineTls {
-            p_index: Some(initial_p),
-            m_ctx: CpuContext::default(),
-            current_g: ptr::null_mut(),
-            yield_action: YieldAction::None,
-            mutator_left: false,
-            rng_state: 0x9e37_79b9_7f4a_7c15u64
-                ^ ((initial_p as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
-            gfree: Vec::with_capacity(LOCAL_GFREE_CAP),
-        });
+    let mut m = Box::new(MachineTls {
+        p_index: Some(initial_p),
+        m_ctx: CpuContext::default(),
+        current_g: ptr::null_mut(),
+        yield_action: YieldAction::None,
+        mutator_left: false,
+        in_syscall_depth: 0,
+        rng_state: 0x9e37_79b9_7f4a_7c15u64
+            ^ ((initial_p as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+        gfree: Vec::with_capacity(LOCAL_GFREE_CAP),
     });
+    let m_raw: *mut MachineTls = &mut *m;
+    TLS_M.with(|c| c.set(m_raw));
+    let _tls_guard = TlsMGuard;
 
     let sched = get_scheduler();
     let mut ticks = 0u64;
@@ -1769,7 +1808,9 @@ fn worker_loop(initial_p: usize) {
             mutator_active = false;
         }
 
-        let p_opt = TLS_MACHINE.with(|cell| cell.borrow().as_ref().unwrap().p_index);
+        // SAFETY: `m_raw` points to our owned `Box<MachineTls>` on this OS thread, and no
+        // goroutine is executing while `worker_loop` accesses `*m_raw`.
+        let p_opt = unsafe { (*m_raw).p_index };
         let p_idx = match p_opt {
             Some(p) => p,
             None => {
@@ -1779,9 +1820,7 @@ fn worker_loop(initial_p: usize) {
                 }
                 match acquire_p_or_park_or_retire(sched) {
                     Some(p) => {
-                        TLS_MACHINE.with(|cell| {
-                            cell.borrow_mut().as_mut().unwrap().p_index = Some(p);
-                        });
+                        unsafe { (*m_raw).p_index = Some(p) };
                         p
                     }
                     None => break,
@@ -1791,11 +1830,13 @@ fn worker_loop(initial_p: usize) {
 
         ticks = ticks.wrapping_add(1);
         let mut sig_before = sched.signal_seq.load(Ordering::Acquire);
-        let mut next_g = TLS_MACHINE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let m = opt.as_mut().unwrap();
-            find_runnable(sched, p_idx, ticks, &mut m.rng_state, false)
-        });
+        let mut next_g = find_runnable(
+            sched,
+            p_idx,
+            ticks,
+            unsafe { &mut (*m_raw).rng_state },
+            false,
+        );
 
         if next_g.is_none() {
             // Leaving active mutator state before flushing `gfree`, spinning, or parking so STW GC
@@ -1807,37 +1848,37 @@ fn worker_loop(initial_p: usize) {
             // Queue is currently empty — flush any thread-local `gfree` goroutines to
             // `global_gfree` before spinning/parking so other threads (including non-M callers
             // like JIT `main`) immediately reuse warm stacks instead of allocating fresh ones.
-            let local_free = TLS_MACHINE.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let m = opt.as_mut().unwrap();
-                if m.gfree.is_empty() {
+            let local_free = unsafe {
+                if (*m_raw).gfree.is_empty() {
                     Vec::new()
                 } else {
-                    std::mem::take(&mut m.gfree)
+                    std::mem::take(&mut (*m_raw).gfree)
                 }
-            });
+            };
             if !local_free.is_empty() {
                 flush_to_global_gfree(sched, local_free);
             }
-            // Brief Go-style spin before paying a kernel condvar park so rapid channel handoffs
-            // stay cache-local on `p.runnext` without kernel futex wake/sleep thrashing.
-            // Defer stealing sibling `runnext` slots to later spin passes so the producing `M`
-            // gets first dibs when it immediately parks (e.g. unbuffered channel ping-pong).
+            // Go-style idle spin: keeps `SPINNING_WORKERS > 0` during rapid channel handoffs so
+            // senders skip the `wake_state` mutex/futex, steals sibling `runq` immediately (attempt 0),
+            // and defers stealing sibling `runnext` slots until late in the spin window so cache-local
+            // unbuffered ping-pong stays on a single core without cross-core spinlock bouncing.
             SPINNING_WORKERS.fetch_add(1, Ordering::SeqCst);
-            for attempt in 0..48u32 {
+            for attempt in 0..160u32 {
                 for _ in 0..16 {
                     std::hint::spin_loop();
                 }
-                if attempt == 40 {
+                if attempt == 152 {
                     thread::yield_now();
                 }
                 sig_before = sched.signal_seq.load(Ordering::Acquire);
-                let steal_runnext = attempt >= 32;
-                next_g = TLS_MACHINE.with(|cell| {
-                    let mut opt = cell.borrow_mut();
-                    let m = opt.as_mut().unwrap();
-                    find_runnable(sched, p_idx, ticks, &mut m.rng_state, steal_runnext)
-                });
+                let steal_runnext = attempt >= 144;
+                next_g = find_runnable(
+                    sched,
+                    p_idx,
+                    ticks,
+                    unsafe { &mut (*m_raw).rng_state },
+                    steal_runnext,
+                );
                 if next_g.is_some() {
                     break;
                 }
@@ -1847,23 +1888,21 @@ fn worker_loop(initial_p: usize) {
                 // Mandatory post-unspin recheck paired with `SPINNING_WORKERS` in
                 // `wake_or_spawn_worker`: guarantees zero missed wakeups across all queues & runnext.
                 sig_before = sched.signal_seq.load(Ordering::Acquire);
-                next_g = TLS_MACHINE.with(|cell| {
-                    let mut opt = cell.borrow_mut();
-                    let m = opt.as_mut().unwrap();
-                    find_runnable(sched, p_idx, ticks, &mut m.rng_state, true)
-                });
+                next_g = find_runnable(
+                    sched,
+                    p_idx,
+                    ticks,
+                    unsafe { &mut (*m_raw).rng_state },
+                    true,
+                );
             }
         }
 
         let Some(g_ptr) = next_g else {
-            TLS_MACHINE.with(|cell| {
-                cell.borrow_mut().as_mut().unwrap().p_index = None;
-            });
+            unsafe { (*m_raw).p_index = None };
             match park_or_retire_holding_p(sched, p_idx, sig_before) {
                 Some(new_p) => {
-                    TLS_MACHINE.with(|cell| {
-                        cell.borrow_mut().as_mut().unwrap().p_index = Some(new_p);
-                    });
+                    unsafe { (*m_raw).p_index = Some(new_p) };
                     continue;
                 }
                 None => break,
@@ -1876,24 +1915,22 @@ fn worker_loop(initial_p: usize) {
             gc::enter_mutator();
             mutator_active = true;
         }
-        let (m_ctx_ptr, g_ctx_ptr, g_root_top, g_panic) = TLS_MACHINE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let m = opt.as_mut().unwrap();
-            m.current_g = g_ptr;
-            m.yield_action = YieldAction::None;
-            m.mutator_left = false;
-            let g = unsafe { &mut *g_ptr };
+        let (m_ctx_ptr, g_ctx_ptr, g_root_top, g_panic) = unsafe {
+            (*m_raw).current_g = g_ptr;
+            (*m_raw).yield_action = YieldAction::None;
+            (*m_raw).mutator_left = false;
+            let g = &mut *g_ptr;
             g.set_status(GStatus::Running);
             let root = std::mem::replace(&mut g.gc_root_top, ptr::null_mut());
             (
-                &mut m.m_ctx as *mut CpuContext,
+                &mut (*m_raw).m_ctx as *mut CpuContext,
                 &g.ctx as *const CpuContext,
                 root,
-                std::mem::take(&mut g.panic_state),
+                g.panic_state.take(),
             )
-        });
+        };
         let _ = gc::swap_root_top(g_root_top);
-        let _ = panic::swap_panic_state(g_panic);
+        panic::restore_panic_state(g_panic);
 
         // SAFETY: Switches to `G`'s stack until `G` yields, parks, slow-exits syscall, or finishes.
         unsafe {
@@ -1901,14 +1938,12 @@ fn worker_loop(initial_p: usize) {
         }
 
         // Back on `M`'s OS stack (`G` already saved `gc_root_top` and updated status).
-        let (action, left) = TLS_MACHINE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let m = opt.as_mut().unwrap();
-            m.current_g = ptr::null_mut();
-            let act = std::mem::replace(&mut m.yield_action, YieldAction::None);
-            let left = std::mem::replace(&mut m.mutator_left, false);
+        let (action, left) = unsafe {
+            (*m_raw).current_g = ptr::null_mut();
+            let act = std::mem::replace(&mut (*m_raw).yield_action, YieldAction::None);
+            let left = std::mem::replace(&mut (*m_raw).mutator_left, false);
             (act, left)
-        });
+        };
         if left {
             mutator_active = false;
         }
@@ -1931,15 +1966,13 @@ fn worker_loop(initial_p: usize) {
                 }
                 crate::stack::record_cached_stack_returned();
                 let mut spill = Vec::new();
-                TLS_MACHINE.with(|cell| {
-                    let mut opt = cell.borrow_mut();
-                    let m = opt.as_mut().unwrap();
-                    m.gfree.push(GPtr(g_ptr));
-                    if m.gfree.len() > LOCAL_GFREE_CAP {
-                        let keep = m.gfree.len() - GFREE_BATCH;
-                        spill.extend(m.gfree.drain(keep..));
+                unsafe {
+                    (*m_raw).gfree.push(GPtr(g_ptr));
+                    if (*m_raw).gfree.len() > LOCAL_GFREE_CAP {
+                        let keep = (*m_raw).gfree.len() - GFREE_BATCH;
+                        spill.extend((*m_raw).gfree.drain(keep..));
                     }
-                });
+                }
                 if !spill.is_empty() {
                     flush_to_global_gfree(sched, spill);
                 }
@@ -1951,14 +1984,10 @@ fn worker_loop(initial_p: usize) {
         gc::leave_mutator();
     }
 
-    // Retiring temporary extra `M` worker: return any cached goroutines to `global_gfree`,
-    // drop overflow cleanly, and unregister from GC `MUTATORS`.
-    let leftover = TLS_MACHINE.with(|cell| {
-        cell.borrow_mut()
-            .take()
-            .map(|m| m.gfree)
-            .unwrap_or_default()
-    });
+    // Retiring temporary extra `M` worker: clear TLS_M before dropping `m`, return any cached
+    // goroutines to `global_gfree`, drop overflow cleanly, and unregister from GC `MUTATORS`.
+    drop(_tls_guard);
+    let leftover = std::mem::take(&mut m.gfree);
     flush_to_global_gfree(sched, leftover);
     gc::unregister_current_thread_mutator();
 }

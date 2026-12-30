@@ -29,6 +29,8 @@ pub(crate) fn analyze_escapes_filtered(
     typed: &mut TypedPackage,
     checked_funcs: Option<&[bool]>,
 ) {
+    compute_by_val_captures(ast, typed, checked_funcs);
+
     let fn_count = typed.functions.len();
     let mut param_escapes: Vec<Vec<bool>> = typed
         .functions
@@ -709,12 +711,16 @@ impl<'a> FnEscapeCtx<'a> {
                 }
             }
             ExprKind::Closure { .. } => {
-                // Every outer local captured by a closure lives in a shared GC-heap cell
-                // so the closure (and any nested closures / goroutines) can read & mutate it.
+                // Outer locals captured by pointer live in a shared GC-heap cell (`addr_taken` +
+                // `escaped`). Read-only scalar/handle captures marked `by_val` stay unboxed
+                // (`addr_taken == false`), while still setting `escaped[lid] = true` so any
+                // pointers stored inside `lid` (e.g. `xp := &x`) propagate escape to their pointees.
                 if let Some(cfid) = self.typed.expr_closures[id.index()] {
                     for cap in &self.typed.functions[cfid.index()].captures {
                         if let CaptureSource::Local(lid) = cap.source {
-                            self.addr_taken[lid.index()] = true;
+                            if !cap.by_val {
+                                self.addr_taken[lid.index()] = true;
+                            }
                             self.escaped[lid.index()] = true;
                         }
                     }
@@ -1170,4 +1176,425 @@ fn ty_can_hold_ptr_inner(
     visiting.remove(&ty);
     cache.insert(ty, res);
     res
+}
+
+/// Identifies captured scalar/handle locals that are never mutated and never address-taken
+/// across their owning function and all transitive capturing closures, marking them `by_val`
+/// so they are copied directly into the closure environment without heap-boxing.
+fn compute_by_val_captures(ast: &Ast, typed: &mut TypedPackage, checked_funcs: Option<&[bool]>) {
+    let fn_count = typed.functions.len();
+    let has_any_captures = typed.functions.iter().any(|f| !f.captures.is_empty());
+    if !has_any_captures {
+        return;
+    }
+
+    let mut closure_parent: Vec<Option<usize>> = vec![None; fn_count];
+    let mut local_mutated: HashSet<(usize, LocalId)> = HashSet::new();
+    let mut cap_mutated: HashSet<(usize, u32)> = HashSet::new();
+    let mut decl_counts: HashMap<(usize, LocalId), u32> = HashMap::new();
+
+    struct ByValScan<'a> {
+        ast: &'a Ast,
+        typed: &'a TypedPackage,
+        f_idx: usize,
+        closure_parent: &'a mut [Option<usize>],
+        local_mutated: &'a mut HashSet<(usize, LocalId)>,
+        cap_mutated: &'a mut HashSet<(usize, u32)>,
+        decl_counts: &'a mut HashMap<(usize, LocalId), u32>,
+    }
+
+    impl<'a> ByValScan<'a> {
+        fn mark_expr_root_mutated(&mut self, mut id: ExprId) {
+            loop {
+                match self.ast.expr_kind(id) {
+                    ExprKind::Ident(_) | ExprKind::SelfValue => {
+                        match self.typed.expr_resolutions[id.index()] {
+                            Some(Resolution::Local(lid)) => {
+                                self.local_mutated.insert((self.f_idx, lid));
+                            }
+                            Some(Resolution::Capture { capture_idx, .. }) => {
+                                self.cap_mutated.insert((self.f_idx, capture_idx));
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    ExprKind::Field { base, .. } => {
+                        // Dereferencing through a pointer field mutates the pointee, not the pointer variable itself.
+                        if self.typed.expr_fields[id.index()]
+                            .is_some_and(|f| f.auto_deref_count > 0)
+                        {
+                            return;
+                        }
+                        id = base;
+                    }
+                    ExprKind::TupleIndex { base, .. } => {
+                        if self.typed.expr_tuple_indices[id.index()]
+                            .is_some_and(|t| t.auto_deref_count > 0)
+                        {
+                            return;
+                        }
+                        id = base;
+                    }
+                    ExprKind::Index { base, .. } => {
+                        let base_ty = self.typed.expr_types[base.index()];
+                        if matches!(
+                            self.typed.types.kind(base_ty),
+                            TyKind::Slice(_) | TyKind::Map(_, _) | TyKind::Ptr(_)
+                        ) {
+                            return;
+                        }
+                        id = base;
+                    }
+                    _ => return,
+                }
+            }
+        }
+
+        fn note_decl(&mut self, lid: LocalId) {
+            let count = self.decl_counts.entry((self.f_idx, lid)).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                self.local_mutated.insert((self.f_idx, lid));
+            }
+        }
+
+        fn walk_stmt(&mut self, id: StmtId) {
+            match self.ast.stmt_kind(id) {
+                StmtKind::Block(range) => {
+                    for &s in self.ast.stmt_slice(range) {
+                        self.walk_stmt(s);
+                    }
+                }
+                StmtKind::ShortVarDecl { init, .. } => {
+                    self.walk_expr(init);
+                    if let Some(lid) = self.typed.stmt_locals[id.index()] {
+                        self.note_decl(lid);
+                    }
+                }
+                StmtKind::MultiShortVarDecl { values, .. } => {
+                    for &v in self.ast.expr_slice(values) {
+                        self.walk_expr(v);
+                    }
+                    if let Some(locals) = self.typed.stmt_multi_locals[id.index()].as_deref() {
+                        for b in locals.iter().flatten() {
+                            if !b.is_new {
+                                self.local_mutated.insert((self.f_idx, b.local));
+                            } else {
+                                self.note_decl(b.local);
+                            }
+                        }
+                    }
+                }
+                StmtKind::VarDecl { init, .. } => {
+                    if let Some(e) = init {
+                        self.walk_expr(e);
+                        if let Some(lid) = self.typed.stmt_locals[id.index()] {
+                            self.note_decl(lid);
+                        }
+                    } else if let Some(lid) = self.typed.stmt_locals[id.index()] {
+                        self.local_mutated.insert((self.f_idx, lid));
+                    }
+                }
+                StmtKind::Const { value, .. } => self.walk_expr(value),
+                StmtKind::Assign { target, value } => {
+                    self.mark_expr_root_mutated(target);
+                    self.walk_expr(target);
+                    self.walk_expr(value);
+                }
+                StmtKind::MultiAssign { targets, values } => {
+                    for &t in self.ast.expr_slice(targets) {
+                        self.mark_expr_root_mutated(t);
+                        self.walk_expr(t);
+                    }
+                    for &v in self.ast.expr_slice(values) {
+                        self.walk_expr(v);
+                    }
+                }
+                StmtKind::CompoundAssign { target, value, .. } => {
+                    self.mark_expr_root_mutated(target);
+                    self.walk_expr(target);
+                    self.walk_expr(value);
+                }
+                StmtKind::Expr(e) | StmtKind::Defer { expr: e } | StmtKind::Go { expr: e } => {
+                    self.walk_expr(e);
+                }
+                StmtKind::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                } => {
+                    self.walk_expr(cond);
+                    self.walk_stmt(then_block);
+                    if let Some(eb) = else_branch {
+                        self.walk_stmt(eb);
+                    }
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    self.walk_expr(scrutinee);
+                    for &aid in self.ast.match_arm_slice(arms) {
+                        if let Some(g) = self.ast.match_arms.guard()[aid.index()] {
+                            self.walk_expr(g);
+                        }
+                        self.walk_stmt(self.ast.match_arms.body()[aid.index()]);
+                    }
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        self.walk_stmt(i);
+                    }
+                    if let Some(c) = cond {
+                        self.walk_expr(c);
+                    }
+                    self.walk_stmt(body);
+                    if let Some(p) = post {
+                        self.walk_stmt(p);
+                    }
+                }
+                StmtKind::ForRange { iter, body, .. } => {
+                    self.walk_expr(iter);
+                    if let Some((idx_lid, val_lid)) = self.typed.stmt_for_range_locals[id.index()] {
+                        if let Some(lid) = idx_lid {
+                            self.local_mutated.insert((self.f_idx, lid));
+                        }
+                        if let Some(lid) = val_lid {
+                            self.local_mutated.insert((self.f_idx, lid));
+                        }
+                    }
+                    self.walk_stmt(body);
+                }
+                StmtKind::Send { chan, value } => {
+                    self.walk_expr(chan);
+                    self.walk_expr(value);
+                }
+                StmtKind::Select { arms } => {
+                    for &aid in self.ast.select_arm_slice(arms) {
+                        match self.ast.select_arms.kind()[aid.index()] {
+                            mink_ast::SelectArmKind::Recv { chan, .. } => self.walk_expr(chan),
+                            mink_ast::SelectArmKind::Send { chan, value } => {
+                                self.walk_expr(chan);
+                                self.walk_expr(value);
+                            }
+                            mink_ast::SelectArmKind::Default => {}
+                        }
+                        self.walk_stmt(self.ast.select_arms.body()[aid.index()]);
+                    }
+                }
+                StmtKind::Labeled { body, .. } => self.walk_stmt(body),
+                StmtKind::Return(e) => {
+                    if let Some(expr) = e {
+                        self.walk_expr(expr);
+                    }
+                }
+                StmtKind::Break(_)
+                | StmtKind::Continue(_)
+                | StmtKind::MacroCall { .. }
+                | StmtKind::Error => {}
+            }
+        }
+
+        fn walk_expr(&mut self, id: ExprId) {
+            match self.ast.expr_kind(id) {
+                ExprKind::Unary { op, operand } => {
+                    if op == UnaryOp::AddrOf {
+                        self.mark_expr_root_mutated(operand);
+                    }
+                    self.walk_expr(operand);
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    if matches!(
+                        self.typed.expr_method_calls[id.index()].map(|m| m.receiver_mode),
+                        Some(ReceiverMode::AutoAddrOf)
+                    ) {
+                        self.mark_expr_root_mutated(receiver);
+                    }
+                    self.walk_expr(receiver);
+                    for &a in self.ast.expr_slice(args) {
+                        self.walk_expr(a);
+                    }
+                }
+                ExprKind::Closure { .. } => {
+                    if let Some(cfid) = self.typed.expr_closures[id.index()] {
+                        self.closure_parent[cfid.index()] = Some(self.f_idx);
+                    }
+                }
+                ExprKind::Tuple(r)
+                | ExprKind::SliceLit { elems: r, .. }
+                | ExprKind::TypeConv { args: r, .. }
+                | ExprKind::MacroCall { args: r, .. } => {
+                    for &e in self.ast.expr_slice(r) {
+                        self.walk_expr(e);
+                    }
+                }
+                ExprKind::ArrayLit { len, elems, .. } => {
+                    if let Some(l) = len {
+                        self.walk_expr(l);
+                    }
+                    for &e in self.ast.expr_slice(elems) {
+                        self.walk_expr(e);
+                    }
+                }
+                ExprKind::ArrayRepeat { value, len } => {
+                    self.walk_expr(value);
+                    self.walk_expr(len);
+                }
+                ExprKind::StructLit { fields, .. } => {
+                    for &fi in self.ast.field_init_slice(fields) {
+                        self.walk_expr(self.ast.field_inits.value()[fi.index()]);
+                    }
+                }
+                ExprKind::MapLit { entries, .. } => {
+                    for &me in self.ast.map_entry_slice(entries) {
+                        self.walk_expr(self.ast.map_entries.key()[me.index()]);
+                        self.walk_expr(self.ast.map_entries.value()[me.index()]);
+                    }
+                }
+                ExprKind::Make { cap, .. } => {
+                    if let Some(c) = cap {
+                        self.walk_expr(c);
+                    }
+                }
+                ExprKind::Index { base, index } => {
+                    self.walk_expr(base);
+                    self.walk_expr(index);
+                }
+                ExprKind::Slice { base, low, high } => {
+                    self.walk_expr(base);
+                    if let Some(l) = low {
+                        self.walk_expr(l);
+                    }
+                    if let Some(h) = high {
+                        self.walk_expr(h);
+                    }
+                }
+                ExprKind::Field { base, .. }
+                | ExprKind::TupleIndex { base, .. }
+                | ExprKind::GenericInst { base, .. } => self.walk_expr(base),
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    self.walk_expr(lhs);
+                    self.walk_expr(rhs);
+                }
+                ExprKind::Call { callee, args } => {
+                    self.walk_expr(callee);
+                    for &a in self.ast.expr_slice(args) {
+                        self.walk_expr(a);
+                    }
+                }
+                ExprKind::Recv(e) | ExprKind::Try(e) | ExprKind::Spread(e) => self.walk_expr(e),
+                ExprKind::Quote { parts, .. } => {
+                    for &pid in self.ast.quote_part_slice(parts) {
+                        if let mink_ast::QuotePartKind::Unquote(e) =
+                            self.ast.quote_parts.kind()[pid.index()]
+                        {
+                            self.walk_expr(e);
+                        }
+                    }
+                }
+                ExprKind::IntLit(_)
+                | ExprKind::FloatLit(_)
+                | ExprKind::BoolLit(_)
+                | ExprKind::RuneLit(_)
+                | ExprKind::StrLit(_)
+                | ExprKind::Ident(_)
+                | ExprKind::SelfValue
+                | ExprKind::SelfType
+                | ExprKind::Error => {}
+            }
+        }
+    }
+
+    for f_idx in 0..fn_count {
+        if checked_funcs.is_some_and(|cf| !cf.get(f_idx).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some(body) = typed.functions[f_idx].body else {
+            continue;
+        };
+        let mut scan = ByValScan {
+            ast,
+            typed,
+            f_idx,
+            closure_parent: &mut closure_parent,
+            local_mutated: &mut local_mutated,
+            cap_mutated: &mut cap_mutated,
+            decl_counts: &mut decl_counts,
+        };
+        // Parameters already count as 1 declaration so any re-binding marks them mutated.
+        for p in 0..typed.functions[f_idx].total_param_count() {
+            scan.note_decl(LocalId(p as u32));
+        }
+        scan.walk_stmt(body);
+    }
+
+    let resolve_origin = |mut f_idx: usize, mut src: CaptureSource| -> Option<(usize, LocalId)> {
+        for _ in 0..64 {
+            let parent = closure_parent[f_idx]?;
+            match src {
+                CaptureSource::Local(lid) => return Some((parent, lid)),
+                CaptureSource::OuterCapture(cidx) => {
+                    let cap = typed.functions[parent].captures.get(cidx as usize)?;
+                    f_idx = parent;
+                    src = cap.source;
+                }
+            }
+        }
+        None
+    };
+
+    // Propagate any mutation/address-taking of a capture back to its originating `(owner_fn, lid)`.
+    for &(cf_idx, cidx) in &cap_mutated {
+        if let Some(cap) = typed.functions[cf_idx].captures.get(cidx as usize)
+            && let Some(origin) = resolve_origin(cf_idx, cap.source)
+        {
+            local_mutated.insert(origin);
+        }
+    }
+
+    let is_by_val_scalar_ty = |ty: TyId| -> bool {
+        matches!(
+            typed.types.kind(ty),
+            TyKind::Int
+                | TyKind::I8
+                | TyKind::I16
+                | TyKind::I32
+                | TyKind::I64
+                | TyKind::U8
+                | TyKind::U16
+                | TyKind::U32
+                | TyKind::U64
+                | TyKind::F32
+                | TyKind::F64
+                | TyKind::Bool
+                | TyKind::Ptr(_)
+                | TyKind::Chan(_)
+                | TyKind::Map(_, _)
+        )
+    };
+
+    // Decide `by_val` per `(cf_idx, cap_idx)` and update the closure's hidden local type `T` (from `*T`).
+    let mut promote: Vec<(usize, usize, LocalId, TyId)> = Vec::new();
+    for (cf_idx, func) in typed.functions.iter().enumerate() {
+        if func.captures.is_empty() {
+            continue;
+        }
+        for (cap_idx, cap) in func.captures.iter().enumerate() {
+            if !is_by_val_scalar_ty(cap.ty) {
+                continue;
+            }
+            if let Some(origin) = resolve_origin(cf_idx, cap.source)
+                && !local_mutated.contains(&origin)
+            {
+                promote.push((cf_idx, cap_idx, cap.local_in_closure, cap.ty));
+            }
+        }
+    }
+    for (cf_idx, cap_idx, lid, ty) in promote {
+        typed.functions[cf_idx].captures[cap_idx].by_val = true;
+        typed.func_locals[cf_idx][lid.index()].ty = ty;
+    }
 }
