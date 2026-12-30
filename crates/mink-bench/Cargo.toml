@@ -1,0 +1,23 @@
+[package]
+name = "mink-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+mink-codegen.workspace = true
+mink-diagnostics.workspace = true
+mink-driver.workspace = true
+mink-fmt.workspace = true
+mink-lexer.workspace = true
+mink-parser.workspace = true
+mink-span.workspace = true
+
+[[bench]]
+name = "compiler"
+harness = false
+
+[[bench]]
+name = "runtime"
+harness = false

@@ -23,6 +23,7 @@ members = [
     "crates/mink-test-support",
     "crates/mink-cli",
     "crates/mink-e2e",
+    "crates/mink-bench",
 ]
 
 [workspace.package]

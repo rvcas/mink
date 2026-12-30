@@ -784,6 +784,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mink-bench"
+version = "0.1.0"
+dependencies = [
+ "mink-codegen",
+ "mink-diagnostics",
+ "mink-driver",
+ "mink-fmt",
+ "mink-lexer",
+ "mink-parser",
+ "mink-span",
+]
+
+[[package]]
 name = "mink-cli"
 version = "0.1.0"
 dependencies = [
