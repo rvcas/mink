@@ -189,9 +189,12 @@ const _: () = {
 };
 
 /// Per-goroutine (or per-OS-thread) panic/recovery state, swapped on goroutine context switches.
+///
+/// The hot `defer` frame-chain head lives separately in `TLS_PANIC_FRAME_TOP` (`Cell`) so
+/// non-panicking goroutines with `defer` never touch `RefCell` or allocate `Box<PanicState>`
+/// when parking/unparking.
 #[derive(Default)]
 pub(crate) struct PanicState {
-    pub(crate) frame_top: *mut MinkPanicFrame,
     pub(crate) panicking: bool,
     pub(crate) message: Option<String>,
     pub(crate) backtrace: Vec<PanicFrame>,
@@ -207,8 +210,7 @@ unsafe impl Send for PanicState {}
 impl PanicState {
     #[inline]
     pub(crate) fn is_non_empty(&self) -> bool {
-        !self.frame_top.is_null()
-            || self.panicking
+        self.panicking
             || self.trace_capture_id != 0
             || self.message.is_some()
             || !self.backtrace.is_empty()
@@ -216,10 +218,18 @@ impl PanicState {
 }
 
 thread_local! {
+    /// Hot-path head of the active `MinkPanicFrame` linked list (zero `RefCell`, zero heap).
+    static TLS_PANIC_FRAME_TOP: Cell<*mut MinkPanicFrame> = const { Cell::new(ptr::null_mut()) };
     static TLS_PANIC_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TLS_PANIC: RefCell<PanicState> = RefCell::new(PanicState::default());
     static TLS_LAST_PANIC_TRACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static TLS_OS_STACK_BOUNDS: Cell<Option<Option<(usize, usize)>>> = const { Cell::new(None) };
+}
+
+/// Fast-path swap of the calling thread's `MinkPanicFrame` chain head on goroutine context switch.
+#[inline(never)]
+pub(crate) fn swap_panic_frame_top(new_top: *mut MinkPanicFrame) -> *mut MinkPanicFrame {
+    TLS_PANIC_FRAME_TOP.with(|c| c.replace(new_top))
 }
 
 #[inline]
@@ -244,7 +254,7 @@ fn record_scoped_trace(scope_id: u64, trace: String) {
 }
 
 /// Fast-path save of the calling thread's panic state on goroutine context switch.
-/// Returns `None` in 1 TLS byte load when no `defer` frame, panic, or trace capture is active.
+/// Returns `None` in 1 TLS byte load when no panic or trace capture is active.
 #[inline(never)]
 pub(crate) fn take_panic_state_if_active() -> Option<Box<PanicState>> {
     if !TLS_PANIC_ACTIVE.with(Cell::get) {
@@ -1320,17 +1330,16 @@ pub(crate) fn walk_fp_chain(
 #[inline(never)]
 extern "C" fn mink_rt_panic_push_frame(frame: *mut MinkPanicFrame) -> i64 {
     let (gc_top, gc_depth) = gc::current_root_state();
-    TLS_PANIC.with(|cell| {
-        let mut st = cell.borrow_mut();
+    TLS_PANIC_FRAME_TOP.with(|cell| {
+        let prev = cell.get();
         // SAFETY: `frame` points to valid writable stack memory in the caller's frame.
         unsafe {
-            (*frame).prev = st.frame_top;
+            (*frame).prev = prev;
             (*frame).saved_gc_root_top = gc_top;
             (*frame).saved_frame_depth = gc_depth;
         }
-        st.frame_top = frame;
+        cell.set(frame);
     });
-    TLS_PANIC_ACTIVE.with(|c| c.set(true));
     0
 }
 
@@ -1338,26 +1347,23 @@ extern "C" fn mink_rt_panic_push_frame(frame: *mut MinkPanicFrame) -> i64 {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mink_rt_panic_leave() {
-    TLS_PANIC.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if !st.frame_top.is_null() {
-            // SAFETY: `st.frame_top` was pushed by `mink_rt_panic_enter`.
-            st.frame_top = unsafe { (*st.frame_top).prev };
+    TLS_PANIC_FRAME_TOP.with(|cell| {
+        let top = cell.get();
+        if !top.is_null() {
+            // SAFETY: `top` was pushed by `mink_rt_panic_enter`.
+            cell.set(unsafe { (*top).prev });
         }
-        sync_panic_active(&st);
     });
 }
 
 #[inline(never)]
 fn unwind_or_abort() -> ! {
-    let next_frame = TLS_PANIC.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let top = st.frame_top;
+    let next_frame = TLS_PANIC_FRAME_TOP.with(|cell| {
+        let top = cell.get();
         if !top.is_null() {
             // SAFETY: `top` is a live `MinkPanicFrame` on the current call stack.
-            st.frame_top = unsafe { (*top).prev };
+            cell.set(unsafe { (*top).prev });
         }
-        sync_panic_active(&st);
         top
     });
 

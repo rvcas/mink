@@ -252,6 +252,7 @@ pub struct RuntimeIds {
     pub panic_recover: ClifFuncId,
     pub panic_rethrow: ClifFuncId,
     pub go_spawn: ClifFuncId,
+    pub go_spawn_inline: ClifFuncId,
     pub chan_new: ClifFuncId,
     pub chan_len: ClifFuncId,
     pub chan_cap: ClifFuncId,
@@ -513,6 +514,14 @@ pub fn declare_runtime_helpers<M: Module>(
             diagnostics,
         )?,
         map_delete: declare_rt_fn(module, cc, "mink_rt_map_delete", &[p, p], None, diagnostics)?,
+        go_spawn_inline: declare_rt_fn(
+            module,
+            cc,
+            "mink_rt_go_spawn_inline",
+            &[p, p, p, types::I64],
+            None,
+            diagnostics,
+        )?,
     })
 }
 
@@ -2460,6 +2469,7 @@ fn operand_mentions_local(op: &Operand, lid: LocalId) -> bool {
 /// Computes which locals in `func` may hold a live GC pointer across any GC safepoint.
 fn compute_locals_live_at_safepoint(
     func: &MirFunction,
+    functions: &[MirFunction],
     types: &TypeArena,
     loop_headers: &[bool],
     func_may_safepoint: &[bool],
@@ -2494,7 +2504,7 @@ fn compute_locals_live_at_safepoint(
                 MirStmt::Assign {
                     rvalue: Rvalue::AddrOf(p),
                     ..
-                } => {
+                } if !matches!(p.projections.first(), Some(Projection::Deref)) => {
                     if let PlaceBase::Local(lid) = p.base {
                         root_needed[lid.index()] = true;
                     }
@@ -2623,7 +2633,29 @@ fn compute_locals_live_at_safepoint(
                     root_needed[l] = true;
                 }
             }
-            mark_term_reads(term, &mut root_needed);
+            if let Terminator::Call { callee, args, .. } = term
+                && !functions[callee.index()]
+                    .params
+                    .iter()
+                    .any(|p| functions[callee.index()].locals[p.index()].storage == Storage::Heap)
+            {
+                for arg in args {
+                    let is_bare_scalar = match arg {
+                        Operand::Place(p) if p.projections.is_empty() => match p.base {
+                            PlaceBase::Local(lid) => {
+                                !types.is_aggregate(func.locals[lid.index()].ty)
+                            }
+                            PlaceBase::Global(_) => true,
+                        },
+                        _ => false,
+                    };
+                    if !is_bare_scalar {
+                        mark_operand_locals(arg, &mut root_needed);
+                    }
+                }
+            } else {
+                mark_term_reads(term, &mut root_needed);
+            }
         }
         mark_term_reads(term, &mut cur);
 
@@ -2816,7 +2848,13 @@ pub(crate) fn lower_function<M: Module>(
     let param_count = func.params.len();
     let local_layouts: Vec<TypeLayout> = func.locals.iter().map(|l| lctx.layout_of(l.ty)).collect();
     let live_at_safepoint = if has_safepoint {
-        compute_locals_live_at_safepoint(func, lctx.types, &loop_headers, func_may_safepoint)
+        compute_locals_live_at_safepoint(
+            func,
+            lctx.functions,
+            lctx.types,
+            &loop_headers,
+            func_may_safepoint,
+        )
     } else {
         vec![false; func.locals.len()]
     };
@@ -3178,6 +3216,83 @@ pub(crate) fn lower_function<M: Module>(
                     }
                 }
                 MirStmt::Assign { dst, rvalue } => {
+                    // Fuse single-use `tmp = MakeClosure(fn, caps); go tmp()` (unit return, 0 args,
+                    // <= 8 captures) into stack-allocated captures + `mink_rt_go_spawn_inline`,
+                    // eliminating GC heap allocation and write barriers on every `go fn() { ... }()`.
+                    if let Rvalue::MakeClosure {
+                        func: target_mono,
+                        captures,
+                    } = rvalue
+                        && captures.len() <= 8
+                        && dst.projections.is_empty()
+                        && let PlaceBase::Local(tmp_lid) = dst.base
+                        && local_read_counts[tmp_lid.index()] == 1
+                        && func.locals[tmp_lid.index()].storage != Storage::Heap
+                        && !func.params.contains(&tmp_lid)
+                        && !func.captures.contains(&tmp_lid)
+                        && let Some(MirStmt::GoSpawn {
+                            target:
+                                GoTarget::Indirect {
+                                    callee: Operand::Place(cp),
+                                    ret_ty,
+                                },
+                            args,
+                            ..
+                        }) = bb.stmts.get(stmt_idx + 1)
+                        && args.is_empty()
+                        && *ret_ty == TyId::UNIT
+                        && cp.projections.is_empty()
+                        && cp.base == PlaceBase::Local(tmp_lid)
+                    {
+                        let target_fid = func_ids[target_mono.index()]
+                            .expect("closure target fn must be declared");
+                        let target_ref = module.declare_func_in_func(target_fid, builder.func);
+                        let fn_ptr = builder.ins().func_addr(types::I64, target_ref);
+                        if captures.is_empty() {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            let spawn_ref = module.declare_func_in_func(rt.go_spawn, builder.func);
+                            builder.ins().call(spawn_ref, &[fn_ptr, zero]);
+                        } else {
+                            let env_bytes = (captures.len() * 8) as u32;
+                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                env_bytes,
+                                3,
+                            ));
+                            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+                            let flags = default_mem_flags(&mut builder);
+                            let mut ptr_bitmap = 0u64;
+                            for (i, cap_op) in captures.iter().enumerate() {
+                                let cap_ty = operand_ty(cap_op, func, &mut lctx);
+                                if lctx.layout_of(cap_ty).has_pointers() {
+                                    ptr_bitmap |= 1u64 << i;
+                                }
+                                let cap_val = lower_scalar_operand(
+                                    cap_op,
+                                    func,
+                                    &mut lctx,
+                                    module,
+                                    rt,
+                                    &backings,
+                                    &mut builder,
+                                )
+                                .expect("closure capture must be scalar");
+                                builder
+                                    .ins()
+                                    .store(flags, cap_val, slot_addr, (i * 8) as i32);
+                            }
+                            let size_val = builder.ins().iconst(types::I64, env_bytes as i64);
+                            let bm_val = builder.ins().iconst(types::I64, ptr_bitmap as i64);
+                            let spawn_ref =
+                                module.declare_func_in_func(rt.go_spawn_inline, builder.func);
+                            builder
+                                .ins()
+                                .call(spawn_ref, &[fn_ptr, slot_addr, size_val, bm_val]);
+                        }
+                        stmt_idx += 2;
+                        continue;
+                    }
+
                     // Forward single-use `tmp = SliceAppend/MapGet(...); dst = tmp` directly into
                     // `dst` so in-place `s = append(s, x)` updates `RootedSlice` registers with
                     // zero temporary stack copy and `match m[k]` skips 16B Option stack copies.
@@ -3431,10 +3546,25 @@ pub(crate) fn lower_function<M: Module>(
                     }
                     let spec_idx = go_thunks.by_site[&(func_idx, bb_idx, stmt_idx)];
                     let spec = &go_thunks.specs[spec_idx];
+                    let use_inline_pack = !spec.arg_tys.is_empty()
+                        && spec.pack_layout.size > 0
+                        && spec.pack_layout.size <= 64
+                        && spec.pack_layout.ext_ptr_bitmap.is_empty()
+                        && !spec.pack_layout.gc_bitmap_truncated;
                     let pack_ptr = if spec.arg_tys.is_empty() {
                         builder.ins().iconst(types::I64, 0)
                     } else {
-                        let ptr = emit_heap_alloc(module, rt, &spec.pack_layout, &mut builder);
+                        let ptr = if use_inline_pack {
+                            let align_shift = spec.pack_layout.align.max(8).trailing_zeros() as u8;
+                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                spec.pack_layout.size,
+                                align_shift,
+                            ));
+                            builder.ins().stack_addr(types::I64, slot, 0)
+                        } else {
+                            emit_heap_alloc(module, rt, &spec.pack_layout, &mut builder)
+                        };
                         let flags = default_mem_flags(&mut builder);
                         let mut arg_offset = 0usize;
                         match target {
@@ -3449,15 +3579,17 @@ pub(crate) fn lower_function<M: Module>(
                                     &backings,
                                     &mut builder,
                                 );
-                                emit_write_barrier_range(
-                                    module,
-                                    rt,
-                                    None,
-                                    src_addr,
-                                    16,
-                                    1,
-                                    &mut builder,
-                                );
+                                if !use_inline_pack {
+                                    emit_write_barrier_range(
+                                        module,
+                                        rt,
+                                        None,
+                                        src_addr,
+                                        16,
+                                        1,
+                                        &mut builder,
+                                    );
+                                }
                                 copy_memory(&mut builder, target_config, ptr, src_addr, 16, 8);
                                 arg_offset = 1;
                             }
@@ -3471,15 +3603,17 @@ pub(crate) fn lower_function<M: Module>(
                                     &backings,
                                     &mut builder,
                                 );
-                                emit_write_barrier_range(
-                                    module,
-                                    rt,
-                                    None,
-                                    src_addr,
-                                    16,
-                                    0b10,
-                                    &mut builder,
-                                );
+                                if !use_inline_pack {
+                                    emit_write_barrier_range(
+                                        module,
+                                        rt,
+                                        None,
+                                        src_addr,
+                                        16,
+                                        0b10,
+                                        &mut builder,
+                                    );
+                                }
                                 copy_memory(&mut builder, target_config, ptr, src_addr, 16, 8);
                                 arg_offset = 1;
                             }
@@ -3504,14 +3638,16 @@ pub(crate) fn lower_function<M: Module>(
                                     &backings,
                                     &mut builder,
                                 );
-                                emit_write_barrier_layout(
-                                    module,
-                                    rt,
-                                    None,
-                                    src_addr,
-                                    &alayout,
-                                    &mut builder,
-                                );
+                                if !use_inline_pack {
+                                    emit_write_barrier_layout(
+                                        module,
+                                        rt,
+                                        None,
+                                        src_addr,
+                                        &alayout,
+                                        &mut builder,
+                                    );
+                                }
                                 copy_memory(
                                     &mut builder,
                                     target_config,
@@ -3529,7 +3665,7 @@ pub(crate) fn lower_function<M: Module>(
                                 &backings,
                                 &mut builder,
                             ) {
-                                if alayout.has_pointers() {
+                                if !use_inline_pack && alayout.has_pointers() {
                                     emit_write_barrier_scalar(
                                         module,
                                         rt,
@@ -3545,8 +3681,22 @@ pub(crate) fn lower_function<M: Module>(
                     };
                     let thunk_ref = module.declare_func_in_func(spec.func_id, builder.func);
                     let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
-                    let spawn_ref = module.declare_func_in_func(rt.go_spawn, builder.func);
-                    builder.ins().call(spawn_ref, &[thunk_addr, pack_ptr]);
+                    if use_inline_pack {
+                        let size_val = builder
+                            .ins()
+                            .iconst(types::I64, spec.pack_layout.size as i64);
+                        let bm_val = builder
+                            .ins()
+                            .iconst(types::I64, spec.pack_layout.ptr_bitmap as i64);
+                        let spawn_ref =
+                            module.declare_func_in_func(rt.go_spawn_inline, builder.func);
+                        builder
+                            .ins()
+                            .call(spawn_ref, &[thunk_addr, pack_ptr, size_val, bm_val]);
+                    } else {
+                        let spawn_ref = module.declare_func_in_func(rt.go_spawn, builder.func);
+                        builder.ins().call(spawn_ref, &[thunk_addr, pack_ptr]);
+                    }
                 }
                 MirStmt::ChanSend {
                     chan,

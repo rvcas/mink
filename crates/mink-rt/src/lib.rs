@@ -90,7 +90,10 @@ pub use panic::{
     clear_last_panic_trace, format_panic_trace, last_panic_trace, mink_rt_panic_enter,
     mink_rt_panic_leave, mink_rt_panic_raise, mink_rt_panic_recover, mink_rt_panic_rethrow,
 };
-pub use sched::{SchedStats, mink_rt_go_spawn, mink_rt_gosched, mink_rt_run_main, sched_stats};
+pub use sched::{
+    SchedStats, mink_rt_go_spawn, mink_rt_go_spawn_inline, mink_rt_gosched, mink_rt_run_main,
+    sched_stats,
+};
 pub use slice::{
     MinkSlice, mink_rt_bounds_check, mink_rt_slice_alloc, mink_rt_slice_alloc_desc,
     mink_rt_slice_append, mink_rt_slice_append_desc, mink_rt_slice_bounds_check,
@@ -202,6 +205,10 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
             mink_rt_write_barrier_desc as *const u8,
         ),
         ("mink_rt_go_spawn", mink_rt_go_spawn as *const u8),
+        (
+            "mink_rt_go_spawn_inline",
+            mink_rt_go_spawn_inline as *const u8,
+        ),
         ("mink_rt_gosched", mink_rt_gosched as *const u8),
         ("mink_rt_run_main", mink_rt_run_main as *const u8),
         ("mink_rt_chan_new", mink_rt_chan_new as *const u8),

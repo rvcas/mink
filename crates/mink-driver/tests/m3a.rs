@@ -175,8 +175,10 @@ fn exec_f37_large_stack_frame_probestack_in_main_and_goroutines() {
     // Positive control: verify Mink AOT relocations resolve cleanly for this module.
     let run_relocs = object_fn_reloc_symbols(&obj_file, "mink_fn_RunMainAndGoroutines");
     assert!(
-        count_reloc_symbol(&run_relocs, "mink_rt_go_spawn") >= 1,
-        "positive control failed: RunMainAndGoroutines must call mink_rt_go_spawn, got: {run_relocs:?}"
+        count_reloc_symbol(&run_relocs, "mink_rt_go_spawn")
+            + count_reloc_symbol(&run_relocs, "mink_rt_go_spawn_inline")
+            >= 1,
+        "positive control failed: RunMainAndGoroutines must call mink_rt_go_spawn(_inline), got: {run_relocs:?}"
     );
     // Verify `TouchBigFrame` is emitted with inline probestack and zero outline probestack/chkstk calls.
     let touch_relocs = object_fn_reloc_symbols(&obj_file, "mink_fn_TouchBigFrame");

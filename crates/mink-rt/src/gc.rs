@@ -294,6 +294,14 @@ thread_local! {
     static TLS_FAST_ROOT_TOP: Cell<*const AtomicPtr<MinkGcFrame>> = const { Cell::new(ptr::null()) };
     static TLS_FAST_FRAME_DEPTH: Cell<usize> = const { Cell::new(0) };
     static TLS_FAST_HAS_INACTIVE_FRAMES: Cell<bool> = const { Cell::new(false) };
+    static TLS_FAST_STAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks whether `mink_rt_gc_pop_frame` may stay active at `depth <= 1` on the lock-free fast path
+/// (true on scheduler worker threads `M` and inside outer `mink_rt_gc_enter_mutator` scopes).
+#[inline(never)]
+pub(crate) fn set_stay_active(stay: bool) {
+    TLS_FAST_STAY_ACTIVE.with(|c| c.set(stay));
 }
 
 /// Unregisters the calling OS thread's GC mutator state immediately (used before temporary
@@ -304,6 +312,7 @@ pub(crate) fn unregister_current_thread_mutator() {
     TLS_FAST_ROOT_TOP.with(|c| c.set(ptr::null()));
     TLS_FAST_FRAME_DEPTH.with(|c| c.set(0));
     TLS_FAST_HAS_INACTIVE_FRAMES.with(|c| c.set(false));
+    TLS_FAST_STAY_ACTIVE.with(|c| c.set(false));
     let local = TLS_MUTATOR.with(|cell| cell.borrow_mut().take());
     drop(local);
 }
@@ -427,6 +436,7 @@ pub extern "C" fn mink_rt_gc_enter_mutator() {
     let should_enter = with_tls_mutator(|tls| {
         let depth = tls.mutator_scope_depth;
         tls.mutator_scope_depth = depth + 1;
+        TLS_FAST_STAY_ACTIVE.with(|c| c.set(true));
         if !tls.active {
             tls.mutator_entered_depths.push(depth);
             true
@@ -455,6 +465,9 @@ pub extern "C" fn mink_rt_gc_leave_mutator() {
         }
         let depth = tls.mutator_scope_depth - 1;
         tls.mutator_scope_depth = depth;
+        if depth == 0 && !sched::is_on_goroutine() {
+            TLS_FAST_STAY_ACTIVE.with(|c| c.set(false));
+        }
         let entered_from_inactive = if tls.mutator_entered_depths.last() == Some(&depth) {
             tls.mutator_entered_depths.pop();
             true
@@ -612,7 +625,7 @@ pub unsafe extern "C" fn mink_rt_gc_push_frame(frame: *mut MinkGcFrame) {
 pub extern "C" fn mink_rt_gc_pop_frame() {
     if TLS_FAST_ACTIVE.with(Cell::get) && !TLS_FAST_HAS_INACTIVE_FRAMES.with(Cell::get) {
         let depth = TLS_FAST_FRAME_DEPTH.with(Cell::get);
-        if depth > 1 {
+        if depth > 1 || TLS_FAST_STAY_ACTIVE.with(Cell::get) {
             let root_top_ptr = TLS_FAST_ROOT_TOP.with(Cell::get);
             if !root_top_ptr.is_null() {
                 // SAFETY: `root_top_ptr` points to this thread's live `Arc<MutatorState>::root_top`.
@@ -622,7 +635,7 @@ pub extern "C" fn mink_rt_gc_pop_frame() {
                     let prev = unsafe { (*top).prev };
                     root_top.store(prev, Ordering::Release);
                 }
-                TLS_FAST_FRAME_DEPTH.with(|c| c.set(depth - 1));
+                TLS_FAST_FRAME_DEPTH.with(|c| c.set(depth.saturating_sub(1)));
                 return;
             }
         }

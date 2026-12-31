@@ -174,10 +174,27 @@ struct ChanWaiter {
 // SAFETY: Waiter pointers point into the blocked goroutine/thread's live stack frame.
 unsafe impl Send for ChanWaiter {}
 
+struct DeferredWake {
+    token: WaiterToken,
+    case_idx: usize,
+    prefer_next: bool,
+}
+
+impl DeferredWake {
+    #[inline]
+    fn wake(self) {
+        self.token
+            .wake(self.case_idx, true, false, self.prefer_next);
+    }
+}
+
 struct ChanInner {
     elem_size: usize,
     elem_bitmap: PtrBitmap,
+    has_ptrs: bool,
     cap: usize,
+    /// `cap - 1` when `cap` is a power of two (fast bitwise wrap), otherwise `0`.
+    cap_mask: usize,
     buf: Vec<u8>,
     head: usize,
     count: usize,
@@ -186,13 +203,30 @@ struct ChanInner {
     recvq: VecDeque<ChanWaiter>,
 }
 
+#[inline(always)]
+unsafe fn copy_elem(src: *const u8, dst: *mut u8, elem_size: usize) {
+    if elem_size == 8 {
+        unsafe {
+            ptr::write_unaligned(dst.cast::<u64>(), ptr::read_unaligned(src.cast::<u64>()));
+        }
+    } else if elem_size > 0 {
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst, elem_size);
+        }
+    }
+}
+
 impl ChanInner {
     fn new(elem_size: usize, cap: usize, elem_bitmap: PtrBitmap) -> Self {
         let stride = elem_size.max(1);
+        let has_ptrs = elem_bitmap.has_pointers();
+        let cap_mask = if cap.is_power_of_two() { cap - 1 } else { 0 };
         Self {
             elem_size,
             elem_bitmap,
+            has_ptrs,
             cap,
+            cap_mask,
             buf: vec![0u8; cap * stride],
             head: 0,
             count: 0,
@@ -202,42 +236,61 @@ impl ChanInner {
         }
     }
 
+    #[inline(always)]
+    fn wrap_idx(&self, raw: usize) -> usize {
+        if self.cap_mask != 0 {
+            raw & self.cap_mask
+        } else {
+            raw % self.cap
+        }
+    }
+
+    #[inline(always)]
     fn slot_ptr(&self, idx: usize) -> *const u8 {
         let stride = self.elem_size.max(1);
         unsafe { self.buf.as_ptr().add(idx * stride) }
     }
 
+    #[inline(always)]
     fn slot_mut_ptr(&mut self, idx: usize) -> *mut u8 {
         let stride = self.elem_size.max(1);
         unsafe { self.buf.as_mut_ptr().add(idx * stride) }
     }
 
+    #[inline]
     unsafe fn push_buf(&mut self, src: *const u8) {
-        let tail = (self.head + self.count) % self.cap;
+        let tail = self.wrap_idx(self.head + self.count);
         if self.elem_size > 0 {
             let dst = self.slot_mut_ptr(tail);
             unsafe {
-                write_barrier_ptr_bitmap(ptr::null(), src, self.elem_size, &self.elem_bitmap);
-                ptr::copy_nonoverlapping(src, dst, self.elem_size);
+                if self.has_ptrs {
+                    write_barrier_ptr_bitmap(ptr::null(), src, self.elem_size, &self.elem_bitmap);
+                }
+                copy_elem(src, dst, self.elem_size);
             }
         }
         self.count += 1;
     }
 
+    #[inline]
     unsafe fn pop_buf(&mut self, dst: *mut u8) {
         let idx = self.head;
         if self.elem_size > 0 {
             let src = self.slot_ptr(idx);
             unsafe {
-                // Hybrid Yuasa + Dijkstra barrier BEFORE overwriting `dst` and zeroing `ch.buf[idx]`:
-                // shades both old pointers in `dst` (Yuasa) and transferred pointers in `src`
-                // (Yuasa for removing from `ch.buf` + Dijkstra for installing into Black `dst`).
-                write_barrier_ptr_bitmap(dst, src, self.elem_size, &self.elem_bitmap);
-                ptr::copy_nonoverlapping(src, dst, self.elem_size);
-                ptr::write_bytes(self.slot_mut_ptr(idx), 0, self.elem_size);
+                if self.has_ptrs {
+                    // Hybrid Yuasa + Dijkstra barrier BEFORE overwriting `dst` and zeroing `ch.buf[idx]`:
+                    // shades both old pointers in `dst` (Yuasa) and transferred pointers in `src`
+                    // (Yuasa for removing from `ch.buf` + Dijkstra for installing into Black `dst`).
+                    write_barrier_ptr_bitmap(dst, src, self.elem_size, &self.elem_bitmap);
+                    copy_elem(src, dst, self.elem_size);
+                    ptr::write_bytes(self.slot_mut_ptr(idx), 0, self.elem_size);
+                } else {
+                    copy_elem(src, dst, self.elem_size);
+                }
             }
         }
-        self.head = (self.head + 1) % self.cap;
+        self.head = self.wrap_idx(self.head + 1);
         self.count -= 1;
     }
 
@@ -259,48 +312,76 @@ impl ChanInner {
         None
     }
 
-    /// Tries to complete a send without blocking. Returns `Ok(true)` if sent,
-    /// `Ok(false)` if would block, or `Err(())` if channel is closed.
-    unsafe fn try_send(&mut self, val_ptr: *const u8) -> Result<bool, ()> {
+    /// Tries to complete a send without blocking, deferring any partner wakeup until after the
+    /// channel spinlock is released. Returns `Ok(Some(wake))` if sent, `Ok(None)` if would block,
+    /// or `Err(())` if closed.
+    unsafe fn try_send_deferred(
+        &mut self,
+        val_ptr: *const u8,
+    ) -> Result<Option<Option<DeferredWake>>, ()> {
         if self.closed {
             return Err(());
         }
         if let Some(recv_w) = self.pop_live_recv() {
             if self.elem_size > 0 && !recv_w.val_ptr.is_null() {
                 unsafe {
-                    write_barrier_ptr_bitmap(
-                        recv_w.val_ptr,
-                        val_ptr,
-                        self.elem_size,
-                        &self.elem_bitmap,
-                    );
-                    ptr::copy_nonoverlapping(val_ptr, recv_w.val_ptr, self.elem_size);
+                    if self.has_ptrs {
+                        write_barrier_ptr_bitmap(
+                            recv_w.val_ptr,
+                            val_ptr,
+                            self.elem_size,
+                            &self.elem_bitmap,
+                        );
+                    }
+                    copy_elem(val_ptr, recv_w.val_ptr, self.elem_size);
                 }
             }
             if !recv_w.ok_out.is_null() {
                 unsafe { *recv_w.ok_out = 1 };
             }
-            recv_w.token.wake(recv_w.case_idx, true, false, true);
-            return Ok(true);
+            return Ok(Some(Some(DeferredWake {
+                token: recv_w.token,
+                case_idx: recv_w.case_idx,
+                prefer_next: true,
+            })));
         }
         if self.count < self.cap {
             unsafe { self.push_buf(val_ptr) };
-            return Ok(true);
+            return Ok(Some(None));
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Tries to complete a receive without blocking.
-    /// Returns `Some(true)` if a value was received, `Some(false)` if closed & drained,
-    /// or `None` if would block.
-    unsafe fn try_recv(&mut self, dst_ptr: *mut u8) -> Option<bool> {
+    /// Tries to complete a send without blocking. Returns `Ok(true)` if sent,
+    /// `Ok(false)` if would block, or `Err(())` if channel is closed.
+    unsafe fn try_send(&mut self, val_ptr: *const u8) -> Result<bool, ()> {
+        match unsafe { self.try_send_deferred(val_ptr) } {
+            Ok(Some(wake)) => {
+                if let Some(w) = wake {
+                    w.wake();
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(()) => Err(()),
+        }
+    }
+
+    /// Tries to complete a receive without blocking, deferring any partner wakeup until after the
+    /// channel spinlock is released.
+    /// Returns `Some((true, wake))` if a value was received, `Some((false, None))` if closed &
+    /// drained, or `None` if would block.
+    unsafe fn try_recv_deferred(
+        &mut self,
+        dst_ptr: *mut u8,
+    ) -> Option<(bool, Option<DeferredWake>)> {
         if self.count > 0 {
             if !dst_ptr.is_null() {
                 unsafe { self.pop_buf(dst_ptr) };
             } else {
                 // Discard value while maintaining ring head/count and Yuasa barrier.
                 let idx = self.head;
-                if self.elem_size > 0 {
+                if self.elem_size > 0 && self.has_ptrs {
                     let src = self.slot_ptr(idx);
                     unsafe {
                         write_barrier_ptr_bitmap(
@@ -312,46 +393,75 @@ impl ChanInner {
                         ptr::write_bytes(self.slot_mut_ptr(idx), 0, self.elem_size);
                     }
                 }
-                self.head = (self.head + 1) % self.cap;
+                self.head = self.wrap_idx(self.head + 1);
                 self.count -= 1;
             }
             // If a sender was waiting on this full buffered channel, pull its item into the buffer.
-            if let Some(send_w) = self.pop_live_send() {
+            // Use `prefer_next = false` so sibling workers can immediately steal woken buffered
+            // senders while this receiver continues draining the buffer without `runnext` churn.
+            let wake = if let Some(send_w) = self.pop_live_send() {
                 unsafe { self.push_buf(send_w.val_ptr) };
-                send_w.token.wake(send_w.case_idx, true, false, true);
-            }
-            return Some(true);
+                Some(DeferredWake {
+                    token: send_w.token,
+                    case_idx: send_w.case_idx,
+                    prefer_next: false,
+                })
+            } else {
+                None
+            };
+            return Some((true, wake));
         }
         if let Some(send_w) = self.pop_live_send() {
             if self.elem_size > 0 && !dst_ptr.is_null() {
                 unsafe {
-                    write_barrier_ptr_bitmap(
-                        dst_ptr,
-                        send_w.val_ptr,
-                        self.elem_size,
-                        &self.elem_bitmap,
-                    );
-                    ptr::copy_nonoverlapping(send_w.val_ptr, dst_ptr, self.elem_size);
+                    if self.has_ptrs {
+                        write_barrier_ptr_bitmap(
+                            dst_ptr,
+                            send_w.val_ptr,
+                            self.elem_size,
+                            &self.elem_bitmap,
+                        );
+                    }
+                    copy_elem(send_w.val_ptr, dst_ptr, self.elem_size);
                 }
             }
-            send_w.token.wake(send_w.case_idx, true, false, true);
-            return Some(true);
+            return Some((
+                true,
+                Some(DeferredWake {
+                    token: send_w.token,
+                    case_idx: send_w.case_idx,
+                    prefer_next: true,
+                }),
+            ));
         }
         if self.closed {
             if self.elem_size > 0 && !dst_ptr.is_null() {
                 unsafe {
-                    write_barrier_ptr_bitmap(
-                        dst_ptr,
-                        ptr::null(),
-                        self.elem_size,
-                        &self.elem_bitmap,
-                    );
+                    if self.has_ptrs {
+                        write_barrier_ptr_bitmap(
+                            dst_ptr,
+                            ptr::null(),
+                            self.elem_size,
+                            &self.elem_bitmap,
+                        );
+                    }
                     ptr::write_bytes(dst_ptr, 0, self.elem_size);
                 }
             }
-            return Some(false);
+            return Some((false, None));
         }
         None
+    }
+
+    /// Tries to complete a receive without blocking.
+    /// Returns `Some(true)` if a value was received, `Some(false)` if closed & drained,
+    /// or `None` if would block.
+    unsafe fn try_recv(&mut self, dst_ptr: *mut u8) -> Option<bool> {
+        let (ok, wake) = unsafe { self.try_recv_deferred(dst_ptr) }?;
+        if let Some(w) = wake {
+            w.wake();
+        }
+        Some(ok)
     }
 
     fn trace(&self, out_ptrs: &mut Vec<usize>) {
@@ -434,7 +544,7 @@ impl<T> ChanSpinMutex<T> {
         loop {
             while self.locked.load(Ordering::Relaxed) {
                 spins += 1;
-                if spins <= 32 {
+                if spins <= 256 {
                     std::hint::spin_loop();
                 } else {
                     thread::yield_now();
@@ -605,30 +715,40 @@ fn chan_unlock_on_park(_g_ptr: *mut Goroutine, raw_ch: *mut u8) {
 /// Internal channel send returning `Err(())` if `ch` is closed (either immediately or while parked).
 #[inline(never)]
 unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
-    let _mutator = gc::ActiveMutatorGuard::enter();
+    let _mutator = if gc::is_mutator_active_fast() {
+        None
+    } else {
+        Some(gc::ActiveMutatorGuard::enter())
+    };
     let c = unsafe { &*(ch as *const MinkChan) };
+
+    let mut guard = c.inner.lock();
+    match unsafe { guard.try_send_deferred(val_ptr) } {
+        Ok(Some(wake)) => {
+            drop(guard);
+            if let Some(w) = wake {
+                w.wake();
+            }
+            return Ok(());
+        }
+        Err(()) => return Err(()),
+        Ok(None) => {}
+    }
 
     let g_ptr = sched::parkable_current_g();
     if !g_ptr.is_null() {
         let waiter = DirectWaiter::new();
-        let mut guard = c.inner.lock();
-        match unsafe { guard.try_send(val_ptr) } {
-            Ok(true) => return Ok(()),
-            Err(()) => return Err(()),
-            Ok(false) => {
-                waiter.g_ptr.store(g_ptr, Ordering::Relaxed);
-                guard.sendq.push_back(ChanWaiter {
-                    token: WaiterToken::Direct(&raw const waiter),
-                    case_idx: 0,
-                    val_ptr: val_ptr as *mut u8,
-                    ok_out: ptr::null_mut(),
-                });
-                // Transfer lock ownership to `chan_unlock_on_park` (Go `goparkunlock`):
-                // `c.inner` stays locked across `mink_switch_context` so no receiver can wake
-                // this goroutine before its stack/registers are saved!
-                std::mem::forget(guard);
-            }
-        }
+        waiter.g_ptr.store(g_ptr, Ordering::Relaxed);
+        guard.sendq.push_back(ChanWaiter {
+            token: WaiterToken::Direct(&raw const waiter),
+            case_idx: 0,
+            val_ptr: val_ptr as *mut u8,
+            ok_out: ptr::null_mut(),
+        });
+        // Transfer lock ownership to `chan_unlock_on_park` (Go `goparkunlock`):
+        // `c.inner` stays locked across `mink_switch_context` so no receiver can wake
+        // this goroutine before its stack/registers are saved!
+        std::mem::forget(guard);
         // SAFETY: `waiter` stays pinned on this goroutine's stack until woken, and `c.inner` is
         // unlocked on `M`'s stack immediately after `mink_switch_context`.
         unsafe {
@@ -640,21 +760,13 @@ unsafe fn chan_send_checked(ch: *mut u8, val_ptr: *const u8) -> Result<(), ()> {
         Ok(())
     } else {
         let (tok, sync) = ChanWaitToken::new_os_thread();
-        {
-            let mut guard = c.inner.lock();
-            match unsafe { guard.try_send(val_ptr) } {
-                Ok(true) => return Ok(()),
-                Err(()) => return Err(()),
-                Ok(false) => {
-                    guard.sendq.push_back(ChanWaiter {
-                        token: WaiterToken::Shared(Arc::clone(&tok)),
-                        case_idx: 0,
-                        val_ptr: val_ptr as *mut u8,
-                        ok_out: ptr::null_mut(),
-                    });
-                }
-            }
-        }
+        guard.sendq.push_back(ChanWaiter {
+            token: WaiterToken::Shared(Arc::clone(&tok)),
+            case_idx: 0,
+            val_ptr: val_ptr as *mut u8,
+            ok_out: ptr::null_mut(),
+        });
+        drop(guard);
         wait_os_thread(&sync);
         if tok.closed_send_panic.load(Ordering::Acquire) {
             return Err(());
@@ -679,10 +791,24 @@ pub(crate) unsafe extern "C" fn mink_rt_chan_send_impl(ch: *mut u8, val_ptr: *co
 /// `mink_switch_context` call edges).
 #[inline(never)]
 pub(crate) unsafe fn try_send_nonblocking(ch: *mut u8, val_ptr: *const u8) -> bool {
-    let _mutator = gc::ActiveMutatorGuard::enter();
+    let _mutator = if gc::is_mutator_active_fast() {
+        None
+    } else {
+        Some(gc::ActiveMutatorGuard::enter())
+    };
     let c = unsafe { &*(ch as *const MinkChan) };
     let mut guard = c.inner.lock();
-    matches!(unsafe { guard.try_send(val_ptr) }, Ok(true))
+    let res = unsafe { guard.try_send_deferred(val_ptr) };
+    drop(guard);
+    match res {
+        Ok(Some(wake)) => {
+            if let Some(w) = wake {
+                w.wake();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Receives an element from `ch` into `dst_ptr` (`<-ch`).
@@ -694,17 +820,26 @@ pub(crate) unsafe fn try_send_nonblocking(ch: *mut u8, val_ptr: *const u8) -> bo
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 {
-    let _mutator = gc::ActiveMutatorGuard::enter();
+    let _mutator = if gc::is_mutator_active_fast() {
+        None
+    } else {
+        Some(gc::ActiveMutatorGuard::enter())
+    };
     let c = unsafe { &*(ch as *const MinkChan) };
+
+    let mut guard = c.inner.lock();
+    if let Some((ok, wake)) = unsafe { guard.try_recv_deferred(dst_ptr) } {
+        drop(guard);
+        if let Some(w) = wake {
+            w.wake();
+        }
+        return u8::from(ok);
+    }
 
     let g_ptr = sched::parkable_current_g();
     if !g_ptr.is_null() {
         let mut ok_flag: u8 = 0;
         let waiter = DirectWaiter::new();
-        let mut guard = c.inner.lock();
-        if let Some(ok) = unsafe { guard.try_recv(dst_ptr) } {
-            return u8::from(ok);
-        }
         waiter.g_ptr.store(g_ptr, Ordering::Relaxed);
         guard.recvq.push_back(ChanWaiter {
             token: WaiterToken::Direct(&raw const waiter),
@@ -722,18 +857,13 @@ pub unsafe extern "C" fn mink_rt_chan_recv(ch: *mut u8, dst_ptr: *mut u8) -> u8 
     } else {
         let (tok, sync) = ChanWaitToken::new_os_thread();
         let mut ok_flag: u8 = 0;
-        {
-            let mut guard = c.inner.lock();
-            if let Some(ok) = unsafe { guard.try_recv(dst_ptr) } {
-                return u8::from(ok);
-            }
-            guard.recvq.push_back(ChanWaiter {
-                token: WaiterToken::Shared(Arc::clone(&tok)),
-                case_idx: 0,
-                val_ptr: dst_ptr,
-                ok_out: &mut ok_flag as *mut u8,
-            });
-        }
+        guard.recvq.push_back(ChanWaiter {
+            token: WaiterToken::Shared(Arc::clone(&tok)),
+            case_idx: 0,
+            val_ptr: dst_ptr,
+            ok_out: &mut ok_flag as *mut u8,
+        });
+        drop(guard);
         wait_os_thread(&sync);
         u8::from(tok.recv_ok.load(Ordering::Acquire))
     }

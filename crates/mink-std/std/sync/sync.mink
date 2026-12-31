@@ -14,10 +14,7 @@ fn NewMutex() Mutex {
 }
 
 impl Mutex {
-    fn Lock(*self) {
-        if __mink_atomic_cas_i32(&self.state, i32(0), i32(1)) {
-            return
-        }
+    fn lockSlow(*self) {
         for {
             old := __mink_atomic_swap_i32(&self.state, i32(2))
             if old == i32(0) {
@@ -27,12 +24,23 @@ impl Mutex {
         }
     }
 
+    fn unlockSlow(*self) {
+        select {
+            self.sema <- 1 => {}
+            default => {}
+        }
+    }
+
+    fn Lock(*self) {
+        if __mink_atomic_cas_i32(&self.state, i32(0), i32(1)) {
+            return
+        }
+        self.lockSlow()
+    }
+
     fn Unlock(*self) {
         if __mink_atomic_swap_i32(&self.state, i32(0)) == i32(2) {
-            select {
-                self.sema <- 1 => {}
-                default => {}
-            }
+            self.unlockSlow()
         }
     }
 }
@@ -51,16 +59,9 @@ fn NewWaitGroup() WaitGroup {
 }
 
 impl WaitGroup {
-    fn Add(*self, delta int) {
-        shifted := u64(delta) << u64(32)
-        state := __mink_atomic_add_u64(&self.state, shifted)
-        v := i32(state >> u64(32))
-        w := u32(state)
+    fn addSlow(*self, v i32, w u32) {
         if v < i32(0) {
             panic("sync: negative WaitGroup counter")
-        }
-        if v > i32(0) || w == u32(0) {
-            return
         }
         __mink_atomic_store_u64(&self.state, u64(0))
         i := u32(0)
@@ -70,8 +71,25 @@ impl WaitGroup {
         }
     }
 
+    fn Add(*self, delta int) {
+        shifted := u64(delta) << u64(32)
+        state := __mink_atomic_add_u64(&self.state, shifted)
+        v := i32(state >> u64(32))
+        w := u32(state)
+        if v > i32(0) || (v == i32(0) && w == u32(0)) {
+            return
+        }
+        self.addSlow(v, w)
+    }
+
     fn Done(*self) {
-        self.Add(-1)
+        state := __mink_atomic_add_u64(&self.state, u64(-1) << u64(32))
+        v := i32(state >> u64(32))
+        w := u32(state)
+        if v > i32(0) || (v == i32(0) && w == u32(0)) {
+            return
+        }
+        self.addSlow(v, w)
     }
 
     fn Wait(*self) {

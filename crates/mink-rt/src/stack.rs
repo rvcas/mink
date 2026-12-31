@@ -200,18 +200,15 @@ pub fn default_usable_stack_bytes() -> usize {
 
 /// Returns a snapshot of goroutine stack allocation and pool reuse statistics.
 pub fn stack_pool_stats() -> StackPoolStats {
-    global_stack_pool().stats()
+    let mut stats = global_stack_pool().stats();
+    let (p_reused, p_returned) = crate::sched::cached_stack_reuse_counts();
+    stats.total_reused += p_reused;
+    stats.total_returned += p_returned;
+    stats
 }
 
-/// Records a warm `GStack` retained in the scheduler's `gfree` goroutine cache.
-#[inline]
-pub(crate) fn record_cached_stack_returned() {
-    global_stack_pool()
-        .total_returned
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-/// Records a warm `GStack` reused directly from the scheduler's `gfree` goroutine cache.
+/// Records a warm `GStack` reused directly from the scheduler's `gfree` goroutine cache
+/// (fallback path when called from an OS thread without an attached `P`).
 #[inline]
 pub(crate) fn record_cached_stack_reused() {
     global_stack_pool()
