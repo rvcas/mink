@@ -112,7 +112,10 @@ impl<T> DerefMut for SpinWriteGuard<'_, T> {
 impl<T> Drop for SpinWriteGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.0.state.store(0, Ordering::Release);
+        // Clear only `RW_WRITER` (never `store(0)`) so a concurrent `read()` that transiently
+        // incremented the low reader bits before observing `RW_WRITER` never underflows `state`
+        // to `u32::MAX` when backing out its `fetch_add(1)`.
+        self.0.state.fetch_sub(RW_WRITER, Ordering::Release);
     }
 }
 

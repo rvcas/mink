@@ -1864,6 +1864,9 @@ fn worker_loop(initial_p: usize) {
             // unbuffered ping-pong stays on a single core without cross-core spinlock bouncing.
             SPINNING_WORKERS.fetch_add(1, Ordering::SeqCst);
             for attempt in 0..160u32 {
+                if gc::stop_world_requested() {
+                    break;
+                }
                 for _ in 0..16 {
                     std::hint::spin_loop();
                 }

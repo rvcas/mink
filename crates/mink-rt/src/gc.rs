@@ -1132,6 +1132,8 @@ fn run_gc_cycle() {
         GC_SWEEPING.store(false, Ordering::SeqCst);
     }
     GC_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+    drop(_cycle_guard);
+    thread::yield_now();
 }
 
 #[cfg(test)]
